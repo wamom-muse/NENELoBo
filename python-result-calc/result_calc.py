@@ -48,6 +48,36 @@ def convert_numpy(obj):
     return obj
 
 
+_LEVEL_MAP = None
+
+
+def load_level_map():
+    """musics.json と musicDifficulties.json から (曲名, 難易度) -> playLevel の表を作る。
+
+    レベルはマスターデータで一意に決まる値なので、画像からの数字OCRより
+    こちらを正とする。初回だけ読み込んでキャッシュする。
+    """
+    global _LEVEL_MAP
+    if _LEVEL_MAP is not None:
+        return _LEVEL_MAP
+    level_map = {}
+    try:
+        with open("/app/assets/musics.json", encoding="utf-8") as f:
+            musics = json.load(f)
+        title_by_id = {m["id"]: m["title"] for m in musics if m.get("title")}
+        with open("/app/assets/musicDifficulties.json", encoding="utf-8") as f:
+            diffs = json.load(f)
+        for d in diffs:
+            title = title_by_id.get(d.get("musicId"))
+            if title and d.get("musicDifficulty") and d.get("playLevel") is not None:
+                level_map[(title, str(d["musicDifficulty"]).upper())] = d["playLevel"]
+        logging.info(f"レベル表を読み込んだ: {len(level_map)} 件")
+    except Exception as e:
+        logging.warning(f"レベル表の読み込みに失敗: {e}")
+    _LEVEL_MAP = level_map
+    return _LEVEL_MAP
+
+
 def warmup_loop():
     base_interval = 5  # 初期は5秒間隔でチェック（必要に応じて）
     while True:
@@ -892,6 +922,14 @@ def ocr_endpoint():
         song_level = None
         song_title = None
 
+    # レベルはマスターデータから引く（数字OCRは不安定なため、引けたらそちらを正とする）
+    if song_title and song_difficulty:
+        master_level = load_level_map().get((song_title, song_difficulty))
+        if master_level is not None:
+            song_level = master_level
+    if isinstance(song_level, str) and song_level.isdigit():
+        song_level = int(song_level)
+
     # 画像のアスペクト比を調整して中央切り抜き
     h, w = img.shape[:2]
     target_w = int(5 / 3 * h)
@@ -1054,6 +1092,7 @@ def ocr_endpoint():
                         {
                             "song_difficulty": song_difficulty,
                             "song_title": song_title,
+                            "song_level": song_level,
                             "player": player_number,
                             "perfect": perfect_val,
                             "great": great_val,
