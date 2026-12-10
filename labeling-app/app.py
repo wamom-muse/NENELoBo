@@ -12,6 +12,7 @@ app = Flask(__name__)
 
 DATA_DIR = Path(os.environ.get("LABELING_DATA_DIR", "/app/data/labeling"))
 IMAGES_DIR = DATA_DIR / "images"
+DISCARDED_DIR = DATA_DIR / "discarded"
 MUSICS_JSON = Path(os.environ.get("MUSICS_JSON", "/app/assets/musics.json"))
 PORT = int(os.environ.get("LABELING_PORT", "53750"))
 RESULT_CALC_URL = os.environ.get("RESULT_CALC_URL", "http://python-result-calc:53744/ocr")
@@ -22,6 +23,7 @@ DIFFICULTIES = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
 JST = timezone(timedelta(hours=9))
 
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+DISCARDED_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def list_images():
@@ -195,6 +197,60 @@ def export():
     return jsonify({"count": len(out), "labels": out})
 
 
+def _safe_path_in(directory, name):
+    if name != Path(name).name:
+        return None
+    p = directory / name
+    if p.suffix.lower() not in IMAGE_EXTS or not p.is_file():
+        return None
+    return p
+
+
+def _move_image_files(name, src, dst):
+    # 画像本体とサイドカー（ラベル・予測）を一緒に移動する
+    dst.mkdir(parents=True, exist_ok=True)
+    for fname in (name, name + ".json", name + ".ocr.json"):
+        s = src / fname
+        if s.exists():
+            s.rename(dst / fname)
+
+
+@app.route("/api/discarded")
+def api_discarded():
+    items = []
+    if DISCARDED_DIR.exists():
+        for p in sorted(DISCARDED_DIR.iterdir()):
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+                items.append({"name": p.name})
+    return jsonify({"count": len(items), "images": items})
+
+
+@app.route("/discarded-images/<name>")
+def serve_discarded_image(name):
+    if _safe_path_in(DISCARDED_DIR, name) is None:
+        return jsonify({"error": "not found"}), 404
+    return send_from_directory(DISCARDED_DIR, name)
+
+
+@app.route("/api/discard/<name>", methods=["POST"])
+def api_discard(name):
+    # リザルト画面ではない画像を対象外へ（ファイルは discarded/ に残り、戻せる）
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    _move_image_files(name, IMAGES_DIR, DISCARDED_DIR)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/restore/<name>", methods=["POST"])
+def api_restore(name):
+    if _safe_path_in(DISCARDED_DIR, name) is None:
+        return jsonify({"error": "not found"}), 404
+    if (IMAGES_DIR / name).exists():
+        return jsonify({"error": "同名の画像が既にあります"}), 409
+    _move_image_files(name, DISCARDED_DIR, IMAGES_DIR)
+    return jsonify({"ok": True})
+
+
 @app.route("/api/evaluate")
 def api_evaluate():
     # 保存済みの予測（投稿時点の OCR 結果）とラベルの突き合わせ
@@ -266,6 +322,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div id="pending"></div>
     <h2>入力済み</h2>
     <div id="done"></div>
+    <h2>対象外</h2>
+    <div id="discarded"></div>
   </div>
   <div id="main">
     <div id="empty">左のリストから画像を選んでね</div>
@@ -293,6 +351,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button id="confirm" type="button" style="display:none">✓ 予測のまま確定</button>
       <button id="save" type="button">保存して次へ</button>
       <button class="sub" id="unlabel" type="button">ラベルを消す</button>
+      <button class="sub" id="discard" type="button">リザルトじゃない（対象外）</button>
       <div id="msg"></div>
     </div>
   </div>
@@ -324,6 +383,17 @@ async function refresh() {
   document.getElementById('pending').innerHTML = mk(data.images.filter(i => !i.labeled));
   document.getElementById('done').innerHTML = mk(data.images.filter(i => i.labeled));
   document.querySelectorAll('.thumb').forEach(el => el.onclick = () => select(el.dataset.name));
+  const disc = await (await fetch('/api/discarded')).json();
+  document.getElementById('discarded').innerHTML = disc.images.map(i => `
+    <div class="thumb">
+      <img src="/discarded-images/${encodeURIComponent(i.name)}" loading="lazy">
+      <div><div class="nm">${i.name}</div>
+      <button class="sub" data-restore="${i.name}" type="button">戻す</button></div>
+    </div>`).join('') || '<div class="nm">（なし）</div>';
+  document.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
+    await fetch('/api/restore/' + encodeURIComponent(b.dataset.restore), { method: 'POST' });
+    refresh();
+  });
   loadStats();
   return data;
 }
@@ -420,6 +490,12 @@ document.getElementById('unlabel').onclick = async () => {
   const j = await r.json();
   await select(current);
   if (j.discord_edit === 'ok') document.getElementById('msg').textContent = 'ラベルを消して、Discord のメッセージも元の予測に戻したよ';
+};
+document.getElementById('discard').onclick = async () => {
+  await fetch('/api/discard/' + encodeURIComponent(current), { method: 'POST' });
+  const data = await refresh();
+  const next = data.images.find(i => !i.labeled) || data.images[0];
+  if (next) select(next.name);
 };
 function fmtRate(x) { return x.rate === null ? 'n/a' : (x.rate * 100).toFixed(1) + '%'; }
 function renderStats(m, label) {
