@@ -519,6 +519,32 @@ def extract_score_with_easyocr(image):
     return numbers
 
 
+def extract_counts_lenient(right_half):
+    """低画質画像向けの最終フォールバック読み取り。
+
+    固定パラメータ全滅時に使う。グレースケール→メディアンフィルタ(5)で
+    数字に重なる細い縦筋ノイズを消し、数字 allowlist で読むことで、
+    薄い「0000」行も含めて5行分を拾う。受理条件は通常経路と同じ
+    （5つ以上の数字・PERFECT が 0 でない・GREAT が PERFECT の1.5倍未満）。
+    読めなければ None を返す。
+    """
+    try:
+        gray = cv2.cvtColor(right_half, cv2.COLOR_BGR2GRAY)
+        denoised = cv2.medianBlur(gray, 5)
+        results = reader.readtext(denoised, detail=0, allowlist="0123456789")
+        numbers = [re.sub(r"\D", "", text) for text in results]
+        numbers = [num for num in numbers if num]
+        if len(numbers) < 5:
+            return None
+        values = [int(num) for num in numbers[:5]]
+        if values[0] == 0 or (values[0] > 0 and values[1] >= values[0] * 1.5):
+            return None
+        return values
+    except Exception as e:
+        logging.warning(f"[lenient] フォールバック読み取りで例外: {e}")
+        return None
+
+
 def draw_labels(image, perfect_positions, miss_positions, labels=None):
     labeled_image = image.copy()
     for idx, (perfect_pos, miss_pos) in enumerate(
@@ -893,6 +919,37 @@ def ocr_endpoint():
                         f"[Player_{player_number}] OCR試行中に例外が発生（attempt={attempt}）: {e}"
                     )
                     continue
+
+        if not ocr_success:
+            # 最終フォールバック（低画質画像向け: メディアン除ノイズ＋数字allowlist）
+            fallback_values = extract_counts_lenient(right_half)
+            if fallback_values is not None:
+                perfect_val, great_val, good_val, bad_val, miss_val = fallback_values
+                score = math.floor(
+                    perfect_val * 3 + great_val * 2 + good_val * 1
+                )
+                ocr_success = True
+                logging.info(
+                    f"Player_{player_number}: 低画質フォールバックで読み取り成功 "
+                    f"{fallback_values}"
+                )
+                all_player_scores.append(
+                    {
+                        "song_difficulty": song_difficulty,
+                        "song_title": song_title,
+                        "song_level": song_level,
+                        "player": player_number,
+                        "perfect": perfect_val,
+                        "great": great_val,
+                        "good": good_val,
+                        "bad": bad_val,
+                        "miss": miss_val,
+                        "score": score,
+                    }
+                )
+                summary_lines.append(
+                    f"Player_{player_number}: 状態=正常（低画質フォールバック） \n-# PERFECT={perfect_val}, GREAT={great_val}, GOOD={good_val}, BAD={bad_val}, MISS={miss_val}, スコア={score}"
+                )
 
         if not ocr_success:
             all_player_scores.append(
