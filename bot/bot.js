@@ -598,6 +598,37 @@ async function recordDiscordReply(attachmentUrl, replyMsg) {
 }
 
 /**
+ * OCR失敗メッセージの情報を .ocr.json に記録する。
+ * labeling-app でラベルが確定・修正されたとき、失敗メッセージを
+ * 認識結果の表示に書き換えるために使う（1枚投稿のときだけ紐付ける。
+ * 複数枚では1つの失敗メッセージをどの画像の結果で書き換えるか決められないため）。
+ * 認識結果ファイルが無い場合（OCR API 呼び出し自体が投げた場合）は新規に作る。
+ */
+async function recordDiscordFailure(attachmentUrl, failMsg, originalContent) {
+  try {
+    const savedImageName = savedImageByUrl.get(attachmentUrl);
+    if (!savedImageName || !failMsg) return;
+    const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
+    const recordPath = `${labelingDir}/${savedImageName}.ocr.json`;
+    let record = {};
+    try {
+      record = JSON.parse(await fs.readFile(recordPath, 'utf8'));
+    } catch (e) {
+      // 認識結果ファイルが無い場合は {} から始める
+    }
+    record.discord = {
+      channel_id: failMsg.channel.id,
+      message_id: failMsg.id,
+      format: 'failed',
+      original_content: originalContent,
+    };
+    await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
+  } catch (e) {
+    console.error('Discord失敗メッセージ情報の記録に失敗:', e);
+  }
+}
+
+/**
  * 複数画像に対して並列OCR処理を実行
  */
 async function processMultipleOCR(attachmentUrls, options = {}) {
@@ -854,7 +885,13 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
     if (allPlayers.length === 0) {
       // 全て失敗
       await message.react('<:ocr_error_api:1389800393332101311>');
-      await message.channel.send(`<@${mentionDeveloper}> OCR処理に失敗しました。`);
+      const failText = `<@${mentionDeveloper}> OCR処理に失敗しました。`;
+      const failMsg = await message.channel.send(failText);
+      // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
+      // （labeling-app でラベルを直したとき、失敗メッセージを結果表示に書き換えるため）
+      if (imageAttachments.length === 1) {
+        await recordDiscordFailure(imageAttachments[0].url, failMsg, failText);
+      }
       console.error('OCR APIレスポンスが無効です:', ocrResults);
       return;
     }
@@ -931,7 +968,12 @@ client.on('messageCreate', async (message) => {
         
         if (allPlayers.length === 0) {
           await message.react('<:ocr_error_api:1389800393332101311>');
-          await message.channel.send(`<@${mentionDeveloper}> OCR処理に失敗しました。`);
+          const failText = `<@${mentionDeveloper}> OCR処理に失敗しました。`;
+          const failMsg = await message.channel.send(failText);
+          // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
+          if (imageAttachments.length === 1) {
+            await recordDiscordFailure(imageAttachments[0].url, failMsg, failText);
+          }
           return; 
         }
 
