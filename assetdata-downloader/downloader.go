@@ -1,6 +1,7 @@
 package main
 
 import (
+    "encoding/json"
     "log"
     "fmt"
     "io"
@@ -32,6 +33,8 @@ func main() {
                 allDownloaded = false
             }
         }
+        // ジャケット画像の同期（曲名判定用。失敗しても本処理は止めない）
+        syncJackets(dir + "/musics.json")
         if allDownloaded {
             triggerPythonUpdate()
         }
@@ -107,4 +110,83 @@ func downloadJSON(url string, filepath string) error {
     }
 
     return nil
+}
+
+type musicEntry struct {
+    AssetbundleName string `json:"assetbundleName"`
+}
+
+// syncJackets は musics.json に載っている全曲のジャケット画像を
+// /app/assets/jackets/ に用意する。既にあるものは飛ばし、
+// 失敗しても次回のサイクルで再試行する。
+func syncJackets(musicsPath string) {
+    data, err := os.ReadFile(musicsPath)
+    if err != nil {
+        log.Printf("ジャケット同期: musics.json の読み込みに失敗しました: %v", err)
+        return
+    }
+    var musics []musicEntry
+    if err := json.Unmarshal(data, &musics); err != nil {
+        log.Printf("ジャケット同期: musics.json の解析に失敗しました: %v", err)
+        return
+    }
+
+    dir := "/app/assets/jackets"
+    if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+        log.Printf("ジャケット同期: ディレクトリの作成に失敗しました: %v", err)
+        return
+    }
+
+    client := &http.Client{Timeout: 30 * time.Second}
+    downloaded, skipped, failed := 0, 0, 0
+    for _, m := range musics {
+        if m.AssetbundleName == "" {
+            continue
+        }
+        dest := dir + "/" + m.AssetbundleName + ".png"
+        if _, err := os.Stat(dest); err == nil {
+            skipped++
+            continue
+        }
+        url := "https://storage.sekai.best/sekai-jp-assets/music/jacket/" +
+            m.AssetbundleName + "/" + m.AssetbundleName + ".png"
+        if err := downloadFile(client, url, dest); err != nil {
+            log.Printf("ジャケット取得失敗 (%s): %v", m.AssetbundleName, err)
+            failed++
+            continue
+        }
+        downloaded++
+        time.Sleep(100 * time.Millisecond)
+    }
+    log.Printf("ジャケット同期完了: 新規 %d 件 / 既存 %d 件 / 失敗 %d 件", downloaded, skipped, failed)
+}
+
+// downloadFile は URL の内容を dest に保存する（一時ファイルを経由し、
+// 途中失敗で中途半端なファイルを残さない）。
+func downloadFile(client *http.Client, url string, dest string) error {
+    resp, err := client.Get(url)
+    if err != nil {
+        return err
+    }
+    defer resp.Body.Close()
+
+    if resp.StatusCode != http.StatusOK {
+        return fmt.Errorf("ダウンロード失敗: ステータスコード %d", resp.StatusCode)
+    }
+
+    tmp := dest + ".tmp"
+    file, err := os.Create(tmp)
+    if err != nil {
+        return err
+    }
+    if _, err := io.Copy(file, resp.Body); err != nil {
+        file.Close()
+        os.Remove(tmp)
+        return err
+    }
+    if err := file.Close(); err != nil {
+        os.Remove(tmp)
+        return err
+    }
+    return os.Rename(tmp, dest)
 }
