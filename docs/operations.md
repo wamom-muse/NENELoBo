@@ -5,7 +5,7 @@
 ## 構成
 
 - サーバー上の配置: `~/NENELoBo-live`
-- compose はリポジトリの `docker-compose.prod.yml` を使う（サーバー独自の compose は廃止済み）
+- compose はリポジトリの `docker-compose.prod.yml` を使う
 - イメージは GitHub Actions が main への push で GHCR にビルド＆push する（`:latest` とコミット sha タグ）
 - サーバー側ではビルドしない
 
@@ -39,5 +39,4 @@ GHCR にはコミット sha タグのイメージも残っている。戻した�
 
 ## 注意
 
-- 旧サーバー独自 compose は `docker-compose.yml.server-bak-20261210` として保管してある（もう使わない）
-- labeling-app（:53750）は認証なし。Tailscale / LAN の内側だけで公開すること
+- labeling-app（:53750）は認証なし。
