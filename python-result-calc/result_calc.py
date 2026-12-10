@@ -966,10 +966,10 @@ def ocr_endpoint():
     file = request.files["image"]
 
     # MIMEタイプチェック
-    if file.mimetype not in ["image/png", "image/jpeg"]:
+    if file.mimetype not in ["image/png", "image/jpeg", "image/webp"]:
         logging.error("Invalid file type")
         return jsonify(
-            {"error": "Invalid file type. Only PNG and JPEG are allowed."}
+            {"error": "Invalid file type. Only PNG, JPEG and WebP are allowed."}
         ), 400
 
     # 最大ファイルサイズのチェック

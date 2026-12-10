@@ -173,10 +173,13 @@ def load_pairs(images_dir):
 
 
 def _image_content_type(filename):
-    # result-calc はパートの Content-Type が image/png か image/jpeg の
+    # result-calc はパートの Content-Type が image/png / jpeg / webp の
     # ときだけ受け付ける（それ以外は 400）ため、拡張子から正しく付ける
-    if Path(filename).suffix.lower() in (".jpg", ".jpeg"):
+    suffix = Path(filename).suffix.lower()
+    if suffix in (".jpg", ".jpeg"):
         return "image/jpeg"
+    if suffix == ".webp":
+        return "image/webp"
     return "image/png"
 
 
