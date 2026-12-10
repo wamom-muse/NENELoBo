@@ -526,7 +526,7 @@ document.getElementById('unlabel').onclick = async () => {
   const r = await fetch('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
   const j = await r.json();
   await select(current);
-  if (j.discord_edit === 'ok') document.getElementById('msg').textContent = 'ラベルを消して、Discord のメッセージも元の予測に戻したよ';
+  if (j.discord_edit === 'ok') document.getElementById('msg').textContent = 'ラベルを消して、Discord のメッセージも元の表示に戻したよ';
 };
 document.getElementById('discard').onclick = async () => {
   await fetch('/api/discard/' + encodeURIComponent(current), { method: 'POST' });

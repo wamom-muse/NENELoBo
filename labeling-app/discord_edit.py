@@ -2,7 +2,9 @@
 
 bot が .ocr.json に記録した discord 情報（channel_id / message_id / format）
 を使い、メッセージ本文をラベルの内容で編集する。ラベルを消した場合は
-元の予測の表示に戻す。対象は1人リザルト形式（format == "single"）のみ。
+元の表示に戻す。対象は次の2形式:
+- "single": 1人リザルトの認識結果メッセージ（元に戻す先は元の予測表示）
+- "failed": OCR 失敗メッセージ（元に戻す先は bot が記録した失敗文そのもの）
 
 DISCORD_TOKEN が無い環境では何もしない（skipped）。
 """
@@ -68,13 +70,16 @@ def sync_message(prediction, label):
     if not isinstance(prediction, dict):
         return "skipped"
     d = prediction.get("discord")
-    if not isinstance(d, dict) or d.get("format") != "single":
+    if not isinstance(d, dict) or d.get("format") not in ("single", "failed"):
         return "skipped"
     if label is not None:
         rows = label.get("players") or []
         if not rows:
             return "skipped"
         content = render_single(rows[0], label.get("song_title"), label.get("difficulty"))
+    elif d.get("format") == "failed":
+        # ラベルを消したら、失敗メッセージの元の文面に戻す
+        content = d.get("original_content") or "OCR処理に失敗しました。"
     else:
         rows = prediction.get("results") or []
         if not rows:
