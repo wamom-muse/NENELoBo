@@ -575,27 +575,114 @@ def extract_score_with_easyocr(image):
     return numbers
 
 
-def extract_counts_lenient(right_half):
-    """低画質画像向けの最終フォールバック読み取り。
+def _unsharp(image, sigma=3, amount=1.5):
+    """アンシャープマスクでぼけを補正する。"""
+    blur = cv2.GaussianBlur(image, (0, 0), sigma)
+    return cv2.addWeighted(image, 1 + amount, blur, -amount, 0)
 
-    固定パラメータ全滅時に使う。グレースケール→メディアンフィルタ(5)で
-    数字に重なる細い縦筋ノイズを消し、数字 allowlist で読むことで、
-    薄い「0000」行も含めて5行分を拾う。受理条件は通常経路と同じ
-    （5つ以上の数字・PERFECT が 0 でない・GREAT が PERFECT の1.5倍未満）。
-    読めなければ None を返す。
+
+def _wiener_deblur(gray, sigma=1.5, K=0.001):
+    """ガウスPSFを仮定したWienerデコンボリューション（ぼけ補正）。"""
+    rows, cols = gray.shape
+    y, x = np.mgrid[-rows // 2 : rows // 2, -cols // 2 : cols // 2]
+    psf = np.exp(-(x**2 + y**2) / (2 * sigma**2))
+    psf /= psf.sum()
+    H = np.fft.fft2(np.fft.ifftshift(psf))
+    G = np.fft.fft2(gray.astype(np.float64))
+    F = np.conj(H) / (np.abs(H) ** 2 + K) * G
+    out = np.real(np.fft.ifft2(F))
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _read_counts_candidate(gray, median_ksize):
+    """グレースケール画像から数字allowlistで判定カウント候補を読む。
+
+    受理条件は通常経路と同じ（5つ以上の数字・PERFECT が 0 でない・
+    GREAT が PERFECT の1.5倍未満）。(値リスト, 平均信頼度) か None。
+    """
+    denoised = cv2.medianBlur(gray, median_ksize)
+    numbers = []
+    confidences = []
+    for _, text, conf in reader.readtext(
+        denoised, detail=1, allowlist="0123456789"
+    ):
+        digits = re.sub(r"\D", "", text)
+        if digits:
+            numbers.append(int(digits))
+            confidences.append(conf)
+    if len(numbers) < 5:
+        return None
+    values = numbers[:5]
+    if values[0] == 0 or (values[0] > 0 and values[1] >= values[0] * 1.5):
+        return None
+    return values, sum(confidences[:5]) / 5
+
+
+def extract_counts_candidates(right_half):
+    """複数の前処理で判定カウント候補を集める（重複は信頼度の高い方を残す）。
+
+    低画質・ぼけ画像では前処理ごとに誤読の出方が変わるため、候補を
+    複数作って総ノーツ数との一致で選別する（select_counts）。
+    """
+    gray = cv2.cvtColor(right_half, cv2.COLOR_BGR2GRAY)
+    recipes = [
+        (gray, 5),  # 縦筋ノイズ除去（低画質の基本形）
+        (gray, 3),
+        (cv2.cvtColor(_unsharp(right_half), cv2.COLOR_BGR2GRAY), 5),
+        (_wiener_deblur(gray), 5),  # ぼけ補正
+    ]
+    candidates = {}
+    for image, median_ksize in recipes:
+        try:
+            result = _read_counts_candidate(image, median_ksize)
+        except Exception as e:
+            logging.warning(f"[lenient] 候補読み取りで例外: {e}")
+            continue
+        if result is None:
+            continue
+        values, confidence = result
+        key = tuple(values)
+        if key not in candidates or confidence > candidates[key][1]:
+            candidates[key] = (values, confidence)
+    return list(candidates.values())
+
+
+def select_counts(candidates, title):
+    """候補から判定カウントを選ぶ。(値リスト, 平均信頼度, 総ノーツ一致) か None。
+
+    曲名が分かっていれば、合計がその曲の総ノーツ数（いずれかの難易度）に
+    一致する候補を正とする。一致する候補が無く、最も信頼度の高い候補も
+    低信頼度なら、誤った数値を返すより失敗として None を返す。
+    """
+    if not candidates:
+        return None
+    if title:
+        totals = set(load_total_notes_map().get(title, {}).values())
+        matched = [c for c in candidates if sum(c[0]) in totals]
+        if matched:
+            values, confidence = max(matched, key=lambda c: c[1])
+            return values, confidence, True
+        values, confidence = max(candidates, key=lambda c: c[1])
+        if confidence >= 0.75:
+            # マスターデータが古い等の可能性を考え、高信頼度なら採用する
+            return values, confidence, False
+        logging.warning(
+            f"[lenient] 総ノーツ数に一致する候補が無く棄却: {candidates}"
+        )
+        return None
+    values, confidence = max(candidates, key=lambda c: c[1])
+    return values, confidence, False
+
+
+def extract_counts_lenient(right_half, title=None):
+    """低画質・ぼけ画像向けの最終フォールバック読み取り。
+
+    複数の前処理で候補を作り、曲名が分かれば総ノーツ数との一致で
+    選別する。読めなければ None を返す。
     """
     try:
-        gray = cv2.cvtColor(right_half, cv2.COLOR_BGR2GRAY)
-        denoised = cv2.medianBlur(gray, 5)
-        results = reader.readtext(denoised, detail=0, allowlist="0123456789")
-        numbers = [re.sub(r"\D", "", text) for text in results]
-        numbers = [num for num in numbers if num]
-        if len(numbers) < 5:
-            return None
-        values = [int(num) for num in numbers[:5]]
-        if values[0] == 0 or (values[0] > 0 and values[1] >= values[0] * 1.5):
-            return None
-        return values
+        selected = select_counts(extract_counts_candidates(right_half), title)
+        return selected[0] if selected else None
     except Exception as e:
         logging.warning(f"[lenient] フォールバック読み取りで例外: {e}")
         return None
@@ -640,22 +727,8 @@ def handle_versus_screen(img):
     if perfect_box is None or miss_box is None:
         return None
 
-    # ラベルの左側が投稿者の数値列
-    label_w = perfect_box[2] - perfect_box[0]
-    row_span = miss_box[3] - perfect_box[1]
-    col_x1 = int(perfect_box[0] - label_w * 0.08)
-    col_x0 = max(0, int(perfect_box[0] - label_w * 1.25))
-    col_y0 = max(0, int(perfect_box[1] - row_span * 0.08))
-    col_y1 = min(h, int(miss_box[3] + row_span * 0.08))
-    left_col = img[col_y0:col_y1, col_x0:col_x1]
-    values = extract_counts_lenient(left_col) if left_col.size else None
-    if values is None:
-        logging.warning("対戦画面: 左列の数値を読めなかった")
-        return {"results": []}
-    perfect_val, great_val, good_val, bad_val, miss_val = values
-    score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
-
     # 曲名テキストは画面にないため、上部中央のジャケット照合で特定する
+    # （数値候補の選別に総ノーツ数を使うので先に特定する）
     song_title = None
     try:
         crop = detect_jacket_crop(
@@ -669,6 +742,25 @@ def handle_versus_screen(img):
     except Exception as e:
         logging.warning(f"対戦画面のジャケット照合で例外: {e}")
 
+    # ラベルの左側が投稿者の数値列
+    label_w = perfect_box[2] - perfect_box[0]
+    row_span = miss_box[3] - perfect_box[1]
+    col_x1 = int(perfect_box[0] - label_w * 0.08)
+    col_x0 = max(0, int(perfect_box[0] - label_w * 1.25))
+    col_y0 = max(0, int(perfect_box[1] - row_span * 0.08))
+    col_y1 = min(h, int(miss_box[3] + row_span * 0.08))
+    left_col = img[col_y0:col_y1, col_x0:col_x1]
+    values = (
+        extract_counts_lenient(left_col, title=song_title)
+        if left_col.size
+        else None
+    )
+    if values is None:
+        logging.warning("対戦画面: 左列の数値を読めなかった")
+        return {"results": []}
+    perfect_val, great_val, good_val, bad_val, miss_val = values
+    score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
+
     # 難易度も表示されないため、総ノーツ数から逆引きする
     song_difficulty = None
     song_level = None
@@ -679,6 +771,119 @@ def handle_versus_screen(img):
 
     logging.info(
         f"対戦画面を認識: {song_title} {song_difficulty} {values} score={score}"
+    )
+    return {
+        "results": [
+            {
+                "song_difficulty": song_difficulty,
+                "song_title": song_title,
+                "song_level": song_level,
+                "player": 1,
+                "perfect": perfect_val,
+                "great": great_val,
+                "good": good_val,
+                "bad": bad_val,
+                "miss": miss_val,
+                "score": score,
+            }
+        ]
+    }
+
+
+def _levenshtein(a, b):
+    """編集距離（小さい文字列用）。"""
+    if len(a) < len(b):
+        a, b = b, a
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(
+                min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb))
+            )
+        previous = current
+    return previous[-1]
+
+
+def find_label_boxes_fuzzy(img):
+    """ぼけ画像向けに PERFECT/MISS ラベル位置を曖昧一致で探す。
+
+    img は 1800x1080 リサイズ済み画像。素の画像とアンシャープ画像の
+    両方で OCR し、編集距離2以内のトークンをラベル候補とする。
+    (perfect_box, miss_box) か None を返す。box は (x0, y0, x1, y1)。
+    """
+    h, w = img.shape[:2]
+    left = img[:, : int(w * 0.6)]
+    perfect_candidates = []
+    miss_candidates = []
+    for image in (left, _unsharp(left)):
+        for bbox, text, conf in reader.readtext(image, detail=1):
+            letters = re.sub(r"[^A-Z]", "", text.upper())
+            if len(letters) < 4:
+                continue
+            xs = [p[0] for p in bbox]
+            ys = [p[1] for p in bbox]
+            box = (min(xs), min(ys), max(xs), max(ys))
+            if box[0] > w * 0.5:
+                continue
+            d_perfect = _levenshtein(letters, "PERFECT")
+            if d_perfect <= 2:
+                perfect_candidates.append((d_perfect, -conf, box))
+            d_miss = _levenshtein(letters, "MISS")
+            if d_miss <= 2:
+                miss_candidates.append((d_miss, -conf, box))
+    if not perfect_candidates or not miss_candidates:
+        return None
+    perfect_box = min(perfect_candidates)[2]
+    miss_box = min(miss_candidates)[2]
+    # 位置関係の妥当性（MISS が PERFECT より十分下、左端が揃っている）
+    if miss_box[1] < perfect_box[1] + h * 0.1:
+        return None
+    if abs(miss_box[0] - perfect_box[0]) > w * 0.05:
+        return None
+    return perfect_box, miss_box
+
+
+def handle_blur_fallback(img, song_title):
+    """ラベル領域が検出できなかった画像向けの最終フォールバック。
+
+    ぼけで Tesseract が PERFECT/MISS を見つけられない場合に、曖昧一致で
+    ラベル位置を推定し、候補読み取り＋総ノーツ数選別で数値を確定する。
+    img は 1800x1080 リサイズ済み画像。結果 dict か None を返す。
+    """
+    found = find_label_boxes_fuzzy(img)
+    if found is None:
+        return None
+    perfect_box, miss_box = found
+    base_length = miss_box[3] - perfect_box[1]
+    square_width = int(base_length * 1.3)
+    square_height = int(base_length * 1.2)
+    x_label = max(0, int(perfect_box[0] - base_length * 0.1))
+    y_label = max(0, int(perfect_box[1] - base_length * 0.1))
+    crop = img[y_label : y_label + square_height, x_label : x_label + square_width]
+    if crop.size == 0:
+        return None
+    right_half = crop[:, crop.shape[1] // 2 :]
+    selected = select_counts(extract_counts_candidates(right_half), song_title)
+    if selected is None:
+        return None
+    values, confidence, total_matched = selected
+    if not total_matched and confidence < 0.75:
+        # 総ノーツ数で裏が取れず信頼度も低い読みは採用しない
+        logging.warning(
+            f"ぼけフォールバック: 裏付け不足のため棄却 {values} conf={confidence:.2f}"
+        )
+        return None
+    perfect_val, great_val, good_val, bad_val, miss_val = values
+    score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
+    song_difficulty = None
+    song_level = None
+    if song_title:
+        song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
+        if song_difficulty:
+            song_level = load_level_map().get((song_title, song_difficulty))
+    logging.info(
+        f"ぼけフォールバックで認識: {song_title} {song_difficulty} {values} score={score}"
     )
     return {
         "results": [
@@ -870,6 +1075,8 @@ def ocr_endpoint():
     song_level = None
     song_title = None
     target = None
+    # 難易度ラベル自体が読めたかどうか（レベル逆引き由来は総ノーツ数で上書き可）
+    difficulty_from_label = difficulty_info is not None
 
     if difficulty_info:
         _, diff_y, _ = difficulty_info
@@ -1084,8 +1291,8 @@ def ocr_endpoint():
                     continue
 
         if not ocr_success:
-            # 最終フォールバック（低画質画像向け: メディアン除ノイズ＋数字allowlist）
-            fallback_values = extract_counts_lenient(right_half)
+            # 最終フォールバック（低画質・ぼけ向け: 候補読み取り＋総ノーツ数選別）
+            fallback_values = extract_counts_lenient(right_half, title=song_title)
             if fallback_values is not None:
                 perfect_val, great_val, good_val, bad_val, miss_val = fallback_values
                 score = math.floor(
@@ -1133,8 +1340,19 @@ def ocr_endpoint():
             summary_lines.append(f"Player_{player_number}: 状態=認識失敗")
         player_number += 1
 
-    # 難易度が読めなかった場合、判定カウント合計（総ノーツ数）から逆引きする
-    if song_difficulty is None and song_title:
+    # ラベル領域が検出できなかった場合の最終フォールバック（ぼけ画像向け）
+    if not label_regions:
+        try:
+            blur_result = handle_blur_fallback(img, song_title)
+        except Exception as e:
+            logging.warning(f"ぼけフォールバックで例外: {e}")
+            blur_result = None
+        if blur_result is not None:
+            return jsonify(blur_result)
+
+    # 難易度が読めなかった場合（またはレベル逆引き由来の場合）、
+    # 判定カウント合計（総ノーツ数）から逆引きして確定する
+    if song_title and (song_difficulty is None or not difficulty_from_label):
         for player_score in all_player_scores:
             if "perfect" not in player_score:
                 continue
@@ -1143,7 +1361,7 @@ def ocr_endpoint():
                 for key in ("perfect", "great", "good", "bad", "miss")
             )
             derived = derive_difficulty_by_total_notes(song_title, total_notes)
-            if derived:
+            if derived and derived != song_difficulty:
                 song_difficulty = derived
                 song_level = load_level_map().get((song_title, derived))
                 for ps in all_player_scores:
