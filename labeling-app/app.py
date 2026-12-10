@@ -280,20 +280,57 @@ def api_evaluate():
     return jsonify(evaluate_pairs(load_pairs(IMAGES_DIR)))
 
 
+def select_replay_pairs(pairs, limit):
+    """リプレイ対象を選ぶ。手入力ラベル（人間の正解）を優先し、
+    余った枠を「予測で確定」の新しい順で埋める。
+
+    予測で確定したラベルは旧コードの予測そのものなので、回帰確認には
+    なるが情報量は手入力より低い。ラベルが増えても上限で止まらないよう、
+    エラーではなく選別で対応する。
+    """
+    def labeled_at(pair):
+        return str(pair["label"].get("labeled_at") or pair["image"])
+
+    manual = [p for p in pairs if p["label"].get("source") != "ocr-confirmed"]
+    confirmed = [p for p in pairs if p["label"].get("source") == "ocr-confirmed"]
+    manual.sort(key=labeled_at, reverse=True)
+    confirmed.sort(key=labeled_at, reverse=True)
+    selected = manual[:limit]
+    if len(selected) < limit:
+        selected += confirmed[: limit - len(selected)]
+    return selected
+
+
 @app.route("/api/evaluate/replay", methods=["POST"])
 def api_evaluate_replay():
     # ラベル画像を現在の result-calc に送り直して計測（改修の前後比較用）
     pairs = load_pairs(IMAGES_DIR)
     if not pairs:
         return jsonify({"error": "ラベルがまだありません"}), 400
-    if len(pairs) > REPLAY_MAX:
-        return jsonify({"error": f"ラベルが多すぎます（上限 {REPLAY_MAX} 件）"}), 400
+    body = request.get_json(silent=True) or {}
     try:
-        replayed = replay_pairs(IMAGES_DIR, pairs, RESULT_CALC_URL)
+        limit = int(body.get("limit", REPLAY_MAX))
+    except (TypeError, ValueError):
+        limit = REPLAY_MAX
+    limit = max(1, min(limit, 500))
+    selected = select_replay_pairs(pairs, limit)
+    try:
+        replayed = replay_pairs(IMAGES_DIR, selected, RESULT_CALC_URL)
     except Exception as e:
         return jsonify({"error": f"result-calc への接続に失敗しました: {e}"}), 502
     result = evaluate_pairs(replayed)
     result["mode"] = "replay"
+    result["replay"] = {
+        "total_labels": len(pairs),
+        "selected": len(selected),
+        "manual_selected": sum(
+            1 for p in selected if p["label"].get("source") != "ocr-confirmed"
+        ),
+        "confirmed_selected": sum(
+            1 for p in selected if p["label"].get("source") == "ocr-confirmed"
+        ),
+        "skipped": len(pairs) - len(selected),
+    }
     return jsonify(result)
 
 
@@ -304,41 +341,101 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>教師データ入力 - NENELoBo</title>
 <style>
-  body { font-family: sans-serif; margin: 16px; background: #f6f6f8; color: #222; }
-  h1 { font-size: 20px; }
-  #progress { font-weight: bold; margin-bottom: 12px; }
-  .layout { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
-  #list { width: 300px; max-height: 80vh; overflow-y: auto; background: #fff; border-radius: 8px; padding: 8px; }
-  #list h2 { font-size: 15px; margin: 8px 4px; }
-  .thumb { display: flex; gap: 8px; align-items: center; padding: 6px; border-radius: 6px; cursor: pointer; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    font-family: sans-serif; margin: 0; background: #f6f6f8; color: #222;
+    display: flex; flex-direction: column; height: 100dvh; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 8px 14px; background: #fff; border-bottom: 1px solid #ddd;
+  }
+  header h1 { font-size: 16px; margin: 0; white-space: nowrap; }
+  #progress { font-weight: bold; font-size: 13px; white-space: nowrap; }
+  #stats { font-size: 12px; color: #444; flex: 1; min-width: 200px; }
+  .replay-controls { display: flex; gap: 6px; align-items: center; }
+  .replay-controls select { padding: 5px; font-size: 13px; }
+  .layout { flex: 1; min-height: 0; display: flex; gap: 10px; padding: 10px; }
+  #list {
+    width: 252px; flex-shrink: 0; overflow-y: auto; background: #fff;
+    border-radius: 8px; padding: 6px 8px;
+  }
+  #list h2 { font-size: 13px; margin: 8px 4px 4px; color: #555; }
+  .thumb { display: flex; gap: 8px; align-items: center; padding: 4px; border-radius: 6px; cursor: pointer; }
   .thumb:hover { background: #eef; }
   .thumb.selected { background: #dde8ff; }
-  .thumb img { width: 72px; height: 44px; object-fit: cover; border-radius: 4px; }
-  .thumb .nm { font-size: 11px; word-break: break-all; }
-  #main { flex: 1; min-width: 320px; background: #fff; border-radius: 8px; padding: 16px; }
-  #main img.view { max-width: 100%; border-radius: 6px; }
-  label.f { display: block; margin: 10px 0 4px; font-size: 13px; font-weight: bold; }
-  input[type=text], select { width: 100%; padding: 8px; font-size: 15px; box-sizing: border-box; }
-  table { border-collapse: collapse; margin-top: 6px; }
-  th, td { border: 1px solid #ccc; padding: 4px; font-size: 13px; text-align: center; }
-  td input { width: 64px; padding: 6px; font-size: 15px; text-align: right; }
-  button { padding: 10px 18px; font-size: 15px; border: none; border-radius: 6px; cursor: pointer; }
-  #save { background: #3b6fe0; color: #fff; margin-top: 14px; }
-  #confirm { background: #0a7d2c; color: #fff; margin-top: 14px; margin-right: 8px; }
+  .thumb img { width: 56px; height: 34px; object-fit: cover; border-radius: 4px; flex-shrink: 0; }
+  .thumb .nm { font-size: 10px; word-break: break-all; color: #555; }
+  #main {
+    flex: 1; min-width: 0; background: #fff; border-radius: 8px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  #empty { padding: 24px; color: #777; }
+  #editor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #imageWrap {
+    flex: 1; min-height: 0; background: #23232e; display: flex;
+    align-items: center; justify-content: center; position: relative;
+  }
+  #view { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; }
+  #fname {
+    position: absolute; left: 8px; bottom: 6px; font-size: 11px; color: #fff;
+    background: rgba(0,0,0,.55); padding: 2px 8px; border-radius: 4px;
+  }
+  #zoomHint {
+    position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #ddd;
+    background: rgba(0,0,0,.45); padding: 2px 8px; border-radius: 4px;
+  }
+  #form { padding: 10px 14px 12px; border-top: 1px solid #e3e3e8; }
+  .row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  .field { display: flex; flex-direction: column; gap: 3px; }
+  .field.grow { flex: 2; min-width: 180px; }
+  .field label { font-size: 12px; font-weight: bold; color: #444; }
+  input[type=text], select {
+    padding: 7px 8px; font-size: 15px; border: 1px solid #bbb; border-radius: 5px;
+  }
+  .field input, .field select { width: 100%; }
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #ccc; padding: 2px 3px; font-size: 12px; text-align: center; }
+  th { background: #f0f0f4; font-weight: bold; }
+  td input { width: 62px; padding: 5px 4px; font-size: 15px; text-align: right; border: none; }
+  button { padding: 9px 16px; font-size: 14px; border: none; border-radius: 6px; cursor: pointer; }
+  #save { background: #3b6fe0; color: #fff; }
+  #confirm { background: #0a7d2c; color: #fff; }
   #confirm:disabled { background: #9db8a4; cursor: default; }
   .badge { display: inline-block; font-size: 10px; font-weight: bold; padding: 1px 6px; border-radius: 8px; margin-top: 2px; }
   .badge.pred { background: #fff3cd; color: #7a5b00; }
   .badge.conf { background: #d3f2dc; color: #0a7d2c; }
-  #hint { margin-top: 8px; font-size: 13px; color: #7a5b00; }
-  .sub { background: #e5e5ea; color: #222; font-size: 13px; padding: 6px 10px; }
-  #msg { margin-top: 10px; color: #0a7d2c; font-weight: bold; }
+  #hint { font-size: 12px; color: #7a5b00; }
+  .sub { background: #e5e5ea; color: #222; font-size: 12px; padding: 6px 10px; }
+  #msg { font-size: 13px; color: #0a7d2c; font-weight: bold; }
+  #overlay {
+    position: fixed; inset: 0; background: rgba(10,10,16,.94); z-index: 50;
+    display: none; align-items: center; justify-content: center; cursor: zoom-out;
+  }
+  #overlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  @media (max-width: 760px) {
+    .layout { flex-direction: column; }
+    #list { width: auto; max-height: 168px; }
+    #imageWrap { min-height: 30dvh; }
+    td input { width: 52px; }
+  }
 </style>
 </head>
 <body>
-<h1>教師データ入力（result-calc 評価・学習用）</h1>
-<div id="progress">読み込み中…</div>
-<div id="stats" style="margin-bottom:12px; font-size:13px;"></div>
-<button class="sub" id="replay" type="button" style="margin-bottom:12px;">現在のコードで再計測（リプレイ）</button>
+<header>
+  <h1>教師データ入力</h1>
+  <div id="progress">読み込み中…</div>
+  <div id="stats"></div>
+  <div class="replay-controls">
+    <select id="replayLimit" title="リプレイ件数（手入力ラベル優先）">
+      <option value="50" selected>50件・手入力優先</option>
+      <option value="100">100件・手入力優先</option>
+      <option value="500">全件</option>
+    </select>
+    <button class="sub" id="replay" type="button">現在のコードで再計測（リプレイ）</button>
+  </div>
+</header>
 <div class="layout">
   <div id="list">
     <h2>未入力</h2>
@@ -351,34 +448,51 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="main">
     <div id="empty">左のリストから画像を選んでね</div>
     <div id="editor" style="display:none">
-      <img class="view" id="view" alt="">
-      <div class="nm" id="fname"></div>
-      <label class="f">曲名</label>
-      <input type="text" id="song_title" list="titles" placeholder="曲名">
-      <datalist id="titles"></datalist>
-      <label class="f">難易度</label>
-      <select id="difficulty">
-        <option>EASY</option><option>NORMAL</option><option>HARD</option>
-        <option>EXPERT</option><option selected>MASTER</option><option>APPEND</option>
-      </select>
-      <label class="f">レベル（例: 32、37.5）</label>
-      <input type="text" id="level" placeholder="レベル">
-      <label class="f">判定数</label>
-      <table id="players">
-        <thead><tr><th>Player</th><th>PERFECT</th><th>GREAT</th><th>GOOD</th><th>BAD</th><th>MISS</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
-      <button class="sub" id="addPlayer" type="button">＋ プレイヤー追加</button>
-      <div id="hint" style="display:none"></div>
-      <br>
-      <button id="confirm" type="button" style="display:none">✓ 予測のまま確定</button>
-      <button id="save" type="button">保存して次へ</button>
-      <button class="sub" id="unlabel" type="button">ラベルを消す</button>
-      <button class="sub" id="discard" type="button">リザルトじゃない（対象外）</button>
-      <div id="msg"></div>
+      <div id="imageWrap">
+        <img id="view" alt="">
+        <div id="fname"></div>
+        <div id="zoomHint">クリックで拡大</div>
+      </div>
+      <div id="form">
+        <div class="row">
+          <div class="field grow">
+            <label>曲名</label>
+            <input type="text" id="song_title" list="titles" placeholder="曲名">
+            <datalist id="titles"></datalist>
+          </div>
+          <div class="field">
+            <label>難易度</label>
+            <select id="difficulty">
+              <option>EASY</option><option>NORMAL</option><option>HARD</option>
+              <option>EXPERT</option><option selected>MASTER</option><option>APPEND</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>レベル</label>
+            <input type="text" id="level" placeholder="例: 32" size="6">
+          </div>
+          <div class="field">
+            <label>判定数</label>
+            <table id="players">
+              <thead><tr><th>Player</th><th>PERFECT</th><th>GREAT</th><th>GOOD</th><th>BAD</th><th>MISS</th><th></th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <button class="sub" id="addPlayer" type="button">＋ プレイヤー追加</button>
+        </div>
+        <div class="row" style="margin-top:10px; align-items:center;">
+          <button id="confirm" type="button" style="display:none">✓ 予測のまま確定</button>
+          <button id="save" type="button">保存して次へ</button>
+          <button class="sub" id="unlabel" type="button">ラベルを消す</button>
+          <button class="sub" id="discard" type="button">リザルトじゃない（対象外）</button>
+          <span id="hint" style="display:none"></span>
+          <span id="msg"></span>
+        </div>
+      </div>
     </div>
   </div>
 </div>
+<div id="overlay"><img id="overlayImg" alt=""></div>
 <script>
 let current = null;
 const KEYS = ['perfect','great','good','bad','miss'];
@@ -449,7 +563,7 @@ async function select(name) {
   current = name;
   prefilled = false;
   document.getElementById('empty').style.display = 'none';
-  document.getElementById('editor').style.display = 'block';
+  document.getElementById('editor').style.display = 'flex';
   document.getElementById('view').src = '/images/' + encodeURIComponent(name);
   document.getElementById('fname').textContent = name;
   document.getElementById('msg').textContent = '';
@@ -482,8 +596,8 @@ async function select(name) {
       prefilled = true;
       confirmBtn.style.display = 'inline-block';
       confirmBtn.disabled = false;
-      hint.style.display = 'block';
-      hint.textContent = 'OCR の予測を入力しておいたよ。合っていたら「予測のまま確定」、違ったら直して「保存して次へ」。';
+      hint.style.display = 'inline';
+      hint.textContent = '予測を入力済み。合っていたら「予測のまま確定」、違ったら直して「保存して次へ」。';
     } else {
       addPlayerRow();
     }
@@ -494,6 +608,13 @@ document.getElementById('editor').addEventListener('input', () => {
   if (prefilled) document.getElementById('confirm').disabled = true;
 });
 document.getElementById('addPlayer').onclick = () => addPlayerRow();
+// 画像クリックで全画面拡大（細部確認用）、もう一度クリックで戻る
+const overlay = document.getElementById('overlay');
+document.getElementById('view').onclick = () => {
+  document.getElementById('overlayImg').src = document.getElementById('view').src;
+  overlay.style.display = 'flex';
+};
+overlay.onclick = () => { overlay.style.display = 'none'; };
 async function submit(source) {
   const players = [...document.querySelectorAll('#players tbody tr')].map(tr => {
     const o = {};
@@ -538,11 +659,15 @@ function fmtRate(x) { return x.rate === null ? 'n/a' : (x.rate * 100).toFixed(1)
 function renderStats(m, label) {
   const c = m.counts;
   const counts = ['perfect','great','good','bad','miss'].map(k => `${k.toUpperCase()} ${fmtRate(c[k])}`).join(' / ');
-  document.getElementById('stats').innerHTML =
+  let text =
     `<b>精度（${label}・評価 ${m.evaluated} 件）</b>: 完全一致 ${fmtRate(m.images_full_match)}` +
     ` / 曲名 ${fmtRate(m.title)}（null ${m.title.null_predictions}件）` +
     ` / 難易度 ${fmtRate(m.difficulty)} / 判定数 ${counts}` +
     (m.without_prediction ? ` / 予測なしのラベル ${m.without_prediction} 件` : '');
+  if (m.replay && m.replay.skipped > 0) {
+    text += `（全${m.replay.total_labels}件中 手入力${m.replay.manual_selected}件＋予測確定${m.replay.confirmed_selected}件を選別）`;
+  }
+  document.getElementById('stats').innerHTML = text;
 }
 async function loadStats() {
   try {
@@ -555,7 +680,11 @@ document.getElementById('replay').onclick = async () => {
   btn.disabled = true;
   btn.textContent = '計測中…（画像1件ごとに数秒かかります）';
   try {
-    const r = await fetch('/api/evaluate/replay', { method: 'POST' });
+    const limit = Number(document.getElementById('replayLimit').value);
+    const r = await fetch('/api/evaluate/replay', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ limit })
+    });
     const m = await r.json();
     if (!r.ok) { alert('エラー: ' + (m.error || r.status)); return; }
     renderStats(m, 'リプレイ・現在のコード');
@@ -571,7 +700,6 @@ loadStats();
 </body>
 </html>
 """
-
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
