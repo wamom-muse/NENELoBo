@@ -10,6 +10,7 @@ import sqlite3
 import struct
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -76,6 +77,135 @@ def load_level_map():
         logging.warning(f"レベル表の読み込みに失敗: {e}")
     _LEVEL_MAP = level_map
     return _LEVEL_MAP
+
+
+_PRONUNCIATION_DATA = None
+_TITLES = None
+
+
+def load_pronunciation_data():
+    """song-pronu が生成した song_pronunciation.json を読み込む（キャッシュ付き）。
+
+    各曲に、その曲だけに現れる読みの断片（search_phrases）が入っている。
+    """
+    global _PRONUNCIATION_DATA
+    if _PRONUNCIATION_DATA is not None:
+        return _PRONUNCIATION_DATA
+    data = []
+    try:
+        with open("/app/assets/song_pronunciation.json", encoding="utf-8") as f:
+            data = json.load(f)
+        logging.info(f"曲読みデータを読み込んだ: {len(data)} 件")
+    except Exception as e:
+        logging.warning(f"曲読みデータの読み込みに失敗: {e}")
+    _PRONUNCIATION_DATA = data
+    return _PRONUNCIATION_DATA
+
+
+def load_titles():
+    global _TITLES
+    if _TITLES is not None:
+        return _TITLES
+    titles = []
+    try:
+        with open("/app/assets/musics.json", encoding="utf-8") as f:
+            titles = [song["title"] for song in json.load(f) if song.get("title")]
+    except Exception as e:
+        logging.warning(f"曲名一覧の読み込みに失敗: {e}")
+    _TITLES = titles
+    return _TITLES
+
+
+def katakana_to_hiragana(text: str) -> str:
+    """カタカナをひらがなに正規化する（song-pronu と同じ変換）。"""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFC", text)
+    katakana = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヰヱヲンガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポァィゥェォッャュョヮヴヵヶー"
+    hiragana = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわゐゑをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽぁぃぅぇぉっゃゅょゎゔゕゖー"
+    return text.translate(str.maketrans(katakana, hiragana))
+
+
+def normalize_for_phrase_match(text: str) -> str:
+    """フレーズ照合用に、かなへ寄せて空白・記号を落とす。"""
+    text = katakana_to_hiragana(text or "")
+    return re.sub(r"[\s　・:：/／\-—_.,、。!！?？'\"“”‘’()（）\[\]【】]", "", text)
+
+
+def match_song_title(target, fragments):
+    """曲名判定。Levenshtein 近接 → ユニークフレーズ → 読み全文 →
+    2文字フレーズ → Levenshtein（閾値付き）の順に試す。
+
+    target: 曲名らしい OCR テキスト（Levenshtein 用）
+    fragments: 曲情報ブロックから読めたテキスト断片すべて（フレーズ照合用）
+    どれでも確定できなければ None（不明）を返す。
+    """
+    # Levenshtein の最良候補を先に1回だけ計算する
+    lev_best = None  # (distance, title)
+    lev_close = set()  # 距離1以内の曲（複数あれば近接では確定しない）
+    if target:
+        for title in load_titles():
+            d = Levenshtein.distance(target, title)
+            if lev_best is None or d < lev_best[0]:
+                lev_best = (d, title)
+            if d <= 1:
+                lev_close.add(title)
+    # 0) 完全一致・ほぼ完全一致が1曲だけなら、それが最も確実
+    if len(lev_close) == 1:
+        title = lev_close.pop()
+        logging.info(f"曲名: {title} (Levenshtein 近接で確定)")
+        return title
+
+    haystack = normalize_for_phrase_match("".join(fragments or []))
+    if haystack:
+        pron_data = load_pronunciation_data()
+        # 1) ユニークフレーズ（3文字以上）: 最も長い一致が1曲だけのときに採用
+        best_len = 0
+        best_titles = set()
+        for song in pron_data:
+            for phrase in song.get("search_phrases") or []:
+                p = normalize_for_phrase_match(phrase)
+                if len(p) >= 3 and p in haystack:
+                    if len(p) > best_len:
+                        best_len = len(p)
+                        best_titles = {song.get("title")}
+                    elif len(p) == best_len:
+                        best_titles.add(song.get("title"))
+        if len(best_titles) == 1:
+            title = best_titles.pop()
+            logging.info(f"曲名: {title} (ユニークフレーズ {best_len} 文字で確定)")
+            return title
+        # 2) 読み全文が含まれていれば、最長の読みの曲を採用（同点なら確定しない）
+        read_hits = {}
+        for song in pron_data:
+            reading = normalize_for_phrase_match(song.get("songPronunciation") or "")
+            if len(reading) >= 3 and reading in haystack:
+                read_hits[song.get("title")] = len(reading)
+        if read_hits:
+            longest = max(read_hits.values())
+            winners = [t for t, ln in read_hits.items() if ln == longest]
+            if len(winners) == 1:
+                logging.info(f"曲名: {winners[0]} (読み全文で確定)")
+                return winners[0]
+        # 3) 2文字フレーズ: ちょうど1曲だけが一致する場合のみ採用
+        hits = set()
+        for song in pron_data:
+            for phrase in song.get("search_phrases") or []:
+                p = normalize_for_phrase_match(phrase)
+                if len(p) == 2 and p in haystack:
+                    hits.add(song.get("title"))
+        if len(hits) == 1:
+            title = hits.pop()
+            logging.info(f"曲名: {title} (2文字ユニークフレーズで確定)")
+            return title
+    # 4) Levenshtein: 閾値を超えたら誤判定より「不明」を選ぶ
+    if lev_best is not None:
+        best_distance, best_title = lev_best
+        if best_distance <= max(2, len(best_title) // 3):
+            logging.info("曲名: {} (精度: {})".format(best_title, best_distance))
+            return best_title
+        logging.info(f"曲名: 判定できず (最良候補: {best_title} / 距離: {best_distance})")
+    return None
 
 
 def warmup_loop():
@@ -880,6 +1010,7 @@ def ocr_endpoint():
     song_difficulty = None
     song_level = None
     song_title = None
+    target = None
 
     if difficulty_info:
         _, diff_y, _ = difficulty_info
@@ -892,35 +1023,37 @@ def ocr_endpoint():
             numbers = re.findall(r"\d+", numeric_text)
             song_level = numbers[-1] if numbers else None
 
-        # 曲名は難易度と最も y が遠いもの
+        # 曲名候補は難易度と最も y が遠いもの
         if other_texts:
             other_texts.sort(key=lambda x: abs(x[1] - diff_y), reverse=True)
             target = other_texts[0][0]
 
-        titles = []
-        json_file_path = "/app/assets/musics.json"
-
-        # JSONファイルを読み込む
-        with open(json_file_path, encoding="utf-8") as f:
-            data = json.load(f)
-            titles = [song["title"] for song in data]
-
-        best_title = None
-        best_distance = float("inf")
-
-        for title in titles:
-            dist = Levenshtein.distance(target, title)  # 通常のレーベンシュタイン距離
-            if dist < best_distance:
-                best_distance = dist
-                best_title = title
-        song_title = best_title
-        logging.info("曲名: {} (精度: {})".format(song_title, best_distance))
-
     else:
         label, x_local, x_global = None, None, None
-        song_difficulty = None
-        song_level = None
-        song_title = None
+        # 難易度ラベルが読めなくても、曲名だけでも判定を試みる
+        if other_texts:
+            target = max(other_texts, key=lambda x: len(x[0]))[0]
+
+    # 曲名判定（ユニークフレーズ → 読み → Levenshtein 閾値付き）
+    if other_texts:
+        song_title = match_song_title(target, [t for (t, _, _) in other_texts])
+
+    # 難易度が読めなかった場合、曲名とレベル数字から逆引きする
+    # （その曲のレベル表で、読めた数字に一致する難易度が1つだけのときのみ）
+    if song_title and not song_difficulty and numeric_candidates:
+        level_values = set()
+        for text, _, _ in numeric_candidates:
+            for num in re.findall(r"\d+", text):
+                level_values.add(int(num))
+        matched = {
+            d
+            for lv in level_values
+            for (t, d), play_level in load_level_map().items()
+            if t == song_title and play_level == lv
+        }
+        if len(matched) == 1:
+            song_difficulty = matched.pop()
+            logging.info(f"難易度をレベルから逆引き: {song_difficulty}")
 
     # レベルはマスターデータから引く（数字OCRは不安定なため、引けたらそちらを正とする）
     if song_title and song_difficulty:
