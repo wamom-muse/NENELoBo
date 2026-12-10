@@ -31,6 +31,17 @@ services:
       - botnet
     restart: always
 
+  labeling-app:
+    image: ghcr.io/wamom-question/nenelobo/labeling-app:latest
+    volumes:
+      - ./data:/app/data
+      - ./assets:/app/assets
+    ports:
+      - "53750:53750"
+    networks:
+      - botnet
+    restart: always
+
   assetdata-downloader:
     image: ghcr.io/wamom-question/nenelobo/assetdata-downloader:latest
     volumes:
@@ -39,6 +50,16 @@ services:
     deploy:
       restart_policy:
         condition: on-failure
+
+  song-pronu:
+    image: ghcr.io/wamom-question/nenelobo/song-pronu:latest
+    volumes:
+      - ./assets:/app/assets
+    env_file:
+      - .env
+    networks:
+      - botnet
+    restart: always
 
 networks:
   botnet:
