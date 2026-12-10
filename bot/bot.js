@@ -530,11 +530,13 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
 
   // 教師データ用に投稿画像を保存する（labeling-app で正解ラベルを付けるため）
   // 保存に失敗しても OCR 処理自体は継続する
+  let savedImageName = null;
   try {
     const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
     await fs.mkdir(labelingDir, { recursive: true });
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    await fs.writeFile(`${labelingDir}/${ts}.png`, buffer);
+    savedImageName = `${ts}.png`;
+    await fs.writeFile(`${labelingDir}/${savedImageName}`, buffer);
   } catch (e) {
     console.error('教師データ用画像の保存に失敗:', e);
   }
@@ -548,7 +550,23 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
     body: form,
     headers: form.getHeaders()
   });
-  return ocrRes.json();
+  const ocrJson = await ocrRes.json();
+
+  // 認識結果も画像と並べて保存する（labeling-app で予測として表示し、
+  // 人間が確定・修正したラベルと突き合わせて精度を測るため）
+  if (savedImageName) {
+    try {
+      const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
+      const record = { recognized_at: new Date().toISOString(), ...ocrJson };
+      await fs.writeFile(
+        `${labelingDir}/${savedImageName}.ocr.json`,
+        JSON.stringify(record, null, 2)
+      );
+    } catch (e) {
+      console.error('認識結果の保存に失敗:', e);
+    }
+  }
+  return ocrJson;
 }
 
 /**
