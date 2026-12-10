@@ -208,6 +208,168 @@ def match_song_title(target, fragments):
     return None
 
 
+# --- ジャケット照合 -------------------------------------------------------
+# リザルト画面左上のジャケット画像を pHash で参照ジャケットと照合し、
+# OCR に依存せず曲を特定する。参照画像は assetdata-downloader が
+# /app/assets/jackets/<assetbundleName>.png に用意する。
+
+JACKETS_DIR = "/app/assets/jackets"
+JACKET_HASH_CACHE_PATH = "/app/data/jacket_hashes.json"
+JACKET_MATCH_MAX_DISTANCE = 16
+JACKET_MATCH_MIN_MARGIN = 6
+
+_DCT_MATRIX = None
+_jacket_hashes = {}
+_jacket_lock = threading.Lock()
+
+
+def _dct_matrix():
+    global _DCT_MATRIX
+    if _DCT_MATRIX is None:
+        n = 32
+        k = np.arange(n)[:, None]
+        nn = np.arange(n)[None, :]
+        mat = np.cos((2 * nn + 1) * k * np.pi / (2 * n)) * np.sqrt(2.0 / n)
+        mat[0, :] *= 1.0 / np.sqrt(2)
+        _DCT_MATRIX = mat
+    return _DCT_MATRIX
+
+
+def compute_phash(bgr_img):
+    """BGR 画像の pHash（64bit）を返す。"""
+    gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(
+        np.float64
+    )
+    mat = _dct_matrix()
+    low = (mat @ small @ mat.T)[:8, :8]
+    bits = (low > np.median(low)).flatten()
+    h = 0
+    for b in bits:
+        h = (h << 1) | int(b)
+    return h
+
+
+def load_jacket_bundle_titles():
+    """musics.json から assetbundleName -> 曲名 の対応を返す。"""
+    mapping = {}
+    try:
+        with open("/app/assets/musics.json", encoding="utf-8") as f:
+            for song in json.load(f):
+                bundle = song.get("assetbundleName")
+                if bundle:
+                    mapping[bundle] = song.get("title")
+    except Exception as e:
+        logging.warning(f"ジャケット用 musics.json 読込失敗: {e}")
+    return mapping
+
+
+def build_jacket_hashes():
+    """参照ジャケットの pHash 表を作る（ファイルサイズでキャッシュ）。"""
+    cache = {}
+    try:
+        with open(JACKET_HASH_CACHE_PATH, encoding="utf-8") as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    hashes = {}
+    changed = False
+    for bundle, title in load_jacket_bundle_titles().items():
+        if not title:
+            continue
+        path = os.path.join(JACKETS_DIR, bundle + ".png")
+        if not os.path.exists(path):
+            continue
+        size = os.path.getsize(path)
+        entry = cache.get(bundle)
+        if entry and entry.get("size") == size:
+            hashes[title] = int(entry["hash"])
+            continue
+        ref = cv2.imread(path)
+        if ref is None:
+            continue
+        h = compute_phash(ref)
+        hashes[title] = h
+        cache[bundle] = {"size": size, "hash": str(h)}
+        changed = True
+    if changed:
+        try:
+            tmp_path = JACKET_HASH_CACHE_PATH + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(cache, f)
+            os.replace(tmp_path, JACKET_HASH_CACHE_PATH)
+        except Exception as e:
+            logging.warning(f"ジャケットハッシュのキャッシュ保存失敗: {e}")
+    return hashes
+
+
+def _jacket_hash_refresher():
+    global _jacket_hashes
+    while True:
+        try:
+            hashes = build_jacket_hashes()
+            with _jacket_lock:
+                _jacket_hashes = hashes
+            logging.info(f"ジャケット参照ハッシュ: {len(hashes)} 件")
+        except Exception as e:
+            logging.warning(f"ジャケットハッシュ構築失敗: {e}")
+        time.sleep(3600)
+
+
+def detect_jacket_crop(img):
+    """リザルト画面左上のジャケット（ピンク枠）を検出し、内側の画像を返す。"""
+    h, w = img.shape[:2]
+    region = img[: int(h * 0.20), : int(w * 0.19)]
+    b = region[:, :, 0].astype(int)
+    g = region[:, :, 1].astype(int)
+    r = region[:, :, 2].astype(int)
+    mask = (r > 200) & (g > 70) & (g < 180) & (b > 170)
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 100:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    bw, bh = x1 - x0 + 1, y1 - y0 + 1
+    if bw < 40 or bh < 40 or not (0.75 <= bw / bh <= 1.33):
+        return None
+    pad_x = int(bw * 0.06)
+    pad_y = int(bh * 0.06)
+    return img[y0 + pad_y : y1 + 1 - pad_y, x0 + pad_x : x1 + 1 - pad_x]
+
+
+def match_song_by_jacket(img):
+    """ジャケット照合で曲名を返す。確信が持てなければ None。"""
+    with _jacket_lock:
+        hashes = dict(_jacket_hashes)
+    if not hashes:
+        return None
+    crop = detect_jacket_crop(img)
+    if crop is None or crop.size == 0:
+        return None
+    target_hash = compute_phash(crop)
+    best_title, best, second = None, None, None
+    for title, ref_hash in hashes.items():
+        d = bin(target_hash ^ ref_hash).count("1")
+        if best is None or d < best:
+            second, best, best_title = best, d, title
+        elif second is None or d < second:
+            second = d
+    if (
+        best is not None
+        and best <= JACKET_MATCH_MAX_DISTANCE
+        and (second is None or second - best >= JACKET_MATCH_MIN_MARGIN)
+    ):
+        logging.info(
+            f"ジャケット照合で特定: {best_title}（距離 {best}、2位 {second}）"
+        )
+        return best_title
+    logging.info(f"ジャケット照合は不成立（最良 {best_title} 距離 {best}、2位 {second}）")
+    return None
+
+
+threading.Thread(target=_jacket_hash_refresher, daemon=True).start()
+
+
 def warmup_loop():
     base_interval = 5  # 初期は5秒間隔でチェック（必要に応じて）
     while True:
@@ -951,6 +1113,13 @@ def ocr_endpoint():
     # debug フラグはクエリ引数またはフォームから受け取れる（例: ?debug=1）
     debug_param = request.args.get("debug", request.form.get("debug", "0"))
     debug = str(debug_param).lower() in ("1")
+    # ジャケット照合（曲名の最優先ソース。失敗しても OCR にフォールバック）
+    jacket_title = None
+    try:
+        jacket_title = match_song_by_jacket(img)
+    except Exception as e:
+        logging.warning(f"ジャケット照合で例外: {e}")
+
     song_h, song_w = img.shape[:2]
     song_1left = img[:, : song_w // 2]
     song_2h_left = song_1left.shape[0]
@@ -1037,6 +1206,10 @@ def ocr_endpoint():
     # 曲名判定（ユニークフレーズ → 読み → Levenshtein 閾値付き）
     if other_texts:
         song_title = match_song_title(target, [t for (t, _, _) in other_texts])
+
+    # ジャケット照合が成功していれば、そちらを正とする
+    if jacket_title:
+        song_title = jacket_title
 
     # 難易度が読めなかった場合、曲名とレベル数字から逆引きする
     # （その曲のレベル表で、読めた数字に一致する難易度が1つだけのときのみ）
