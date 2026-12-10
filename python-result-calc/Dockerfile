@@ -23,10 +23,14 @@ COPY requirements.txt .
 # numpyとtorchは通常、ビルド済みホイールが提供されているため、build-essentialは多くの場合不要です。
 # torch/torchvision は CPU 専用ホイールを使う（実行は CPU のみのため、
 # PyPI の通常版に含まれる CUDA 一式・数GBを入れない）。
+# --extra-index-url にするのが大事: --index-url だけだと依存パッケージまで
+# pytorch の index から探しに行き、typing-extensions のホイール不整合から
+# sdist ビルドに落ちて flit_core が見つからず失敗する（2026-12-10 の CI 失敗）。
+# +cpu 版は pytorch の index にしか無いので、通常依存は PyPI から引かれる。
 RUN pip install --no-cache-dir numpy==1.26.4 && \
     pip install --no-cache-dir \
         torch==2.1.2+cpu torchvision==0.16.2+cpu \
-        --index-url https://download.pytorch.org/whl/cpu && \
+        --extra-index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r requirements.txt
 
 # 3. アプリケーションコードのコピー
