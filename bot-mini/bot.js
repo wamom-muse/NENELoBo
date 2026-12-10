@@ -20,8 +20,8 @@ const client = new Client({
   ]
 });
 
-// OCR APIエンドポイント
-const OCR_API_URL = process.env.OCR_API_URL || 'https://nenelobo-calc.wamom.f5.si/ocr';
+// OCR APIエンドポイント（既定は botnet 内の内部URL。外から叩く場合は env で上書き）
+const OCR_API_URL = process.env.OCR_API_URL || 'http://python-result-calc:53744/ocr';
 
 const rest = new REST({ version: '10' }).setToken(token);
 // スラッシュコマンドの定義
@@ -162,7 +162,7 @@ client.on('messageCreate', async (message) => {
 
           // OCR request with timeout
           const ocrAc = new AbortController();
-          const ocrTimeout = setTimeout(() => ocrAc.abort(), 30000);
+          const ocrTimeout = setTimeout(() => ocrAc.abort(), 120000);
           const ocrRes = await fetch(OCR_API_URL, {
             method: 'POST',
             body: form,

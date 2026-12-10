@@ -4,6 +4,9 @@ services:
     volumes:
       - ./data:/app/data
     env_file: .env
+    environment:
+      # 単体起動（botnet の外）では公開URLを使う。本番は prod compose 側で内部URLを指定する
+      - OCR_API_URL=https://nenelobo-calc.wamom.f5.si/ocr
   #  depends_on:
   #    - python-result-calc
   #    - announce-fetcher

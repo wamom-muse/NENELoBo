@@ -71,16 +71,18 @@ services:
       - botnet
     restart: always
 
-#  bot-mini:
-#    image: ghcr.io/wamom-question/nenelobo/bot-mini:latest
-#    volumes:
-#      - ./data:/app/data
-#    env_file: .env
-#    depends_on:
-#      - python-result-calc
-#      - announce-fetcher
-#      - bot
-#    restart: always
+  bot-mini:
+    image: ghcr.io/wamom-question/nenelobo/bot-mini:latest
+    volumes:
+      - ./data:/app/data
+    env_file: .env
+    environment:
+      - OCR_API_URL=http://python-result-calc:53744/ocr
+    depends_on:
+      - python-result-calc
+    networks:
+      - botnet
+    restart: always
 
 networks:
   botnet:
