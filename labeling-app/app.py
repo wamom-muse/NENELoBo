@@ -5,12 +5,16 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template_string, request, send_from_directory
 
+from evaluation import evaluate_pairs, load_pairs, replay_pairs
+
 app = Flask(__name__)
 
 DATA_DIR = Path(os.environ.get("LABELING_DATA_DIR", "/app/data/labeling"))
 IMAGES_DIR = DATA_DIR / "images"
 MUSICS_JSON = Path(os.environ.get("MUSICS_JSON", "/app/assets/musics.json"))
 PORT = int(os.environ.get("LABELING_PORT", "53750"))
+RESULT_CALC_URL = os.environ.get("RESULT_CALC_URL", "http://python-result-calc:53744/ocr")
+REPLAY_MAX = 50
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 DIFFICULTIES = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
@@ -186,6 +190,29 @@ def export():
     return jsonify({"count": len(out), "labels": out})
 
 
+@app.route("/api/evaluate")
+def api_evaluate():
+    # 保存済みの予測（投稿時点の OCR 結果）とラベルの突き合わせ
+    return jsonify(evaluate_pairs(load_pairs(IMAGES_DIR)))
+
+
+@app.route("/api/evaluate/replay", methods=["POST"])
+def api_evaluate_replay():
+    # ラベル画像を現在の result-calc に送り直して計測（改修の前後比較用）
+    pairs = load_pairs(IMAGES_DIR)
+    if not pairs:
+        return jsonify({"error": "ラベルがまだありません"}), 400
+    if len(pairs) > REPLAY_MAX:
+        return jsonify({"error": f"ラベルが多すぎます（上限 {REPLAY_MAX} 件）"}), 400
+    try:
+        replayed = replay_pairs(IMAGES_DIR, pairs, RESULT_CALC_URL)
+    except Exception as e:
+        return jsonify({"error": f"result-calc への接続に失敗しました: {e}"}), 502
+    result = evaluate_pairs(replayed)
+    result["mode"] = "replay"
+    return jsonify(result)
+
+
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -226,6 +253,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <h1>教師データ入力（result-calc 評価・学習用）</h1>
 <div id="progress">読み込み中…</div>
+<div id="stats" style="margin-bottom:12px; font-size:13px;"></div>
+<button class="sub" id="replay" type="button" style="margin-bottom:12px;">現在のコードで再計測（リプレイ）</button>
 <div class="layout">
   <div id="list">
     <h2>未入力</h2>
@@ -290,6 +319,7 @@ async function refresh() {
   document.getElementById('pending').innerHTML = mk(data.images.filter(i => !i.labeled));
   document.getElementById('done').innerHTML = mk(data.images.filter(i => i.labeled));
   document.querySelectorAll('.thumb').forEach(el => el.onclick = () => select(el.dataset.name));
+  loadStats();
   return data;
 }
 function addPlayerRow(values = {}) {
@@ -381,8 +411,39 @@ document.getElementById('unlabel').onclick = async () => {
   await fetch('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
   await select(current);
 };
+function fmtRate(x) { return x.rate === null ? 'n/a' : (x.rate * 100).toFixed(1) + '%'; }
+function renderStats(m, label) {
+  const c = m.counts;
+  const counts = ['perfect','great','good','bad','miss'].map(k => `${k.toUpperCase()} ${fmtRate(c[k])}`).join(' / ');
+  document.getElementById('stats').innerHTML =
+    `<b>精度（${label}・評価 ${m.evaluated} 件）</b>: 完全一致 ${fmtRate(m.images_full_match)}` +
+    ` / 曲名 ${fmtRate(m.title)}（null ${m.title.null_predictions}件）` +
+    ` / 難易度 ${fmtRate(m.difficulty)} / 判定数 ${counts}` +
+    (m.without_prediction ? ` / 予測なしのラベル ${m.without_prediction} 件` : '');
+}
+async function loadStats() {
+  try {
+    const m = await (await fetch('/api/evaluate')).json();
+    renderStats(m, '保存済み予測');
+  } catch (e) { /* 精度表示は補助機能なので失敗しても無視 */ }
+}
+document.getElementById('replay').onclick = async () => {
+  const btn = document.getElementById('replay');
+  btn.disabled = true;
+  btn.textContent = '計測中…（画像1件ごとに数秒かかります）';
+  try {
+    const r = await fetch('/api/evaluate/replay', { method: 'POST' });
+    const m = await r.json();
+    if (!r.ok) { alert('エラー: ' + (m.error || r.status)); return; }
+    renderStats(m, 'リプレイ・現在のコード');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '現在のコードで再計測（リプレイ）';
+  }
+};
 loadTitles();
 refresh();
+loadStats();
 </script>
 </body>
 </html>
