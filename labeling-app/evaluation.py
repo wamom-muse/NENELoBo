@@ -6,6 +6,7 @@ prediction は bot が保存した OCR 結果（{"results": [...]} 形式）。
 """
 import json
 import unicodedata
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -171,13 +172,21 @@ def load_pairs(images_dir):
     return pairs
 
 
+def _image_content_type(filename):
+    # result-calc はパートの Content-Type が image/png か image/jpeg の
+    # ときだけ受け付ける（それ以外は 400）ため、拡張子から正しく付ける
+    if Path(filename).suffix.lower() in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    return "image/png"
+
+
 def fetch_prediction(url, filename, data: bytes, timeout=180):
     """result-calc の /ocr に画像を送り、予測 JSON を返す。"""
     boundary = "----eval-" + uuid.uuid4().hex
     head = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n"
+        f"Content-Type: {_image_content_type(filename)}\r\n\r\n"
     ).encode()
     tail = (
         f"\r\n--{boundary}\r\n"
@@ -190,8 +199,12 @@ def fetch_prediction(url, filename, data: bytes, timeout=180):
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"HTTP {e.code}: {body}") from e
 
 
 def replay_pairs(images_dir, pairs, url):
