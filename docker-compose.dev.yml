@@ -30,6 +30,17 @@ services:
       - botnet-dev
     restart: always
 
+  labeling-app:
+    build: labeling-app/.
+    volumes:
+      - ./data:/app/data
+      - ./assets:/app/assets
+    ports:
+      - "53750:53750"
+    networks:
+      - botnet-dev
+    restart: always
+
   assetdata-downloader:
     build: assetdata-downloader/.
     volumes:

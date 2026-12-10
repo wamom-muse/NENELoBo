@@ -527,7 +527,18 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
   const response = await fetch(attachmentUrl);
   const arrayBuffer = await response.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
-  
+
+  // 教師データ用に投稿画像を保存する（labeling-app で正解ラベルを付けるため）
+  // 保存に失敗しても OCR 処理自体は継続する
+  try {
+    const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
+    await fs.mkdir(labelingDir, { recursive: true });
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    await fs.writeFile(`${labelingDir}/${ts}.png`, buffer);
+  } catch (e) {
+    console.error('教師データ用画像の保存に失敗:', e);
+  }
+
   const form = new FormData();
   form.append('image', buffer, { filename: 'image.png', contentType: 'image/png' });
   form.append('debug', isDebug ? '1' : '0');

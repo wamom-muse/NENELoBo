@@ -33,6 +33,8 @@ jobs:
               - 'assetdata-downloader/**'
             song-pronu:
               - 'song-pronu/**'
+            labeling-app:
+              - 'labeling-app/**'
 
   # 変更があったサービスのみをビルド・プッシュするジョブ
   build-and-push:
