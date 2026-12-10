@@ -9,8 +9,10 @@ services:
       - announce-fetcher
     networks:
       - botnet
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: always
-    
+
   python-result-calc:
     image: ghcr.io/wamom-question/nenelobo/python-result-calc:latest
     volumes:
@@ -31,6 +33,31 @@ services:
       - botnet
     restart: always
 
+  assetdata-downloader:
+    image: ghcr.io/wamom-question/nenelobo/assetdata-downloader:latest
+    volumes:
+      - ./assets:/app/assets
+    command: ["sh", "-c", "mkdir -p /app/data && /app/downloader"]
+    depends_on:
+      - song-pronu
+    networks:
+      - botnet
+    deploy:
+      restart_policy:
+        condition: on-failure
+
+  song-pronu:
+    image: ghcr.io/wamom-question/nenelobo/song-pronu:latest
+    volumes:
+      - ./assets:/app/assets
+    networks:
+      - botnet
+    env_file:
+      - .env
+    deploy:
+      restart_policy:
+        condition: on-failure
+
   labeling-app:
     image: ghcr.io/wamom-question/nenelobo/labeling-app:latest
     volumes:
@@ -42,14 +69,16 @@ services:
       - botnet
     restart: always
 
-  assetdata-downloader:
-    image: ghcr.io/wamom-question/nenelobo/assetdata-downloader:latest
-    volumes:
-      - ./assets:/app/assets
-    command: ["sh", "-c", "mkdir -p /app/data && /app/downloader"]
-    deploy:
-      restart_policy:
-        condition: on-failure
+#  bot-mini:
+#    image: ghcr.io/wamom-question/nenelobo/bot-mini:latest
+#    volumes:
+#      - ./data:/app/data
+#    env_file: .env
+#    depends_on:
+#      - python-result-calc
+#      - announce-fetcher
+#      - bot
+#    restart: always
 
 networks:
   botnet:
