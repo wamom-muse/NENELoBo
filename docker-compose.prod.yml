@@ -65,6 +65,8 @@ services:
       - ./assets:/app/assets
     ports:
       - "53750:53750"
+    env_file:
+      - .env
     networks:
       - botnet
     restart: always
