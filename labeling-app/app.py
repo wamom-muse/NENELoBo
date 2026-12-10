@@ -1,0 +1,311 @@
+import json
+import os
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+from flask import Flask, jsonify, render_template_string, request, send_from_directory
+
+app = Flask(__name__)
+
+DATA_DIR = Path(os.environ.get("LABELING_DATA_DIR", "/app/data/labeling"))
+IMAGES_DIR = DATA_DIR / "images"
+MUSICS_JSON = Path(os.environ.get("MUSICS_JSON", "/app/assets/musics.json"))
+PORT = int(os.environ.get("LABELING_PORT", "53750"))
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+DIFFICULTIES = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
+JST = timezone(timedelta(hours=9))
+
+IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def list_images():
+    items = []
+    for p in sorted(IMAGES_DIR.iterdir()):
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+            sidecar = p.with_suffix(p.suffix + ".json")
+            items.append(
+                {
+                    "name": p.name,
+                    "labeled": sidecar.exists(),
+                    "size": p.stat().st_size,
+                }
+            )
+    return items
+
+
+def sidecar_path(name: str) -> Path:
+    return IMAGES_DIR / (name + ".json")
+
+
+def safe_image_path(name: str) -> Path | None:
+    # パストラバーサル防止: ファイル名のみ許可
+    if name != Path(name).name:
+        return None
+    p = IMAGES_DIR / name
+    if p.suffix.lower() not in IMAGE_EXTS or not p.is_file():
+        return None
+    return p
+
+
+@app.route("/")
+def index():
+    return render_template_string(INDEX_HTML)
+
+
+@app.route("/api/images")
+def api_images():
+    items = list_images()
+    labeled = sum(1 for i in items if i["labeled"])
+    return jsonify({"total": len(items), "labeled": labeled, "images": items})
+
+
+@app.route("/images/<name>")
+def serve_image(name):
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    return send_from_directory(IMAGES_DIR, name)
+
+
+@app.route("/api/titles")
+def api_titles():
+    try:
+        with open(MUSICS_JSON, encoding="utf-8") as f:
+            data = json.load(f)
+        return jsonify([s.get("title", "") for s in data if s.get("title")])
+    except Exception:
+        return jsonify([])
+
+
+@app.route("/api/labels/<name>", methods=["GET"])
+def get_label(name):
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    sc = sidecar_path(name)
+    if not sc.exists():
+        return jsonify({"labeled": False})
+    with open(sc, encoding="utf-8") as f:
+        return jsonify({"labeled": True, "label": json.load(f)})
+
+
+@app.route("/api/labels/<name>", methods=["POST"])
+def save_label(name):
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    body = request.get_json(force=True)
+
+    difficulty = str(body.get("difficulty", "")).upper()
+    if difficulty not in DIFFICULTIES:
+        return jsonify({"error": "difficulty が不正です"}), 400
+
+    players_in = body.get("players")
+    if not isinstance(players_in, list) or not (1 <= len(players_in) <= 4):
+        return jsonify({"error": "players は1〜4件で指定してください"}), 400
+
+    players = []
+    for p in players_in:
+        row = {}
+        for key in ("perfect", "great", "good", "bad", "miss"):
+            try:
+                v = int(p.get(key))
+            except (TypeError, ValueError):
+                return jsonify({"error": f"{key} が数値ではありません"}), 400
+            if v < 0:
+                return jsonify({"error": f"{key} が負数です"}), 400
+            row[key] = v
+        players.append(row)
+
+    label = {
+        "image": name,
+        "song_title": str(body.get("song_title", "")).strip(),
+        "difficulty": difficulty,
+        "level": str(body.get("level", "")).strip(),
+        "players": players,
+        "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
+    }
+    with open(sidecar_path(name), "w", encoding="utf-8") as f:
+        json.dump(label, f, ensure_ascii=False, indent=2)
+    return jsonify({"ok": True, "label": label})
+
+
+@app.route("/api/labels/<name>", methods=["DELETE"])
+def delete_label(name):
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    sc = sidecar_path(name)
+    if sc.exists():
+        sc.unlink()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/export")
+def export():
+    out = []
+    for item in list_images():
+        if item["labeled"]:
+            with open(sidecar_path(item["name"]), encoding="utf-8") as f:
+                out.append(json.load(f))
+    return jsonify({"count": len(out), "labels": out})
+
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>教師データ入力 - NENELoBo</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #f6f6f8; color: #222; }
+  h1 { font-size: 20px; }
+  #progress { font-weight: bold; margin-bottom: 12px; }
+  .layout { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  #list { width: 300px; max-height: 80vh; overflow-y: auto; background: #fff; border-radius: 8px; padding: 8px; }
+  #list h2 { font-size: 15px; margin: 8px 4px; }
+  .thumb { display: flex; gap: 8px; align-items: center; padding: 6px; border-radius: 6px; cursor: pointer; }
+  .thumb:hover { background: #eef; }
+  .thumb.selected { background: #dde8ff; }
+  .thumb img { width: 72px; height: 44px; object-fit: cover; border-radius: 4px; }
+  .thumb .nm { font-size: 11px; word-break: break-all; }
+  #main { flex: 1; min-width: 320px; background: #fff; border-radius: 8px; padding: 16px; }
+  #main img.view { max-width: 100%; border-radius: 6px; }
+  label.f { display: block; margin: 10px 0 4px; font-size: 13px; font-weight: bold; }
+  input[type=text], select { width: 100%; padding: 8px; font-size: 15px; box-sizing: border-box; }
+  table { border-collapse: collapse; margin-top: 6px; }
+  th, td { border: 1px solid #ccc; padding: 4px; font-size: 13px; text-align: center; }
+  td input { width: 64px; padding: 6px; font-size: 15px; text-align: right; }
+  button { padding: 10px 18px; font-size: 15px; border: none; border-radius: 6px; cursor: pointer; }
+  #save { background: #3b6fe0; color: #fff; margin-top: 14px; }
+  .sub { background: #e5e5ea; color: #222; font-size: 13px; padding: 6px 10px; }
+  #msg { margin-top: 10px; color: #0a7d2c; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>教師データ入力（result-calc 評価・学習用）</h1>
+<div id="progress">読み込み中…</div>
+<div class="layout">
+  <div id="list">
+    <h2>未入力</h2>
+    <div id="pending"></div>
+    <h2>入力済み</h2>
+    <div id="done"></div>
+  </div>
+  <div id="main">
+    <div id="empty">左のリストから画像を選んでね</div>
+    <div id="editor" style="display:none">
+      <img class="view" id="view" alt="">
+      <div class="nm" id="fname"></div>
+      <label class="f">曲名</label>
+      <input type="text" id="song_title" list="titles" placeholder="曲名">
+      <datalist id="titles"></datalist>
+      <label class="f">難易度</label>
+      <select id="difficulty">
+        <option>EASY</option><option>NORMAL</option><option>HARD</option>
+        <option>EXPERT</option><option selected>MASTER</option><option>APPEND</option>
+      </select>
+      <label class="f">レベル（例: 32、37.5）</label>
+      <input type="text" id="level" placeholder="レベル">
+      <label class="f">判定数</label>
+      <table id="players">
+        <thead><tr><th>Player</th><th>PERFECT</th><th>GREAT</th><th>GOOD</th><th>BAD</th><th>MISS</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <button class="sub" id="addPlayer" type="button">＋ プレイヤー追加</button><br>
+      <button id="save" type="button">保存して次へ</button>
+      <button class="sub" id="unlabel" type="button">ラベルを消す</button>
+      <div id="msg"></div>
+    </div>
+  </div>
+</div>
+<script>
+let current = null;
+const KEYS = ['perfect','great','good','bad','miss'];
+
+async function loadTitles() {
+  const titles = await (await fetch('/api/titles')).json();
+  document.getElementById('titles').innerHTML = titles.map(t => `<option value="${t.replace(/"/g,'&quot;')}">`).join('');
+}
+async function refresh() {
+  const data = await (await fetch('/api/images')).json();
+  document.getElementById('progress').textContent = `進捗: ${data.labeled} / ${data.total} 件 入力済み`;
+  const mk = (items) => items.map(i => `
+    <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}">
+      <img src="/images/${encodeURIComponent(i.name)}" loading="lazy">
+      <div class="nm">${i.name}</div>
+    </div>`).join('') || '<div class="nm">（なし）</div>';
+  document.getElementById('pending').innerHTML = mk(data.images.filter(i => !i.labeled));
+  document.getElementById('done').innerHTML = mk(data.images.filter(i => i.labeled));
+  document.querySelectorAll('.thumb').forEach(el => el.onclick = () => select(el.dataset.name));
+  return data;
+}
+function addPlayerRow(values = {}) {
+  const tbody = document.querySelector('#players tbody');
+  if (tbody.rows.length >= 4) return;
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td>P${tbody.rows.length+1}</td>` +
+    KEYS.map(k => `<td><input type="number" min="0" data-k="${k}" value="${values[k] ?? ''}"></td>`).join('') +
+    `<td><button class="sub" type="button">✕</button></td>`;
+  tr.querySelector('button').onclick = () => { tr.remove(); renumber(); };
+  tbody.appendChild(tr);
+}
+function renumber() {
+  document.querySelectorAll('#players tbody tr').forEach((tr, i) => tr.cells[0].textContent = 'P' + (i+1));
+}
+async function select(name) {
+  current = name;
+  document.getElementById('empty').style.display = 'none';
+  document.getElementById('editor').style.display = 'block';
+  document.getElementById('view').src = '/images/' + encodeURIComponent(name);
+  document.getElementById('fname').textContent = name;
+  document.getElementById('msg').textContent = '';
+  const res = await (await fetch('/api/labels/' + encodeURIComponent(name))).json();
+  const tbody = document.querySelector('#players tbody');
+  tbody.innerHTML = '';
+  if (res.labeled) {
+    document.getElementById('song_title').value = res.label.song_title || '';
+    document.getElementById('difficulty').value = res.label.difficulty || 'MASTER';
+    document.getElementById('level').value = res.label.level || '';
+    (res.label.players || [{}]).forEach(p => addPlayerRow(p));
+  } else {
+    document.getElementById('song_title').value = '';
+    document.getElementById('level').value = '';
+    addPlayerRow();
+  }
+  await refresh();
+}
+document.getElementById('addPlayer').onclick = () => addPlayerRow();
+document.getElementById('save').onclick = async () => {
+  const players = [...document.querySelectorAll('#players tbody tr')].map(tr => {
+    const o = {};
+    tr.querySelectorAll('input').forEach(inp => o[inp.dataset.k] = inp.value === '' ? 0 : Number(inp.value));
+    return o;
+  });
+  const body = {
+    song_title: document.getElementById('song_title').value,
+    difficulty: document.getElementById('difficulty').value,
+    level: document.getElementById('level').value,
+    players
+  };
+  const r = await fetch('/api/labels/' + encodeURIComponent(current), {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  const j = await r.json();
+  if (!r.ok) { document.getElementById('msg').textContent = 'エラー: ' + (j.error || r.status); return; }
+  document.getElementById('msg').textContent = '保存したよ';
+  const data = await refresh();
+  const next = data.images.find(i => !i.labeled);
+  if (next) select(next.name);
+};
+document.getElementById('unlabel').onclick = async () => {
+  await fetch('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
+  await select(current);
+};
+loadTitles();
+refresh();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=PORT)
