@@ -77,6 +77,50 @@ def load_level_map():
     return _LEVEL_MAP
 
 
+_TOTAL_NOTES_MAP = None
+
+
+def load_total_notes_map():
+    """musics.json と musicDifficulties.json から 曲名 -> {難易度: 総ノーツ数} の表を作る。
+
+    判定カウントの合計は総ノーツ数と一致するので、難易度表示が読めない
+    画面（対戦リザルト等）や難易度 OCR が失敗したときに逆引きできる。
+    """
+    global _TOTAL_NOTES_MAP
+    if _TOTAL_NOTES_MAP is not None:
+        return _TOTAL_NOTES_MAP
+    total_map = {}
+    try:
+        with open("/app/assets/musics.json", encoding="utf-8") as f:
+            musics = json.load(f)
+        title_by_id = {m["id"]: m["title"] for m in musics if m.get("title")}
+        with open("/app/assets/musicDifficulties.json", encoding="utf-8") as f:
+            diffs = json.load(f)
+        for d in diffs:
+            title = title_by_id.get(d.get("musicId"))
+            if title and d.get("musicDifficulty") and d.get("totalNoteCount"):
+                total_map.setdefault(title, {})[
+                    str(d["musicDifficulty"]).upper()
+                ] = d["totalNoteCount"]
+        logging.info(f"総ノーツ数表を読み込んだ: {len(total_map)} 件")
+    except Exception as e:
+        logging.warning(f"総ノーツ数表の読み込みに失敗: {e}")
+    _TOTAL_NOTES_MAP = total_map
+    return _TOTAL_NOTES_MAP
+
+
+def derive_difficulty_by_total_notes(title, total_notes):
+    """曲名と判定カウント合計から難易度を逆引きする。一意に決まらなければ None。"""
+    if not title or not total_notes:
+        return None
+    matched = [
+        difficulty
+        for difficulty, notes in load_total_notes_map().get(title, {}).items()
+        if notes == total_notes
+    ]
+    return matched[0] if len(matched) == 1 else None
+
+
 _PRONUNCIATION_DATA = None
 _TITLES = None
 
@@ -314,19 +358,27 @@ def _jacket_hash_refresher():
         time.sleep(3600)
 
 
-def detect_jacket_crop(img):
-    """リザルト画面左上のジャケット（ピンク枠）を検出し、内側の画像を返す。"""
+def detect_jacket_crop(img, x_range=(0.0, 0.19), y_range=(0.0, 0.20), mask_fn=None):
+    """ジャケットの枠を検出し、内側の画像を返す。
+
+    既定は標準リザルト画面の左上ピンク枠。対戦画面では上部中央の
+    マゼンタ枠を x_range / mask_fn で指定して使う。
+    """
     h, w = img.shape[:2]
-    region = img[: int(h * 0.20), : int(w * 0.19)]
+    x_off, y_off = int(w * x_range[0]), int(h * y_range[0])
+    region = img[y_off : int(h * y_range[1]), x_off : int(w * x_range[1])]
     b = region[:, :, 0].astype(int)
     g = region[:, :, 1].astype(int)
     r = region[:, :, 2].astype(int)
-    mask = (r > 200) & (g > 70) & (g < 180) & (b > 170)
+    if mask_fn is None:
+        mask = (r > 200) & (g > 70) & (g < 180) & (b > 170)
+    else:
+        mask = mask_fn(r, g, b)
     ys, xs = np.nonzero(mask)
     if len(xs) < 100:
         return None
-    x0, x1 = int(xs.min()), int(xs.max())
-    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()) + x_off, int(xs.max()) + x_off
+    y0, y1 = int(ys.min()) + y_off, int(ys.max()) + y_off
     bw, bh = x1 - x0 + 1, y1 - y0 + 1
     if bw < 40 or bh < 40 or not (0.75 <= bw / bh <= 1.33):
         return None
@@ -335,13 +387,17 @@ def detect_jacket_crop(img):
     return img[y0 + pad_y : y1 + 1 - pad_y, x0 + pad_x : x1 + 1 - pad_x]
 
 
-def match_song_by_jacket(img):
-    """ジャケット照合で曲名を返す。確信が持てなければ None。"""
+def match_song_by_jacket(img, crop=None):
+    """ジャケット照合で曲名を返す。確信が持てなければ None。
+
+    crop を渡すとその切り抜き画像で照合する（対戦画面の上部中央ジャケット用）。
+    """
     with _jacket_lock:
         hashes = dict(_jacket_hashes)
     if not hashes:
         return None
-    crop = detect_jacket_crop(img)
+    if crop is None:
+        crop = detect_jacket_crop(img)
     if crop is None or crop.size == 0:
         return None
     target_hash = compute_phash(crop)
@@ -545,6 +601,103 @@ def extract_counts_lenient(right_half):
         return None
 
 
+def is_versus_screen(img):
+    """対戦リザルト画面かどうかを上部帯の WIN/LOSE（または DRAW×2）で判定する。"""
+    try:
+        strip = img[: int(img.shape[0] * 0.16)]
+        tokens = [t.upper() for t in reader.readtext(strip, detail=0)]
+    except Exception as e:
+        logging.warning(f"対戦画面判定で例外: {e}")
+        return False
+    has_win = any("WIN" in t for t in tokens)
+    has_lose = any("LOSE" in t for t in tokens)
+    draw_count = sum(1 for t in tokens if "DRAW" in t)
+    return (has_win and has_lose) or draw_count >= 2
+
+
+def handle_versus_screen(img):
+    """対戦リザルト画面から投稿者（左側）の結果を抽出する。
+
+    中央の PERFECT/MISS ラベルが見つからなければ None を返す
+    （対戦画面ではない可能性があるので標準経路に回す）。
+    ラベルはあるが数値が読めなければ空の results を返す
+    （標準経路に落とすと相手側の数値を返してしまうため）。
+    """
+    h, w = img.shape[:2]
+    cx0, cx1 = int(w * 0.25), int(w * 0.75)
+    cy0, cy1 = int(h * 0.25), int(h * 0.80)
+    center = img[cy0:cy1, cx0:cx1]
+    perfect_box = miss_box = None
+    for bbox, text, conf in reader.readtext(center, detail=1):
+        up = text.upper()
+        xs = [p[0] + cx0 for p in bbox]
+        ys = [p[1] + cy0 for p in bbox]
+        box = (min(xs), min(ys), max(xs), max(ys))
+        if "PERFECT" in up and perfect_box is None:
+            perfect_box = box
+        elif "MISS" in up and miss_box is None:
+            miss_box = box
+    if perfect_box is None or miss_box is None:
+        return None
+
+    # ラベルの左側が投稿者の数値列
+    label_w = perfect_box[2] - perfect_box[0]
+    row_span = miss_box[3] - perfect_box[1]
+    col_x1 = int(perfect_box[0] - label_w * 0.08)
+    col_x0 = max(0, int(perfect_box[0] - label_w * 1.25))
+    col_y0 = max(0, int(perfect_box[1] - row_span * 0.08))
+    col_y1 = min(h, int(miss_box[3] + row_span * 0.08))
+    left_col = img[col_y0:col_y1, col_x0:col_x1]
+    values = extract_counts_lenient(left_col) if left_col.size else None
+    if values is None:
+        logging.warning("対戦画面: 左列の数値を読めなかった")
+        return {"results": []}
+    perfect_val, great_val, good_val, bad_val, miss_val = values
+    score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
+
+    # 曲名テキストは画面にないため、上部中央のジャケット照合で特定する
+    song_title = None
+    try:
+        crop = detect_jacket_crop(
+            img,
+            x_range=(0.35, 0.65),
+            y_range=(0.0, 0.20),
+            mask_fn=lambda r, g, b: (r > 170) & (g < 110) & (b > 200),
+        )
+        if crop is not None:
+            song_title = match_song_by_jacket(img, crop=crop)
+    except Exception as e:
+        logging.warning(f"対戦画面のジャケット照合で例外: {e}")
+
+    # 難易度も表示されないため、総ノーツ数から逆引きする
+    song_difficulty = None
+    song_level = None
+    if song_title:
+        song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
+        if song_difficulty:
+            song_level = load_level_map().get((song_title, song_difficulty))
+
+    logging.info(
+        f"対戦画面を認識: {song_title} {song_difficulty} {values} score={score}"
+    )
+    return {
+        "results": [
+            {
+                "song_difficulty": song_difficulty,
+                "song_title": song_title,
+                "song_level": song_level,
+                "player": 1,
+                "perfect": perfect_val,
+                "great": great_val,
+                "good": good_val,
+                "bad": bad_val,
+                "miss": miss_val,
+                "score": score,
+            }
+        ]
+    }
+
+
 def draw_labels(image, perfect_positions, miss_positions, labels=None):
     labeled_image = image.copy()
     for idx, (perfect_pos, miss_pos) in enumerate(
@@ -640,6 +793,16 @@ def ocr_endpoint():
     # debug フラグはクエリ引数またはフォームから受け取れる（例: ?debug=1）
     debug_param = request.args.get("debug", request.form.get("debug", "0"))
     debug = str(debug_param).lower() in ("1")
+    # 対戦リザルト画面（WIN/LOSE ヘッダー）は専用経路で処理する。
+    # 標準経路に流すと相手側の数値を投稿者のものとして返してしまう。
+    if is_versus_screen(img):
+        try:
+            versus_result = handle_versus_screen(img)
+        except Exception as e:
+            logging.warning(f"対戦画面処理で例外: {e}")
+            versus_result = {"results": []}
+        if versus_result is not None:
+            return jsonify(versus_result)
     # ジャケット照合（曲名の最優先ソース。失敗しても OCR にフォールバック）
     jacket_title = None
     try:
@@ -969,6 +1132,28 @@ def ocr_endpoint():
             )
             summary_lines.append(f"Player_{player_number}: 状態=認識失敗")
         player_number += 1
+
+    # 難易度が読めなかった場合、判定カウント合計（総ノーツ数）から逆引きする
+    if song_difficulty is None and song_title:
+        for player_score in all_player_scores:
+            if "perfect" not in player_score:
+                continue
+            total_notes = sum(
+                player_score[key]
+                for key in ("perfect", "great", "good", "bad", "miss")
+            )
+            derived = derive_difficulty_by_total_notes(song_title, total_notes)
+            if derived:
+                song_difficulty = derived
+                song_level = load_level_map().get((song_title, derived))
+                for ps in all_player_scores:
+                    if "perfect" in ps:
+                        ps["song_difficulty"] = song_difficulty
+                        ps["song_level"] = song_level
+                logging.info(
+                    f"総ノーツ数 {total_notes} から難易度を特定: {derived}"
+                )
+            break
 
     response = {"results": all_player_scores}
     if debug and label_regions:
