@@ -399,7 +399,7 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
 
     if (isMedley) {
       // メドレー計算用（複数枚・全て1人）
-      await handleMedleyCalculation(message, allPlayers, imageAttachments);
+      await handleMedleyCalculation(message, allPlayers, ocrResults);
     } else if (allPlayers.length === 1) {
       // 1人のみ
       const replyMsg = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex]);
