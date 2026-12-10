@@ -21,10 +21,13 @@ COPY requirements.txt .
 # pip install はキャッシュを使用しない設定(--no-cache-dir)で行い、
 # numpy/torchのバージョンを固定してインストールします。
 # numpyとtorchは通常、ビルド済みホイールが提供されているため、build-essentialは多くの場合不要です。
-RUN pip install --no-cache-dir \
-    numpy==1.26.4 \
-    torch==2.1.2 torchvision==0.16.2 \
-    -r requirements.txt
+# torch/torchvision は CPU 専用ホイールを使う（実行は CPU のみのため、
+# PyPI の通常版に含まれる CUDA 一式・数GBを入れない）。
+RUN pip install --no-cache-dir numpy==1.26.4 && \
+    pip install --no-cache-dir \
+        torch==2.1.2+cpu torchvision==0.16.2+cpu \
+        --index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-cache-dir -r requirements.txt
 
 # 3. アプリケーションコードのコピー
 COPY . .
