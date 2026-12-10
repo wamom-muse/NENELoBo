@@ -31,10 +31,10 @@ jobs:
               - 'bot-mini/**'
             assetdata-downloader:
               - 'assetdata-downloader/**'
-            song-pronu:
-              - 'song-pronu/**'
             labeling-app:
               - 'labeling-app/**'
+            song-pronu:
+              - 'song-pronu/**'
 
   # 変更があったサービスのみをビルド・プッシュするジョブ
   build-and-push:
@@ -58,12 +58,17 @@ jobs:
           username: ${{ secrets.GHCR_USERNAME }}
           password: ${{ secrets.GHCR_TOKEN }}
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
         with:
           context: ./${{ matrix.service }}
           file: ./${{ matrix.service }}/Dockerfile
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ghcr.io/wamom-question/nenelobo/${{ matrix.service }}:latest
             ghcr.io/wamom-question/nenelobo/${{ matrix.service }}:${{ github.sha }}
