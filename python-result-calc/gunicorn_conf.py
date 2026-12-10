@@ -24,20 +24,5 @@ graceful_timeout = _int_env('GUNICORN_GRACEFUL_TIMEOUT', 30)
 loglevel = _str_env('GUNICORN_LOGLEVEL', 'info')
 
 # Bind address is provided on the gunicorn CLI; this file mainly exposes tuning params.
-
-def post_fork(server, worker):
-    """Called just after a worker has been forked."""
-    try:
-        # Import here to avoid circular imports at config parse time.
-        import result_calc
-        server.log.info("Initializing warmup DB and starting warmup thread in worker")
-        try:
-            result_calc.init_warmup_db()
-        except Exception:
-            server.log.warning("init_warmup_db failed in post_fork")
-        try:
-            result_calc.start_warmup_thread()
-        except Exception:
-            server.log.warning("start_warmup_thread failed in post_fork")
-    except Exception as e:
-        server.log.warning(f"Could not start warmup in worker: {e}")
+# Note: 以前は post_fork で warmup 学習スレッドを起動していたが、学習系は
+# 2026-12-10 に廃止したため、ワーカー起動時の追加処理は無い。
