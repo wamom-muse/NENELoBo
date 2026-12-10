@@ -7,13 +7,23 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 )
 
 const (
-	lastCheckFile = "last_check.txt"
-	dataURL       = "https://raw.githubusercontent.com/Sekai-World/sekai-master-db-diff/main/userInformations.json"
+	dataURL = "https://raw.githubusercontent.com/Sekai-World/sekai-master-db-diff/main/userInformations.json"
 )
+
+// lastCheckFile はコンテナ再作成後も残るよう、データボリューム上のパスを使う。
+// 以前は相対パス "last_check.txt" で、WORKDIR (/app) 直下に書かれていたため
+// 再作成のたびに状態が消え、停止中のお知らせを取りこぼしていた。
+var lastCheckFile = func() string {
+	if v := os.Getenv("LAST_CHECK_FILE"); v != "" {
+		return v
+	}
+	return "/app/data/last_check.txt"
+}()
 
 type Announcement struct {
 	Title      string `json:"title"`
@@ -38,7 +48,15 @@ func getLastCheckTime() int64 {
 }
 
 func saveLastCheckTime(t int64) {
-	ioutil.WriteFile(lastCheckFile, []byte(fmt.Sprintf("%d", t)), 0644)
+	if dir := filepath.Dir(lastCheckFile); dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			log.Printf("last_check のディレクトリ作成に失敗: %v", err)
+			return
+		}
+	}
+	if err := ioutil.WriteFile(lastCheckFile, []byte(fmt.Sprintf("%d", t)), 0644); err != nil {
+		log.Printf("last_check の保存に失敗: %v", err)
+	}
 }
 
 func fetchAnnouncements(w http.ResponseWriter, r *http.Request) {
