@@ -522,6 +522,10 @@ async function setMysekaiChannel(eventName) {
 /**
  * 単一の画像からOCR APIを呼び出す
  */
+// 教師データ用に保存した画像名を、添付URLから引けるようにしておく
+// （返信メッセージの情報を .ocr.json へ後から書き足すため）
+const savedImageByUrl = new Map();
+
 async function fetchOCRResult(attachmentUrl, options = {}) {
   const { isDebug = false } = options;
   const response = await fetch(attachmentUrl);
@@ -537,6 +541,7 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     savedImageName = `${ts}.png`;
     await fs.writeFile(`${labelingDir}/${savedImageName}`, buffer);
+    savedImageByUrl.set(attachmentUrl, savedImageName);
   } catch (e) {
     console.error('教師データ用画像の保存に失敗:', e);
   }
@@ -567,6 +572,29 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
     }
   }
   return ocrJson;
+}
+
+/**
+ * 認識結果の返信メッセージ情報を .ocr.json に記録する。
+ * labeling-app でラベルが確定・修正されたとき、そのメッセージを
+ * 編集して内容を同期するために使う（1人リザルト形式のみ）。
+ */
+async function recordDiscordReply(attachmentUrl, replyMsg) {
+  try {
+    const savedImageName = savedImageByUrl.get(attachmentUrl);
+    if (!savedImageName || !replyMsg) return;
+    const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
+    const recordPath = `${labelingDir}/${savedImageName}.ocr.json`;
+    const record = JSON.parse(await fs.readFile(recordPath, 'utf8'));
+    record.discord = {
+      channel_id: replyMsg.channel.id,
+      message_id: replyMsg.id,
+      format: 'single',
+    };
+    await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
+  } catch (e) {
+    console.error('Discordメッセージ情報の記録に失敗:', e);
+  }
 }
 
 /**
@@ -836,7 +864,9 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
       await handleMedleyCalculation(message, allPlayers, imageAttachments);
     } else if (allPlayers.length === 1) {
       // 1人のみ
-      await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex]);
+      const replyMsg = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex]);
+      const att = imageAttachments[allPlayers[0].imageIndex];
+      if (att) await recordDiscordReply(att.url, replyMsg);
     } else {
       // 複数人
       await sendMultiPlayerResponse(message, allPlayers);
@@ -907,7 +937,9 @@ client.on('messageCreate', async (message) => {
 
         if (allPlayers.length === 1) {
           // 1人のみ
-          await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex]);
+          const replyMsg = await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex]);
+          const att = imageAttachments[allPlayers[0].imageIndex];
+          if (att) await recordDiscordReply(att.url, replyMsg);
         } else {
           // 複数人
           await sendMultiPlayerResponse(message, allPlayers);

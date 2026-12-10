@@ -6,6 +6,7 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template_string, request, send_from_directory
 
 from evaluation import evaluate_pairs, load_pairs, replay_pairs
+from discord_edit import sync_message
 
 app = Flask(__name__)
 
@@ -167,7 +168,9 @@ def save_label(name):
         label["prediction"] = pred
     with open(sidecar_path(name), "w", encoding="utf-8") as f:
         json.dump(label, f, ensure_ascii=False, indent=2)
-    return jsonify({"ok": True, "label": label})
+    # Discord の認識結果メッセージにも修正を反映する（失敗しても保存は成立）
+    discord_status = sync_message(pred, label)
+    return jsonify({"ok": True, "label": label, "discord_edit": discord_status})
 
 
 @app.route("/api/labels/<name>", methods=["DELETE"])
@@ -177,7 +180,9 @@ def delete_label(name):
     sc = sidecar_path(name)
     if sc.exists():
         sc.unlink()
-    return jsonify({"ok": True})
+    # ラベルが消えたら Discord のメッセージも元の予測表示に戻す
+    discord_status = sync_message(load_prediction(name), None)
+    return jsonify({"ok": True, "discord_edit": discord_status})
 
 
 @app.route("/api/export")
@@ -400,7 +405,10 @@ async function submit(source) {
   });
   const j = await r.json();
   if (!r.ok) { document.getElementById('msg').textContent = 'エラー: ' + (j.error || r.status); return; }
-  document.getElementById('msg').textContent = '保存したよ';
+  let msg = '保存したよ';
+  if (j.discord_edit === 'ok') msg += '（Discord のメッセージも更新したよ）';
+  else if (j.discord_edit && j.discord_edit.startsWith('failed')) msg += '（Discord 更新は失敗: ' + j.discord_edit + '）';
+  document.getElementById('msg').textContent = msg;
   const data = await refresh();
   const next = data.images.find(i => !i.labeled);
   if (next) select(next.name);
@@ -408,8 +416,10 @@ async function submit(source) {
 document.getElementById('save').onclick = () => submit('manual');
 document.getElementById('confirm').onclick = () => submit('ocr-confirmed');
 document.getElementById('unlabel').onclick = async () => {
-  await fetch('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
+  const r = await fetch('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
+  const j = await r.json();
   await select(current);
+  if (j.discord_edit === 'ok') document.getElementById('msg').textContent = 'ラベルを消して、Discord のメッセージも元の予測に戻したよ';
 };
 function fmtRate(x) { return x.rate === null ? 'n/a' : (x.rate * 100).toFixed(1) + '%'; }
 function renderStats(m, label) {
