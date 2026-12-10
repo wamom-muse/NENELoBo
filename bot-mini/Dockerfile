@@ -5,7 +5,7 @@ WORKDIR /usr/src/app
 RUN apt-get update && apt-get install -y build-essential python3
 
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 # NOTE: better-sqlite3 is not required by the bot-mini source in this repo.
 # Installing native modules can cause malloc/native crashes in some envs
 # (architecture mismatch / incompatible prebuilt binary). Omit the
