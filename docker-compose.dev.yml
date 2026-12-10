@@ -30,6 +30,17 @@ services:
       - botnet-dev
     restart: always
 
+  labeling-app:
+    build: labeling-app/.
+    volumes:
+      - ./data:/app/data
+      - ./assets:/app/assets
+    ports:
+      - "53750:53750"
+    networks:
+      - botnet-dev
+    restart: always
+
   assetdata-downloader:
     build: assetdata-downloader/.
     volumes:
@@ -38,18 +49,18 @@ services:
     deploy:
       restart_policy:
         condition: on-failure
-  
-    song-pronu:
-      build: song-pronu/.
-      volumes:
-        - ./assets:/app/assets
-      networks:
-        - botnet-dev
-      env_file:
-        - .env
-      deploy:
-        restart_policy:
-          condition: on-failure
+
+  song-pronu:
+    build: song-pronu/.
+    volumes:
+      - ./assets:/app/assets
+    networks:
+      - botnet-dev
+    env_file:
+      - .env
+    deploy:
+      restart_policy:
+        condition: on-failure
 
 networks:
   botnet-dev:
