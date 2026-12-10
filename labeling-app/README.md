@@ -26,6 +26,21 @@ GET /api/export
 入力済みラベルを JSON で一括取得できる。評価セットとして result-calc の
 正解率計測に使ったり、warmup 用の教師画像に変換したりする想定。
 
+## 精度計測（評価ハーネス）
+
+予測と正解ラベルを突き合わせ、項目別（曲名・難易度・判定数5種・
+プレイヤー行・画像単位）の正解率を出す。
+
+- 画面上部の精度パネル: 保存済み予測（投稿時点の OCR 結果）との突き合わせ
+- 「現在のコードで再計測（リプレイ）」ボタン: ラベル画像を今の
+  result-calc に送り直して計測する。コード改修の前後比較はこちらを使う
+- API: `GET /api/evaluate`（保存済み予測）、`POST /api/evaluate/replay`（リプレイ）
+- CLI: `python3 evaluate.py [--data-dir DIR] [--replay] [--url URL] [--json]`
+  （コンテナ内でも、データディレクトリをコピーした先でも動く）
+
+リプレイは botnet 経由で `http://python-result-calc:53744/ocr` を使う
+（環境変数 `RESULT_CALC_URL` で変更可）。
+
 ## 設定
 
 | 環境変数 | 既定値 | 説明 |
