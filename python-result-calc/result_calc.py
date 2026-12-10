@@ -1065,11 +1065,24 @@ def to_float_safe(value, scale=1.0):
 
 
 def get_easyocr_reader():
-    try:
-        return easyocr.Reader(["en"], gpu=False)
-    except Exception as e:
-        logging.error(f"EasyOCRの初期化に失敗しました: {e}")
-        raise
+    # 起動時に生成した共有 Reader（en）を返す。
+    # リクエスト毎に Reader を生成するとモデルの読み込みが毎回走って
+    # 遅くなるため、生成は起動時の1回だけにする。
+    return reader
+
+
+_reader_jp_en = None
+_reader_jp_en_lock = threading.Lock()
+
+
+def get_jp_en_reader():
+    # ja/en Reader の共有インスタンスを返す（初回だけ遅延生成）。
+    global _reader_jp_en
+    if _reader_jp_en is None:
+        with _reader_jp_en_lock:
+            if _reader_jp_en is None:
+                _reader_jp_en = easyocr.Reader(["ja", "en"], gpu=False)
+    return _reader_jp_en
 
 
 @app.route("/ocr", methods=["POST"])
@@ -1128,7 +1141,7 @@ def ocr_endpoint():
     song_5top_under_block = song_3top_block[song_4h_top_block // 2 :, :]
 
     labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
-    reader = easyocr.Reader(["en"])
+    reader = get_easyocr_reader()
 
     results = reader.readtext(song_5top_under_block)
 
@@ -1154,7 +1167,7 @@ def ocr_endpoint():
         song_3top_block = song_3top_block[:, x_global:]
 
     # 日本語 + 英語モードで song_3top_block を OCR し、3つのラベル（難易度・レベル値・曲名）を抽出
-    reader_jp_en = easyocr.Reader(["ja", "en"])
+    reader_jp_en = get_jp_en_reader()
     results_full = reader_jp_en.readtext(song_3top_block)
 
     target_labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
