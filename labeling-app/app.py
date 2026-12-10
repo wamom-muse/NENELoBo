@@ -13,6 +13,9 @@ app = Flask(__name__)
 DATA_DIR = Path(os.environ.get("LABELING_DATA_DIR", "/app/data/labeling"))
 IMAGES_DIR = DATA_DIR / "images"
 DISCARDED_DIR = DATA_DIR / "discarded"
+DIFFICULTIES_JSON = Path(
+    os.environ.get("MUSIC_DIFFICULTIES_JSON", "/app/assets/musicDifficulties.json")
+)
 MUSICS_JSON = Path(os.environ.get("MUSICS_JSON", "/app/assets/musics.json"))
 PORT = int(os.environ.get("LABELING_PORT", "53750"))
 RESULT_CALC_URL = os.environ.get("RESULT_CALC_URL", "http://python-result-calc:53744/ocr")
@@ -98,12 +101,32 @@ def serve_image(name):
 
 @app.route("/api/titles")
 def api_titles():
+    # 曲名一覧に加え、musicDifficulties.json から引いた
+    # 曲名×難易度 → レベル（playLevel）の対応も返す（レベル欄の自動入力用）
+    titles = []
+    levels = {}
     try:
         with open(MUSICS_JSON, encoding="utf-8") as f:
-            data = json.load(f)
-        return jsonify([s.get("title", "") for s in data if s.get("title")])
+            musics = json.load(f)
+        by_id = {}
+        for s in musics:
+            if s.get("title"):
+                titles.append(s["title"])
+                by_id[s.get("id")] = s["title"]
+        try:
+            with open(DIFFICULTIES_JSON, encoding="utf-8") as f:
+                diffs = json.load(f)
+            for d in diffs:
+                title = by_id.get(d.get("musicId"))
+                if title and d.get("musicDifficulty") and d.get("playLevel") is not None:
+                    levels.setdefault(title, {})[
+                        str(d["musicDifficulty"]).upper()
+                    ] = d["playLevel"]
+        except Exception:
+            pass
+        return jsonify({"titles": titles, "levels": levels})
     except Exception:
-        return jsonify([])
+        return jsonify({"titles": [], "levels": {}})
 
 
 @app.route("/api/predictions/<name>")
@@ -368,10 +391,22 @@ function badge(i) {
   return '';
 }
 
+let titleLevels = {};
 async function loadTitles() {
-  const titles = await (await fetch('/api/titles')).json();
+  const data = await (await fetch('/api/titles')).json();
+  const titles = Array.isArray(data) ? data : (data.titles || []);
+  titleLevels = Array.isArray(data) ? {} : (data.levels || {});
   document.getElementById('titles').innerHTML = titles.map(t => `<option value="${t.replace(/"/g,'&quot;')}">`).join('');
 }
+// 曲名と難易度が決まればレベルはマスターデータで一意に決まるので自動入力する
+function fillLevel() {
+  const t = document.getElementById('song_title').value;
+  const d = document.getElementById('difficulty').value;
+  const lv = titleLevels[t] && titleLevels[t][d];
+  if (lv != null) document.getElementById('level').value = lv;
+}
+document.getElementById('song_title').addEventListener('change', fillLevel);
+document.getElementById('difficulty').addEventListener('change', fillLevel);
 async function refresh() {
   const data = await (await fetch('/api/images')).json();
   document.getElementById('progress').textContent = `進捗: ${data.labeled} / ${data.total} 件 入力済み`;
@@ -441,6 +476,8 @@ async function select(name) {
       if (first.song_difficulty && DIFFS.includes(String(first.song_difficulty).toUpperCase())) {
         document.getElementById('difficulty').value = String(first.song_difficulty).toUpperCase();
       }
+      if (first.song_level != null) document.getElementById('level').value = first.song_level;
+      fillLevel();
       results.slice(0, 4).forEach(p => addPlayerRow(p));
       prefilled = true;
       confirmBtn.style.display = 'inline-block';
