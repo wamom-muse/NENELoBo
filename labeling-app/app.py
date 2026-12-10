@@ -24,18 +24,40 @@ def list_images():
     for p in sorted(IMAGES_DIR.iterdir()):
         if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
             sidecar = p.with_suffix(p.suffix + ".json")
-            items.append(
-                {
-                    "name": p.name,
-                    "labeled": sidecar.exists(),
-                    "size": p.stat().st_size,
-                }
-            )
+            item = {
+                "name": p.name,
+                "labeled": sidecar.exists(),
+                "has_prediction": prediction_path(p.name).exists(),
+                "size": p.stat().st_size,
+            }
+            if item["labeled"]:
+                try:
+                    with open(sidecar, encoding="utf-8") as f:
+                        item["source"] = json.load(f).get("source", "manual")
+                except Exception:
+                    item["source"] = "manual"
+            items.append(item)
     return items
 
 
 def sidecar_path(name: str) -> Path:
     return IMAGES_DIR / (name + ".json")
+
+
+def prediction_path(name: str) -> Path:
+    # bot が OCR 結果を保存するサイドカー（<画像名>.ocr.json）
+    return IMAGES_DIR / (name + ".ocr.json")
+
+
+def load_prediction(name: str):
+    p = prediction_path(name)
+    if not p.exists():
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
 
 
 def safe_image_path(name: str) -> Path | None:
@@ -75,6 +97,16 @@ def api_titles():
         return jsonify([s.get("title", "") for s in data if s.get("title")])
     except Exception:
         return jsonify([])
+
+
+@app.route("/api/predictions/<name>")
+def get_prediction(name):
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    pred = load_prediction(name)
+    if pred is None:
+        return jsonify({"has_prediction": False})
+    return jsonify({"has_prediction": True, "prediction": pred})
 
 
 @app.route("/api/labels/<name>", methods=["GET"])
@@ -122,7 +154,13 @@ def save_label(name):
         "level": str(body.get("level", "")).strip(),
         "players": players,
         "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
+        # ocr-confirmed = OCR 予測をそのまま確定 / manual = 人間が入力・修正
+        "source": body.get("source") if body.get("source") in ("ocr-confirmed", "manual") else "manual",
     }
+    # 機械の予測をラベルと一緒に保存し、予測 vs 正解で精度を測れるようにする
+    pred = load_prediction(name)
+    if pred is not None:
+        label["prediction"] = pred
     with open(sidecar_path(name), "w", encoding="utf-8") as f:
         json.dump(label, f, ensure_ascii=False, indent=2)
     return jsonify({"ok": True, "label": label})
@@ -175,6 +213,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
   td input { width: 64px; padding: 6px; font-size: 15px; text-align: right; }
   button { padding: 10px 18px; font-size: 15px; border: none; border-radius: 6px; cursor: pointer; }
   #save { background: #3b6fe0; color: #fff; margin-top: 14px; }
+  #confirm { background: #0a7d2c; color: #fff; margin-top: 14px; margin-right: 8px; }
+  #confirm:disabled { background: #9db8a4; cursor: default; }
+  .badge { display: inline-block; font-size: 10px; font-weight: bold; padding: 1px 6px; border-radius: 8px; margin-top: 2px; }
+  .badge.pred { background: #fff3cd; color: #7a5b00; }
+  .badge.conf { background: #d3f2dc; color: #0a7d2c; }
+  #hint { margin-top: 8px; font-size: 13px; color: #7a5b00; }
   .sub { background: #e5e5ea; color: #222; font-size: 13px; padding: 6px 10px; }
   #msg { margin-top: 10px; color: #0a7d2c; font-weight: bold; }
 </style>
@@ -209,7 +253,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <thead><tr><th>Player</th><th>PERFECT</th><th>GREAT</th><th>GOOD</th><th>BAD</th><th>MISS</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
-      <button class="sub" id="addPlayer" type="button">＋ プレイヤー追加</button><br>
+      <button class="sub" id="addPlayer" type="button">＋ プレイヤー追加</button>
+      <div id="hint" style="display:none"></div>
+      <br>
+      <button id="confirm" type="button" style="display:none">✓ 予測のまま確定</button>
       <button id="save" type="button">保存して次へ</button>
       <button class="sub" id="unlabel" type="button">ラベルを消す</button>
       <div id="msg"></div>
@@ -219,6 +266,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <script>
 let current = null;
 const KEYS = ['perfect','great','good','bad','miss'];
+const DIFFS = ['EASY','NORMAL','HARD','EXPERT','MASTER','APPEND'];
+let prefilled = false;
+
+function badge(i) {
+  if (i.labeled && i.source === 'ocr-confirmed') return '<span class="badge conf">予測で確定</span>';
+  if (!i.labeled && i.has_prediction) return '<span class="badge pred">予測あり</span>';
+  return '';
+}
 
 async function loadTitles() {
   const titles = await (await fetch('/api/titles')).json();
@@ -230,7 +285,7 @@ async function refresh() {
   const mk = (items) => items.map(i => `
     <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}">
       <img src="/images/${encodeURIComponent(i.name)}" loading="lazy">
-      <div class="nm">${i.name}</div>
+      <div><div class="nm">${i.name}</div>${badge(i)}</div>
     </div>`).join('') || '<div class="nm">（なし）</div>';
   document.getElementById('pending').innerHTML = mk(data.images.filter(i => !i.labeled));
   document.getElementById('done').innerHTML = mk(data.images.filter(i => i.labeled));
@@ -252,11 +307,16 @@ function renumber() {
 }
 async function select(name) {
   current = name;
+  prefilled = false;
   document.getElementById('empty').style.display = 'none';
   document.getElementById('editor').style.display = 'block';
   document.getElementById('view').src = '/images/' + encodeURIComponent(name);
   document.getElementById('fname').textContent = name;
   document.getElementById('msg').textContent = '';
+  const confirmBtn = document.getElementById('confirm');
+  const hint = document.getElementById('hint');
+  confirmBtn.style.display = 'none';
+  hint.style.display = 'none';
   const res = await (await fetch('/api/labels/' + encodeURIComponent(name))).json();
   const tbody = document.querySelector('#players tbody');
   tbody.innerHTML = '';
@@ -268,12 +328,31 @@ async function select(name) {
   } else {
     document.getElementById('song_title').value = '';
     document.getElementById('level').value = '';
-    addPlayerRow();
+    const pr = await (await fetch('/api/predictions/' + encodeURIComponent(name))).json();
+    const results = (pr.has_prediction && pr.prediction && Array.isArray(pr.prediction.results)) ? pr.prediction.results : [];
+    if (results.length > 0) {
+      const first = results[0];
+      if (first.song_title) document.getElementById('song_title').value = first.song_title;
+      if (first.song_difficulty && DIFFS.includes(String(first.song_difficulty).toUpperCase())) {
+        document.getElementById('difficulty').value = String(first.song_difficulty).toUpperCase();
+      }
+      results.slice(0, 4).forEach(p => addPlayerRow(p));
+      prefilled = true;
+      confirmBtn.style.display = 'inline-block';
+      confirmBtn.disabled = false;
+      hint.style.display = 'block';
+      hint.textContent = 'OCR の予測を入力しておいたよ。合っていたら「予測のまま確定」、違ったら直して「保存して次へ」。';
+    } else {
+      addPlayerRow();
+    }
   }
   await refresh();
 }
+document.getElementById('editor').addEventListener('input', () => {
+  if (prefilled) document.getElementById('confirm').disabled = true;
+});
 document.getElementById('addPlayer').onclick = () => addPlayerRow();
-document.getElementById('save').onclick = async () => {
+async function submit(source) {
   const players = [...document.querySelectorAll('#players tbody tr')].map(tr => {
     const o = {};
     tr.querySelectorAll('input').forEach(inp => o[inp.dataset.k] = inp.value === '' ? 0 : Number(inp.value));
@@ -283,7 +362,8 @@ document.getElementById('save').onclick = async () => {
     song_title: document.getElementById('song_title').value,
     difficulty: document.getElementById('difficulty').value,
     level: document.getElementById('level').value,
-    players
+    players,
+    source
   };
   const r = await fetch('/api/labels/' + encodeURIComponent(current), {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
@@ -294,7 +374,9 @@ document.getElementById('save').onclick = async () => {
   const data = await refresh();
   const next = data.images.find(i => !i.labeled);
   if (next) select(next.name);
-};
+}
+document.getElementById('save').onclick = () => submit('manual');
+document.getElementById('confirm').onclick = () => submit('ocr-confirmed');
 document.getElementById('unlabel').onclick = async () => {
   await fetch('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
   await select(current);
