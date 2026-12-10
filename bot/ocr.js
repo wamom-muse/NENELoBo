@@ -1,6 +1,7 @@
 import fetch from 'node-fetch';
 import { promises as fs } from 'fs';
 import FormData from 'form-data';
+import sharp from 'sharp';
 import { OCR_API_URL, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
 
 /**
@@ -34,21 +35,49 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
   const buffer = Buffer.from(arrayBuffer);
 
   // 教師データ用に投稿画像を保存する（labeling-app で正解ラベルを付けるため）
+  // PNG はロスレスWebPに変換して小さい場合のみWebPで保存する
+  // （ピクセルは変えないのでリプレイ計測の忠実度は落ちない）。
   // 保存に失敗しても OCR 処理自体は継続する
   let savedImageName = null;
+  let imageFormat = 'png';
   try {
     const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
     await fs.mkdir(labelingDir, { recursive: true });
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    savedImageName = `${ts}.png`;
-    await fs.writeFile(`${labelingDir}/${savedImageName}`, buffer);
+    let ext = 'png';
+    let data = buffer;
+    try {
+      const meta = await sharp(buffer).metadata();
+      if (meta.format === 'jpeg') {
+        ext = 'jpg';
+        imageFormat = 'jpeg';
+      } else if (meta.format === 'webp') {
+        ext = 'webp';
+        imageFormat = 'webp';
+      } else if (meta.format === 'png' && !(meta.pages > 1)) {
+        const webp = await sharp(buffer)
+          .webp({ lossless: true, effort: 6 })
+          .toBuffer();
+        if (webp.length < buffer.length) {
+          data = webp;
+          ext = 'webp';
+        }
+      }
+    } catch (e) {
+      console.error('WebP変換に失敗（元画像のまま保存）:', e);
+    }
+    savedImageName = `${ts}.${ext}`;
+    await fs.writeFile(`${labelingDir}/${savedImageName}`, data);
     savedImageByUrl.set(attachmentUrl, savedImageName);
   } catch (e) {
     console.error('教師データ用画像の保存に失敗:', e);
   }
 
   const form = new FormData();
-  form.append('image', buffer, { filename: 'image.png', contentType: 'image/png' });
+  form.append('image', buffer, {
+    filename: `image.${imageFormat === 'jpeg' ? 'jpg' : imageFormat}`,
+    contentType: `image/${imageFormat}`,
+  });
   form.append('debug', isDebug ? '1' : '0');
 
   const ocrRes = await fetch(OCR_API_URL, {
