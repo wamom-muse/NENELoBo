@@ -6,8 +6,6 @@ import math
 import os
 import re
 import shutil
-import sqlite3
-import struct
 import threading
 import time
 import unicodedata
@@ -370,486 +368,25 @@ def match_song_by_jacket(img):
 threading.Thread(target=_jacket_hash_refresher, daemon=True).start()
 
 
-def warmup_loop():
-    base_interval = 5  # 初期は5秒間隔でチェック（必要に応じて）
-    while True:
-        now = datetime.now(timezone(timedelta(hours=9)))
-
-        # 成功レコードの数を確認して間隔を調整
-        try:
-            conn = sqlite3.connect("/app/data/warmup_success_params.sqlite")
-            c = conn.cursor()
-            c.execute("SELECT COUNT(*) FROM warmup_params WHERE success_count >= 2")
-            success_count = c.fetchone()[0]
-            conn.close()
-        except Exception:
-            success_count = 0
-
-        # 学習の進み具合に応じて sleep 間隔を変化させる（最大5分まで）
-        min_interval = 60  # 秒
-        max_interval = 300  # 秒（＝5分）
-        max_success = 20000
-
-        # Swap the order so that the condition for max_interval==300 is checked first if needed
-        ratio = min(success_count / max_success, 1.0)
-        sleep_interval = min_interval + int((max_interval - min_interval) * ratio)
-
-        # 新しい条件ブロック: sleep_interval >= 300 の場合のみ5分ごとのタイミングを厳密にする
-        if sleep_interval >= 300:
-            if now.minute % 5 == 0 and now.second == 0:
-                warmup_and_check_all_images()
-                time.sleep(1)  # 秒ずれ防止
-        else:
-            warmup_and_check_all_images()
-
-        time.sleep(sleep_interval)
-
-
-def start_warmup_thread():
-    thread = threading.Thread(target=warmup_loop, daemon=True)
-    thread.start()
-
-
-def init_warmup_db(db_path="/app/data/warmup_success_params.sqlite"):
-    need_create = not os.path.exists(db_path)
-
-    # タイムアウトを設定して接続
-    conn = sqlite3.connect(db_path, timeout=10)  # 10秒のタイムアウト
-    try:
-        cursor = conn.cursor()
-
-        if need_create:
-            cursor.execute("""
-                CREATE TABLE warmup_params (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    threshold INTEGER,
-                    blur INTEGER,
-                    contrast_scaled INTEGER,
-                    resize_ratio_scaled INTEGER,
-                    gaussian_blur INTEGER,
-                    use_clahe INTEGER,
-                    success_count INTEGER DEFAULT 0,
-                    total_count INTEGER DEFAULT 0,
-                    UNIQUE(threshold, blur, contrast_scaled, resize_ratio_scaled, gaussian_blur, use_clahe)
-                )
-            """)
-            conn.commit()
-        else:
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='warmup_params'"
-            )
-            if cursor.fetchone() is None:
-                cursor.execute("""
-                    CREATE TABLE warmup_params (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        threshold INTEGER,
-                        blur INTEGER,
-                        contrast_scaled INTEGER,
-                        resize_ratio_scaled INTEGER,
-                        gaussian_blur INTEGER,
-                        use_clahe INTEGER,
-                        success_count INTEGER DEFAULT 0,
-                        total_count INTEGER DEFAULT 0,
-                        UNIQUE(threshold, blur, contrast_scaled, resize_ratio_scaled, gaussian_blur, use_clahe)
-                    )
-                """)
-                conn.commit()
-
-    except sqlite3.Error as e:
-        print(f"SQLite error: {e}")
-    finally:
-        cursor.close()  # 明示的にカーソルを閉じる
-        conn.close()  # 明示的にコネクションを閉じる
-
-
-def decode_sqlite_int(val):
-    if isinstance(val, bytes):
-        return struct.unpack("<q", val)[
-            0
-        ]  # SQLite INTEGER は 8バイトリトルエンディアン
-    return int(val)
-
-
-def get_random_prob(param_db_path="/app/data/warmup_success_params.sqlite"):
-    try:
-        conn = sqlite3.connect(param_db_path)
-        c = conn.cursor()
-        # 成功回数2回以上のレコード数を取得
-        c.execute("SELECT COUNT(*) FROM warmup_params WHERE success_count >= 2")
-        count = c.fetchone()[0]
-        conn.close()
-    except Exception:
-        return 1.0
-    max_count = 20000
-    if count >= max_count:
-        return 0.1
-    else:
-        # 線形に0.9減らす
-        return 1.0 - 0.9 * (count / max_count)
-
-
-def float_to_stored_int(val: float) -> int:
-    """小数を逆順で整数に変換（例: 1.2 → 21）"""
-    whole = int(val)
-    decimal = int((val - whole) * 10)
-    return decimal * 10 + whole
-
-
-def stored_int_to_float(stored: int) -> float:
-    """保存された整数を小数に戻す（例: 21 → 1.2）"""
-    whole = stored % 10
-    decimal = stored // 10
-    return whole + decimal / 10
-
-
-def warmup_and_check_all_images():
-    warmup_dir = "/app/data/warmup"
-    param_db_path = "/app/data/warmup_success_params.sqlite"
-    if not os.path.isdir(warmup_dir):
-        logging.warning(f"[Warmup] フォルダが存在しません: {warmup_dir}")
-        return
-
-    extensions = ["*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG"]
-    png_files = []
-    for ext in extensions:
-        png_files.extend(glob.glob(os.path.join(warmup_dir, ext)))
-    png_files = sorted(png_files)
-    if not png_files:
-        logging.warning(f"[Warmup] ファイルが見つかりません: {warmup_dir}")
-        return
-
-    # ランダムに10枚の画像を選択
-    np.random.shuffle(png_files)
-    png_files = png_files[:10]
-
-    jst = timezone(timedelta(hours=9))
-    now = datetime.now(jst).strftime("%Y-%m-%d %H:%M:%S")
-
-    mistake_count = 0
-
-    for img_path in png_files:
-        label_regions = []
-        fname = os.path.basename(img_path)
-        name, _ = os.path.splitext(fname)
-        try:
-            expected = list(map(int, name.split("-")))
-            if len(expected) != 5:
-                logging.warning(f"[Warmup] 無効なファイル名形式: {fname}")
-                mistake_count += 1
-                continue
-        except Exception as e:
-            logging.warning(f"[Warmup] ファイル名解析失敗: {fname} → {e}")
-            mistake_count += 1
-            continue
-
-        img = cv2.imread(img_path, cv2.IMREAD_COLOR)
-        if img is None:
-            logging.warning(f"[Warmup] 読み込み失敗: {fname}")
-            mistake_count += 1
-            continue
-
-        # 解像度を下げてメモリ使用量を削減
-        img = cv2.resize(img, (900, 540), interpolation=cv2.INTER_AREA)
-
-        processed_img = img.copy()
-        all_perfect_positions, all_miss_positions = [], []
-        for _ in range(5):
-            perfect_positions, miss_positions = extract_perfect_miss_positions(
-                processed_img
-            )
-            all_perfect_positions.extend(perfect_positions)
-            all_miss_positions.extend(miss_positions)
-            if perfect_positions and miss_positions:
-                break
-            processed_img = blackout_positions(processed_img, perfect_positions)
-            processed_img = blackout_positions(processed_img, miss_positions)
-        for perfect_pos, miss_pos in zip(all_perfect_positions, all_miss_positions):
-            x_perfect, y_perfect, _, _ = perfect_pos
-            _, y_miss, _, h_miss = miss_pos
-            base_length = (y_miss + h_miss) - y_perfect
-            square_width = int(base_length * 1.3)
-            square_height = int(base_length * 1.2)
-            x_label = max(0, x_perfect - int(base_length * 0.1))
-            y_label = max(0, y_perfect - int(base_length * 0.1))
-            label_regions.append((x_label, y_label, square_width, square_height))
-        label_regions.sort(key=lambda r: r[0])
-
-        if not label_regions:
-            logging.warning(f"[Warmup] ラベル領域が0件のためスキップ: {fname}")
-            mistake_count += 1
-            continue
-        for region in label_regions:
-            x, y, w_, h_ = region
-            crop = img[y : y + h_, x : x + w_]
-            if crop.size == 0:
-                continue
-            right_half = crop[:, crop.shape[1] // 2 :]
-
-        success = False
-
-        # SQLiteからパラメータ候補を取得
-        if os.path.exists(param_db_path):
-            conn = sqlite3.connect(param_db_path)
-            c = conn.cursor()
-            c.execute(
-                "SELECT id, threshold, blur, contrast_scaled, resize_ratio_scaled, gaussian_blur, use_clahe, success_count, total_count FROM warmup_params"
-            )
-            rows = c.fetchall()
-            conn.close()
-        else:
-            rows = []
-
-        # 既存パラメータを元に探索精度を段階的に広げる
-        expanded_rows = []
-        # 定数の定義
-        MAX_SUCCESS_COUNT = 30  # 実績の十分な基準値
-
-        # 成功率計算式の修正
-        for row in rows:
-            (
-                row_id,
-                th,
-                bl,
-                contrast_scaled,
-                resize_ratio_scaled,
-                gb,
-                uc,
-                success_count,
-                total_count,
-            ) = row
-            if total_count == 0:
-                continue
-
-            effective_success = min(success_count, MAX_SUCCESS_COUNT)
-            success_rate = (success_count / total_count) * (
-                success_count / (success_count + 5)
-            )
-
-            # 0.1単位の基本行は常に含める
-            expanded_rows.append(row)
-
-            # 条件に応じて精度を上げて追加
-            if total_count >= 10 and success_rate > 0.6:
-                for delta_c in [-5, 0, 5]:
-                    for delta_r in [-5, 0, 5]:
-                        new_contrast_scaled = (
-                            contrast_scaled + delta_c
-                        )  # 0.01単位で調整（×100）
-                        new_resize_ratio_scaled = resize_ratio_scaled + delta_r
-                        if delta_c != 0 or delta_r != 0:
-                            expanded_rows.append(
-                                (
-                                    row_id,
-                                    th,
-                                    bl,
-                                    new_contrast_scaled,
-                                    new_resize_ratio_scaled,
-                                    gb,
-                                    uc,
-                                    success_count,
-                                    total_count,
-                                )
-                            )
-        rows = expanded_rows
-
-        chosen_row = None
-
-        rand_val = np.random.rand()
-        use_ucb = rand_val < 0.2 and rows  # 20%の確率でUCBを使用
-        use_low_count = (
-            0.2 <= rand_val < 0.6 and rows
-        )  # 40%の確率で低カウント優先、残りはランダム
-
-        if use_ucb:
-            total_trials = sum(row[-1] for row in rows) or 1
-            best_score = -float("inf")
-            best_rows = []
-
-            for row in rows:
-                (
-                    _,
-                    th,
-                    bl,
-                    contrast_scaled,
-                    resize_ratio_scaled,
-                    gb,
-                    uc,
-                    success_count,
-                    total_count,
-                ) = row
-                if total_count == 0 or (success_count == 0 and total_count > 10):
-                    continue
-
-                average = success_count / total_count
-                weight = success_count / (success_count + 5)
-                weighted_average = average * weight
-
-                ucb_score = (
-                    weighted_average
-                    + 1.0 / (1 + total_count)
-                    + math.sqrt(2 * math.log(total_trials) / total_count)
-                )
-
-                if ucb_score > best_score:
-                    best_score = ucb_score
-                    best_rows = [row]
-                elif ucb_score == best_score:
-                    best_rows.append(row)
-
-            if best_rows:
-                chosen_row = best_rows[np.random.randint(len(best_rows))]
-
-        elif use_low_count:
-            # トータルカウントが少ない順にソートして上位100個からランダム選択
-            sorted_rows = sorted(rows, key=lambda r: r[8])  # total_countがインデックス8
-            top_100 = sorted_rows[:100]
-            if top_100:
-                chosen_row = top_100[np.random.randint(len(top_100))]
-
-        if chosen_row:
-            _, th, bl, contrast_scaled, resize_ratio_scaled, gb, uc, _, _ = chosen_row
-            contrast = stored_int_to_float(contrast_scaled)
-            resize_ratio = stored_int_to_float(resize_ratio_scaled)
-            threshold = decode_sqlite_int(th)
-            blur_ksize = decode_sqlite_int(bl)
-            gaussian_blur_ksize = decode_sqlite_int(gb)
-            use_clahe = bool(decode_sqlite_int(uc))
-        else:
-            threshold = np.random.randint(100, 220)
-            blur_ksize = np.random.choice([1, 3, 5, 7, 9])
-            contrast = np.random.uniform(0.6, 2.0)
-            resize_ratio = np.random.uniform(0.6, 1.6)
-            gaussian_blur_ksize = np.random.choice([0, 1, 3, 5, 7, 9])
-            use_clahe = np.random.rand() < 0.5
-
-        contrast_scaled = float_to_stored_int(contrast)
-        resize_ratio_scaled = float_to_stored_int(resize_ratio)
-
-        # OCR処理
-        preprocessed = preprocess_image_for_ocr(
-            right_half,
-            threshold,
-            blur_ksize,
-            contrast,
-            resize_ratio,
-            gaussian_blur_ksize=gaussian_blur_ksize,
-            use_clahe=use_clahe,
-        )
-        ocr_result = extract_score_with_easyocr(preprocessed)
-        # 結果確認
-        if len(ocr_result) >= 5:
-            try:
-                ocr_nums = list(map(int, ocr_result[:5]))
-                if ocr_nums == expected:
-                    success = True
-                    # 成功パラメータの挿入（存在しなければ）
-                    try:
-                        conn = sqlite3.connect(param_db_path)
-                        c = conn.cursor()
-                        c.execute(
-                            """
-                            INSERT OR IGNORE INTO warmup_params (
-                                threshold, blur, contrast_scaled, resize_ratio_scaled, gaussian_blur, use_clahe, success_count, total_count
-                            ) VALUES (?, ?, ?, ?, ?, ?, 0, 0)
-                        """,
-                            (
-                                threshold,
-                                blur_ksize,
-                                contrast_scaled,
-                                resize_ratio_scaled,
-                                gaussian_blur_ksize,
-                                int(use_clahe),
-                            ),
-                        )
-                        c.execute(
-                            """
-                            UPDATE warmup_params
-                            SET success_count = success_count + 1,
-                                total_count = total_count + 1
-                            WHERE threshold = ? AND blur = ? AND contrast_scaled = ? AND resize_ratio_scaled = ?
-                            AND gaussian_blur = ? AND use_clahe = ?
-                        """,
-                            (
-                                threshold,
-                                blur_ksize,
-                                contrast_scaled,
-                                resize_ratio_scaled,
-                                gaussian_blur_ksize,
-                                int(use_clahe),
-                            ),
-                        )
-                        conn.commit()
-                        conn.close()
-                    except Exception as e:
-                        logging.warning(f"[Warmup] SQLite成功統計保存失敗: {e}")
-            except Exception as e:
-                mistake_count += 1
-
-        if not success:
-            mistake_count += 1
-
-            try:
-                conn = sqlite3.connect(param_db_path)
-                c = conn.cursor()
-
-                if chosen_row:
-                    # 既存の行を更新
-                    c.execute(
-                        """
-                        INSERT OR IGNORE INTO warmup_params (
-                            threshold, blur, contrast_scaled, resize_ratio_scaled, gaussian_blur, use_clahe, success_count, total_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, 0, 0)
-                    """,
-                        (
-                            threshold,
-                            blur_ksize,
-                            contrast_scaled,
-                            resize_ratio_scaled,
-                            gaussian_blur_ksize,
-                            int(use_clahe),
-                        ),
-                    )
-
-                    c.execute(
-                        """
-                        UPDATE warmup_params
-                        SET total_count = total_count + 1
-                        WHERE threshold = ? AND blur = ? AND contrast_scaled = ? AND resize_ratio_scaled = ?
-                        AND gaussian_blur = ? AND use_clahe = ?
-                    """,
-                        (
-                            threshold,
-                            blur_ksize,
-                            contrast_scaled,
-                            resize_ratio_scaled,
-                            gaussian_blur_ksize,
-                            int(use_clahe),
-                        ),
-                    )
-                else:
-                    # 新規ランダム生成パラメータとしてINSERTまたはUPDATE
-                    c.execute(
-                        """
-                        INSERT INTO warmup_params (
-                            threshold, blur, contrast_scaled, resize_ratio_scaled, gaussian_blur, use_clahe, success_count, total_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, 0, 1)
-                        ON CONFLICT(threshold, blur, contrast_scaled, resize_ratio_scaled, gaussian_blur, use_clahe) DO UPDATE SET
-                            total_count = total_count + 1
-                    """,
-                        (
-                            threshold,
-                            blur_ksize,
-                            contrast_scaled,
-                            resize_ratio_scaled,
-                            gaussian_blur_ksize,
-                            int(use_clahe),
-                        ),
-                    )
-
-                conn.commit()
-                conn.close()
-            except Exception as e:
-                logging.warning(f"[Warmup] SQLite失敗統計更新失敗: {e}")
+# 前処理パラメータの固定リスト。
+# 旧 warmup 学習（成功パラメータを SQLite に貯める自己学習）は、評価方法に
+# 問題があり学習信号がノイズ同然だったため 2026-12-10 に廃止した。
+# これは廃止時点の DB で成功回数が多かった上位10件を固定値として残したもので、
+# 位置検出のリトライと判定カウント OCR の候補として順に試す。
+# （gaussian_blur_ksize と use_clahe は preprocess_image_for_ocr が
+#   現在は未使用のため実質は threshold / blur / contrast / resize の組）
+FIXED_PREPROCESS_PARAMS = [
+    {"threshold": 174, "blur_ksize": 7, "contrast": 1.3, "resize_ratio": 1.5, "gaussian_blur_ksize": 7, "use_clahe": True},
+    {"threshold": 156, "blur_ksize": 5, "contrast": 1.1, "resize_ratio": 1.5, "gaussian_blur_ksize": 9, "use_clahe": False},
+    {"threshold": 150, "blur_ksize": 9, "contrast": 1.1, "resize_ratio": 1.3, "gaussian_blur_ksize": 0, "use_clahe": False},
+    {"threshold": 178, "blur_ksize": 7, "contrast": 1.7, "resize_ratio": 1.5, "gaussian_blur_ksize": 3, "use_clahe": True},
+    {"threshold": 175, "blur_ksize": 1, "contrast": 1.6, "resize_ratio": 1.3, "gaussian_blur_ksize": 5, "use_clahe": False},
+    {"threshold": 219, "blur_ksize": 5, "contrast": 1.8, "resize_ratio": 1.1, "gaussian_blur_ksize": 5, "use_clahe": True},
+    {"threshold": 170, "blur_ksize": 1, "contrast": 1.7, "resize_ratio": 1.1, "gaussian_blur_ksize": 3, "use_clahe": False},
+    {"threshold": 182, "blur_ksize": 3, "contrast": 1.7, "resize_ratio": 1.1, "gaussian_blur_ksize": 5, "use_clahe": False},
+    {"threshold": 117, "blur_ksize": 3, "contrast": 0.9, "resize_ratio": 1.1, "gaussian_blur_ksize": 5, "use_clahe": False},
+    {"threshold": 165, "blur_ksize": 3, "contrast": 1.6, "resize_ratio": 1.0, "gaussian_blur_ksize": 1, "use_clahe": True},
+]
 
 
 def preprocess_image_for_ocr(
@@ -895,27 +432,6 @@ def preprocess_image_for_ocr_simple(image):
 
 
 def extract_perfect_miss_positions(image):
-    def get_saved_params():
-        saved_params = []
-        db_path = "/app/data/warmup_success_params.sqlite"
-        try:
-            conn = sqlite3.connect(db_path)
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT *,
-                    CASE WHEN total_count = 0 THEN 0 ELSE CAST(success_count AS FLOAT)/total_count END AS success_rate
-                FROM warmup_params
-                WHERE total_count > 0
-                ORDER BY success_rate DESC
-                LIMIT 10
-            """)
-            saved_params = [dict(row) for row in cur.fetchall()]
-            conn.close()
-        except Exception as e:
-            logging.warning(f"[extract] SQLite 読み込み失敗: {e}")
-        return saved_params
-
     def detect_positions(img):
         details = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
         perfect_positions = []
@@ -969,33 +485,17 @@ def extract_perfect_miss_positions(image):
     if perfects or misses:
         return perfects, misses
 
-    # 2回目（SQLiteからパラメータ取得して再前処理）
-    saved_params = get_saved_params()
-
-    def to_int_safe(val):
-        if isinstance(val, bytes):
-            return int.from_bytes(val, byteorder="little")
-        return int(val)
-
-    for params in saved_params:
+    # 2回目（固定パラメータで再前処理）
+    for params in FIXED_PREPROCESS_PARAMS:
         try:
-            blur_ksize = to_int_safe(params.get("blur", 0))
-            threshold = to_int_safe(params.get("threshold", 128))
-            contrast_scaled = to_int_safe(params.get("contrast_scaled", 10))
-            resize_ratio_scaled = to_int_safe(params.get("resize_ratio_scaled", 10))
-            contrast = stored_int_to_float(contrast_scaled)
-            resize_ratio = stored_int_to_float(resize_ratio_scaled)
-            gaussian_blur = to_int_safe(params.get("gaussian_blur", 0))
-            use_clahe = bool(params.get("use_clahe", False))
-
             processed = preprocess_image_for_ocr(
                 image,
-                threshold,
-                blur_ksize,
-                contrast,
-                resize_ratio,
-                gaussian_blur_ksize=gaussian_blur,
-                use_clahe=use_clahe,
+                params["threshold"],
+                params["blur_ksize"],
+                params["contrast"],
+                params["resize_ratio"],
+                gaussian_blur_ksize=params["gaussian_blur_ksize"],
+                use_clahe=params["use_clahe"],
             )
             perfects, misses = detect_positions(processed)
             if perfects or misses:
@@ -1052,24 +552,25 @@ def draw_labels(image, perfect_positions, miss_positions, labels=None):
     return labeled_image
 
 
-def to_int_safe(value):
-    if isinstance(value, bytes):
-        return int.from_bytes(value, byteorder="little")
-    return int(value)
-
-
-def to_float_safe(value, scale=1.0):
-    if isinstance(value, bytes):
-        return int.from_bytes(value, byteorder="little") / scale
-    return float(value) / scale
-
-
 def get_easyocr_reader():
-    try:
-        return easyocr.Reader(["en"], gpu=False)
-    except Exception as e:
-        logging.error(f"EasyOCRの初期化に失敗しました: {e}")
-        raise
+    # 起動時に生成した共有 Reader（en）を返す。
+    # リクエスト毎に Reader を生成するとモデルの読み込みが毎回走って
+    # 遅くなるため、生成は起動時の1回だけにする。
+    return reader
+
+
+_reader_jp_en = None
+_reader_jp_en_lock = threading.Lock()
+
+
+def get_jp_en_reader():
+    # ja/en Reader の共有インスタンスを返す（初回だけ遅延生成）。
+    global _reader_jp_en
+    if _reader_jp_en is None:
+        with _reader_jp_en_lock:
+            if _reader_jp_en is None:
+                _reader_jp_en = easyocr.Reader(["ja", "en"], gpu=False)
+    return _reader_jp_en
 
 
 @app.route("/ocr", methods=["POST"])
@@ -1128,7 +629,7 @@ def ocr_endpoint():
     song_5top_under_block = song_3top_block[song_4h_top_block // 2 :, :]
 
     labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
-    reader = easyocr.Reader(["en"])
+    reader = get_easyocr_reader()
 
     results = reader.readtext(song_5top_under_block)
 
@@ -1154,7 +655,7 @@ def ocr_endpoint():
         song_3top_block = song_3top_block[:, x_global:]
 
     # 日本語 + 英語モードで song_3top_block を OCR し、3つのラベル（難易度・レベル値・曲名）を抽出
-    reader_jp_en = easyocr.Reader(["ja", "en"])
+    reader_jp_en = get_jp_en_reader()
     results_full = reader_jp_en.readtext(song_3top_block)
 
     target_labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
@@ -1286,33 +787,8 @@ def ocr_endpoint():
     player_number = 1
     summary_lines = []
 
-    # SQLiteから最も安定しているパラメータを取得（成功率＝success_count/total_countが最大）
-    saved_params = []
-    db_path = "/app/data/warmup_success_params.sqlite"
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        # 成功率でソート（total_count=0防止にCASE文）、上位10件取得
-        cur.execute("""
-            SELECT *,
-                CASE
-                    WHEN total_count = 0 THEN 0
-                    ELSE (CAST(success_count AS FLOAT) / total_count) *
-                        (CAST(success_count AS FLOAT) / (success_count + 5))
-                END AS weighted_score
-            FROM warmup_params
-            WHERE total_count > 5
-            ORDER BY weighted_score DESC
-            LIMIT 10
-        """)
-        saved_params = [dict(row) for row in cur.fetchall()]
-        conn.close()
-        if not saved_params:
-            raise ValueError("安定したパラメータが見つかりません")
-    except Exception as e:
-        logging.warning(f"[Retry-OCR] 成功パラメータDB読み込み失敗または未取得: {e}")
-        saved_params = []
+    # 前処理パラメータは固定リストを使う（旧 warmup 学習DBは廃止）
+    saved_params = FIXED_PREPROCESS_PARAMS
 
     # パラメータがある場合はそれらを順に使う（最大10件）
     for region in label_regions:
@@ -1335,12 +811,12 @@ def ocr_endpoint():
         ocr_text_list = []
 
         for attempt, chosen in enumerate(saved_params):
-            threshold = to_int_safe(chosen["threshold"])
-            blur_ksize = to_int_safe(chosen["blur"])
-            contrast = stored_int_to_float(chosen["contrast_scaled"])
-            resize_ratio = stored_int_to_float(chosen["resize_ratio_scaled"])
-            gaussian_blur_ksize = to_int_safe(chosen.get("gaussian_blur", 0))
-            use_clahe = bool(chosen.get("use_clahe", False))
+            threshold = chosen["threshold"]
+            blur_ksize = chosen["blur_ksize"]
+            contrast = chosen["contrast"]
+            resize_ratio = chosen["resize_ratio"]
+            gaussian_blur_ksize = chosen["gaussian_blur_ksize"]
+            use_clahe = chosen["use_clahe"]
 
             preprocessed_right = preprocess_image_for_ocr(
                 right_half,
@@ -1462,12 +938,5 @@ def ocr_endpoint():
 
 
 if __name__ == "__main__":
-    # EasyOCRモデルの初期化を遅延実行に変更
     logging.info("[Startup] OCR APIサーバー起動")
-    init_warmup_db()
-    logging.info("[Startup] ウォームアップDB初期化完了")
-    warmup_and_check_all_images()
-    logging.info("[Startup] ウォームアップ処理完了")
-    start_warmup_thread()
-    logging.info("[Startup] ウォームアップスレッド開始")
     app.run(host="0.0.0.0", port=53744)
