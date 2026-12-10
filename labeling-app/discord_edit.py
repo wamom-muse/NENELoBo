@@ -42,6 +42,9 @@ def edit_message(channel_id, message_id, content):
         headers={
             "Authorization": f"Bot {TOKEN}",
             "Content-Type": "application/json",
+            # User-Agent が無い（urllib のデフォルト）だと discord.com の
+            # Cloudflare に 403 (error code 1010) で弾かれるため、明示する
+            "User-Agent": "DiscordBot (https://github.com/wamom-question/NENELoBo, 1.0)",
         },
         method="PATCH",
     )
