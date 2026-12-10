@@ -2,7 +2,7 @@ services:
   bot:
     image: ghcr.io/wamom-question/nenelobo/bot:latest
     volumes:
-      - ./data:/app/data
+      - /mnt/hdd1/services/nenelobo-data:/app/data
     env_file: .env
     depends_on:
       - python-result-calc
@@ -16,9 +16,9 @@ services:
   python-result-calc:
     image: ghcr.io/wamom-question/nenelobo/python-result-calc:latest
     volumes:
-      - ./data:/app/data
-      - ./assets:/app/assets
-      - ./model:/root/.EasyOCR/model
+      - /mnt/hdd1/services/nenelobo-data:/app/data
+      - /mnt/hdd1/services/nenelobo-assets:/app/assets
+      - /mnt/hdd1/services/nenelobo-model:/root/.EasyOCR/model
     ports:
       - "53744:53744"
     networks:
@@ -28,7 +28,7 @@ services:
   announce-fetcher:
     image: ghcr.io/wamom-question/nenelobo/announce-fetcher:latest
     volumes:
-      - ./data:/app/data
+      - /mnt/hdd1/services/nenelobo-data:/app/data
     networks:
       - botnet
     restart: always
@@ -36,7 +36,7 @@ services:
   assetdata-downloader:
     image: ghcr.io/wamom-question/nenelobo/assetdata-downloader:latest
     volumes:
-      - ./assets:/app/assets
+      - /mnt/hdd1/services/nenelobo-assets:/app/assets
     command: ["sh", "-c", "mkdir -p /app/data && /app/downloader"]
     depends_on:
       - song-pronu
@@ -49,7 +49,7 @@ services:
   song-pronu:
     image: ghcr.io/wamom-question/nenelobo/song-pronu:latest
     volumes:
-      - ./assets:/app/assets
+      - /mnt/hdd1/services/nenelobo-assets:/app/assets
     networks:
       - botnet
     env_file:
@@ -61,8 +61,8 @@ services:
   labeling-app:
     image: ghcr.io/wamom-question/nenelobo/labeling-app:latest
     volumes:
-      - ./data:/app/data
-      - ./assets:/app/assets
+      - /mnt/hdd1/services/nenelobo-data:/app/data
+      - /mnt/hdd1/services/nenelobo-assets:/app/assets
     ports:
       - "53750:53750"
     env_file:
@@ -74,7 +74,7 @@ services:
   bot-mini:
     image: ghcr.io/wamom-question/nenelobo/bot-mini:latest
     volumes:
-      - ./data:/app/data
+      - /mnt/hdd1/services/nenelobo-data:/app/data
     env_file: .env
     environment:
       - OCR_API_URL=http://python-result-calc:53744/ocr
