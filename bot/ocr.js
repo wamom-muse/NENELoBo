@@ -109,7 +109,7 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
  * labeling-app でラベルが確定・修正されたとき、そのメッセージを
  * 編集して内容を同期するために使う（1人リザルト形式のみ）。
  */
-async function recordDiscordReply(attachmentUrl, replyMsg) {
+async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage) {
   try {
     const savedImageName = savedImageByUrl.get(attachmentUrl);
     if (!savedImageName || !replyMsg) return;
@@ -119,6 +119,9 @@ async function recordDiscordReply(attachmentUrl, replyMsg) {
     record.discord = {
       channel_id: replyMsg.channel.id,
       message_id: replyMsg.id,
+      // スコア絵文字リアクションは元の投稿に付くので、ラベル修正時に
+      // labeling-app がリアクションを同期できるよう元の投稿IDも記録する
+      original_message_id: originalMessage ? originalMessage.id : null,
       format: 'single',
     };
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
@@ -134,7 +137,7 @@ async function recordDiscordReply(attachmentUrl, replyMsg) {
  * 複数枚では1つの失敗メッセージをどの画像の結果で書き換えるか決められないため）。
  * 認識結果ファイルが無い場合（OCR API 呼び出し自体が投げた場合）は新規に作る。
  */
-async function recordDiscordFailure(attachmentUrl, failMsg, originalContent) {
+async function recordDiscordFailure(attachmentUrl, failMsg, originalContent, originalMessage) {
   try {
     const savedImageName = savedImageByUrl.get(attachmentUrl);
     if (!savedImageName || !failMsg) return;
@@ -149,6 +152,8 @@ async function recordDiscordFailure(attachmentUrl, failMsg, originalContent) {
     record.discord = {
       channel_id: failMsg.channel.id,
       message_id: failMsg.id,
+      // エラー絵文字リアクションは元の投稿に付く（recordDiscordReply と同じ理由）
+      original_message_id: originalMessage ? originalMessage.id : null,
       format: 'failed',
       original_content: originalContent,
     };
@@ -420,7 +425,7 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
       // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
       // （labeling-app でラベルを直したとき、失敗メッセージを結果表示に書き換えるため）
       if (imageAttachments.length === 1) {
-        await recordDiscordFailure(imageAttachments[0].url, failMsg, failText);
+        await recordDiscordFailure(imageAttachments[0].url, failMsg, failText, message);
       }
       console.error('OCR APIレスポンスが無効です:', ocrResults);
       return;
@@ -433,7 +438,7 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
       // 1人のみ
       const replyMsg = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex]);
       const att = imageAttachments[allPlayers[0].imageIndex];
-      if (att) await recordDiscordReply(att.url, replyMsg);
+      if (att) await recordDiscordReply(att.url, replyMsg, message);
     } else {
       // 複数人
       await sendMultiPlayerResponse(message, allPlayers);
@@ -505,7 +510,7 @@ client.on('messageCreate', async (message) => {
           const failMsg = await message.channel.send(failText);
           // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
           if (imageAttachments.length === 1) {
-            await recordDiscordFailure(imageAttachments[0].url, failMsg, failText);
+            await recordDiscordFailure(imageAttachments[0].url, failMsg, failText, message);
           }
           return; 
         }
@@ -514,7 +519,7 @@ client.on('messageCreate', async (message) => {
           // 1人のみ
           const replyMsg = await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex]);
           const att = imageAttachments[allPlayers[0].imageIndex];
-          if (att) await recordDiscordReply(att.url, replyMsg);
+          if (att) await recordDiscordReply(att.url, replyMsg, message);
         } else {
           // 複数人
           await sendMultiPlayerResponse(message, allPlayers);
