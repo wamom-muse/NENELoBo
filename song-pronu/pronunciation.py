@@ -105,7 +105,7 @@ def is_valid_phrase(phrase: str) -> bool:
 def generate_phrases(text: str, n: int) -> list[str]:
     """
     1文字ずつスライドしてn文字のハッシュを抽出。
-    小書き文字や記号が含まれるものはこの段階で除外する。
+    小書き文字や記号が含まれるもの、先頭が「ー」のものはこの段階で除外する。
     """
     if not text or len(text) < n:
         return []
@@ -125,7 +125,12 @@ def generate_phrases(text: str, n: int) -> list[str]:
         if any(char in unwanted_kana for char in window):
             continue
 
-        # 2. 有効な文字種（ひらがな・ー）以外が含まれていたらスキップ
+        # 2. 先頭が「ー」のフレーズはスキップ（長音記号始まりは
+        #    読みの区切りとして不自然で、照合の手がかりになりにくい）
+        if window.startswith("ー"):
+            continue
+
+        # 3. 有効な文字種（ひらがな・ー）以外が含まれていたらスキップ
         if not is_valid_phrase(window):
             continue
 
