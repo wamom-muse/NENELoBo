@@ -8,6 +8,9 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         tesseract-ocr \
         libtesseract5 \
+        # リザルト画像カード（/render-card）の日本語描画用。
+        # fonts-noto-cjk は数百MBあるので、数MBの IPAexゴシックで代用する
+        fonts-ipaexfont-gothic \
         # tesseractが依存する可能性のある主要なライブラリ (状況に応じて調整)
         libleptonica-dev \
         # numpy/torchがビルドを必要とする場合（通常は不要だが、エラーが出る場合のみ追加）
