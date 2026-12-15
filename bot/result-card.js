@@ -9,7 +9,13 @@
  * 変更時は両方揃えること。
  */
 import fetch from 'node-fetch';
-import { AttachmentBuilder } from 'discord.js';
+import { promises as fs } from 'fs';
+import {
+  ActionRowBuilder,
+  AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+} from 'discord.js';
 import { difficultyLine, resultStats } from './result-embed.js';
 
 const PLAYER_FIELDS = [
@@ -31,9 +37,10 @@ export function renderCardUrl(ocrApiUrl) {
 }
 
 /** /render-card へ送る payload を組み立てる。type は single / team / medley。 */
-export function buildCardPayload(type, players) {
+export function buildCardPayload(type, players, rateMode = '100') {
   return {
     type,
+    rate_mode: rateMode === '101' ? '101' : '100',
     players: players.map((player, i) => {
       const picked = {};
       for (const field of PLAYER_FIELDS) {
@@ -73,12 +80,17 @@ export function cardDescription(type, players) {
  * 画像カードを描画して AttachmentBuilder を返す。失敗時は null。
  * ocrApiUrl は既存の OCR_API_URL 設定をそのまま渡す。
  */
-export async function fetchResultCard(ocrApiUrl, type, players) {
+export async function fetchResultCard(ocrApiUrl, type, players, rateMode = '100') {
+  return fetchCardAttachment(ocrApiUrl, buildCardPayload(type, players, rateMode));
+}
+
+/** payload そのままで描画して AttachmentBuilder を返す。失敗時は null。 */
+export async function fetchCardAttachment(ocrApiUrl, payload) {
   try {
     const res = await fetch(renderCardUrl(ocrApiUrl), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildCardPayload(type, players)),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
@@ -89,10 +101,96 @@ export async function fetchResultCard(ocrApiUrl, type, players) {
     if (buffer.length === 0) return null;
     return new AttachmentBuilder(buffer, {
       name: 'result-card.png',
-      description: cardDescription(type, players),
+      description: cardDescription(payload.type, payload.players),
     });
   } catch (e) {
     console.error('画像カード描画に失敗:', e);
     return null;
   }
+}
+
+/**
+ * 最大100%/101%表示の切替ボタン。
+ * custom_id は「押したら切り替わる先」の rate_mode を含む。
+ */
+export function rateToggleButton(rateMode = '100') {
+  const next = rateMode === '101' ? '100' : '101';
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`result-card-rate:${next}`)
+      .setLabel(`最大${next}%で見る`)
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/** custom_id から切替先 rate_mode を取り出す。対象外なら null。 */
+export function parseRateToggleCustomId(customId) {
+  const m = /^result-card-rate:(100|101)$/.exec(String(customId || ''));
+  return m ? m[1] : null;
+}
+
+/**
+ * カード状態（payload）の保存先。bot / bot-mini / labeling-app は
+ * 共有データボリューム /app/data を見るので、メッセージIDをキーに置く。
+ */
+export function cardStateDir() {
+  return process.env.CARD_STATE_DIR || '/app/data/card-states';
+}
+
+export async function saveCardState(messageId, payload) {
+  try {
+    const dir = cardStateDir();
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(
+      `${dir}/${messageId}.json`,
+      JSON.stringify(payload, null, 2),
+    );
+  } catch (e) {
+    console.error('カード状態の保存に失敗:', e);
+  }
+}
+
+export async function loadCardState(messageId) {
+  try {
+    const raw = await fs.readFile(`${cardStateDir()}/${messageId}.json`, 'utf8');
+    const payload = JSON.parse(raw);
+    return payload && Array.isArray(payload.players) ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 切替ボタンの interaction ハンドラ。対象ボタンなら true を返す。
+ * 状態を読み、rate_mode を切り替えて再描画し、添付とボタンを差し替える。
+ */
+export async function handleRateToggleInteraction(interaction, ocrApiUrl) {
+  if (!interaction.isButton?.()) return false;
+  const nextMode = parseRateToggleCustomId(interaction.customId);
+  if (!nextMode) return false;
+  const payload = await loadCardState(interaction.message.id);
+  if (!payload) {
+    await interaction.reply({
+      content: 'このカードのデータが見つからないため、表示を切り替えられません。',
+      ephemeral: true,
+    });
+    return true;
+  }
+  const nextPayload = { ...payload, rate_mode: nextMode };
+  const card = await fetchCardAttachment(ocrApiUrl, nextPayload);
+  if (!card) {
+    await interaction.reply({
+      content: 'カードの再描画に失敗しました。しばらくしてから再度お試しください。',
+      ephemeral: true,
+    });
+    return true;
+  }
+  await interaction.update({
+    files: [card],
+    attachments: [],
+    embeds: [],
+    components: [rateToggleButton(nextMode)],
+  });
+  await saveCardState(interaction.message.id, nextPayload);
+  return true;
 }
