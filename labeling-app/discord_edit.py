@@ -3,7 +3,8 @@
 bot が .ocr.json に記録した discord 情報（channel_id / message_id / format /
 original_message_id）を使い、メッセージ本文をラベルの内容で編集する。
 ラベルを消した場合は元の表示に戻す。対象は次の2形式:
-- "single": 1人リザルトの認識結果メッセージ（元に戻す先は元の予測表示）
+- "single-embed": 1人リザルトの Embed メッセージ（元に戻す先は元の予測表示）
+- "single": 旧テキスト形式の1人リザルト。同期時に Embed 形式へ移行する
 - "failed": OCR 失敗メッセージ（元に戻す先は bot が記録した失敗文そのもの）
 
 あわせて、元の投稿（original_message_id）に付いた bot のリアクションも
@@ -40,7 +41,10 @@ def _v(x):
 
 
 def render_single(counts, song_title, difficulty):
-    """bot の sendSinglePlayerResponse と同じ書式で描く。"""
+    """旧テキスト形式（bot の旧 sendSinglePlayerResponse）で描く。
+
+    現在の同期は render_single_embed を使うため、これは旧形式の記録用に残す。
+    """
     return "\n".join(
         [
             "認識結果",
@@ -49,6 +53,105 @@ def render_single(counts, song_title, difficulty):
             f"-# 「 {_v(song_title)} 」  {_v(difficulty)}  ",
         ]
     )
+
+
+# Embed の下（本文）に付ける計算式の注記。bot/result-embed.js と共通
+RESULT_FORMULA_CONTENT = (
+    "-# スコア: PERFECT 3 / GREAT 2 / GOOD 1 / BAD・MISS 0点 ・ "
+    "達成率: PERFECT 1.0 / GREAT 0.8 / GOOD 0.5 / BAD 0.2 / MISS 0 の割合（全部PERFECTで最大値）"
+)
+
+_JUDGEMENTS = [
+    ("perfect", "PERFECT", 3, 1.0),
+    ("great", "GREAT", 2, 0.8),
+    ("good", "GOOD", 1, 0.5),
+    ("bad", "BAD", 0, 0.2),
+    ("miss", "MISS", 0, 0.0),
+]
+
+_DIFFICULTY_COLORS = {
+    "EASY": 0x57C785,
+    "NORMAL": 0x4AA3DF,
+    "HARD": 0xF2994A,
+    "EXPERT": 0xEB5757,
+    "MASTER": 0x9B51E0,
+    "APPEND": 0xF27BB5,
+}
+_DEFAULT_COLOR = 0x6ECBE8
+
+
+def _count(counts, key):
+    try:
+        v = int(counts.get(key))
+    except (TypeError, ValueError):
+        return 0
+    return v if v > 0 else 0
+
+
+def _escape_markdown(text):
+    return re.sub(r"([\\`*_~|])", r"\\\1", str(text))
+
+
+def _proportion_bar(value, total):
+    # bot/result-embed.js の proportionBar と同じ（JS の Math.round に合わせる）
+    if total <= 0 or value <= 0:
+        return "░" * 10
+    filled = min(10, max(1, int(value / total * 10 + 0.5)))
+    return "█" * filled + "░" * (10 - filled)
+
+
+def render_single_embed(counts, song_title, difficulty, level=None):
+    """bot の buildSingleResultEmbed と同じ書式の Embed dict を返す。"""
+    values = {key: _count(counts, key) for key, _, _, _ in _JUDGEMENTS}
+    total = sum(values.values())
+    score = sum(values[key] * points for key, _, points, _ in _JUDGEMENTS)
+    max_score = total * 3
+    rate = (
+        sum(values[key] * weight for key, _, _, weight in _JUDGEMENTS) / total * 100
+        if total > 0
+        else 0.0
+    )
+    title = _escape_markdown(song_title) if song_title else "曲名不明"
+    diff = str(difficulty).upper() if difficulty else None
+    if not diff:
+        description = f"**{title}** ・ 難易度不明"
+    else:
+        level_text = ""
+        if level is not None and str(level).strip() != "":
+            plus = "+" if diff == "APPEND" and "+" not in str(level) else ""
+            level_text = f" Lv.{level}{plus}"
+        description = f"**{title}** ・ {diff}{level_text}"
+
+    fields = []
+    for key, label, _, _ in _JUDGEMENTS:
+        pct = values[key] / total * 100 if total > 0 else 0.0
+        fields.append(
+            {
+                "name": label,
+                "value": f"**{values[key]:,}**（{pct:.1f}%）\n"
+                f"{_proportion_bar(values[key], total)}",
+                "inline": True,
+            }
+        )
+    fields.append({"name": "NOTES", "value": f"**{total:,}**", "inline": True})
+    score_pct = score / max_score * 100 if max_score > 0 else 0.0
+    fields.append(
+        {
+            "name": "SCORE",
+            "value": f"**{score:,}** / {max_score:,}\n{score_pct:.2f}%",
+            "inline": True,
+        }
+    )
+    fields.append(
+        {"name": "RATE", "value": f"**{rate:.2f}%**\n最大 100%", "inline": True}
+    )
+    fields.append({"name": "\u200b", "value": "\u200b", "inline": True})
+    return {
+        "title": "スコア・達成率",
+        "description": description,
+        "color": _DIFFICULTY_COLORS.get(diff, _DEFAULT_COLOR),
+        "fields": fields,
+    }
 
 
 def _api_request(method, path, body=None):
@@ -91,14 +194,20 @@ def _api_request(method, path, body=None):
             return None, str(e)[:200]
 
 
-def edit_message(channel_id, message_id, content):
-    """成功で (True, 'ok')、それ以外は (False, 理由) を返す。"""
+def edit_message(channel_id, message_id, content, embeds=None):
+    """成功で (True, 'ok')、それ以外は (False, 理由) を返す。
+
+    embeds を渡すと Embed も差し替える（[] で Embed を消す）。
+    """
     if not TOKEN:
         return False, "skipped"
+    body = {"content": content}
+    if embeds is not None:
+        body["embeds"] = embeds
     status, resp = _api_request(
         "PATCH",
         f"/channels/{channel_id}/messages/{message_id}",
-        {"content": content},
+        body,
     )
     if status == 200:
         return True, "ok"
@@ -240,23 +349,46 @@ def sync_message(prediction, label):
     if not isinstance(prediction, dict):
         return "skipped"
     d = prediction.get("discord")
-    if not isinstance(d, dict) or d.get("format") not in ("single", "failed"):
+    if not isinstance(d, dict) or d.get("format") not in (
+        "single",
+        "single-embed",
+        "failed",
+    ):
         return "skipped"
     if label is not None:
         rows = label.get("players") or []
         if not rows:
             return "skipped"
-        content = render_single(rows[0], label.get("song_title"), label.get("difficulty"))
+        content = RESULT_FORMULA_CONTENT
+        embeds = [
+            render_single_embed(
+                rows[0],
+                label.get("song_title"),
+                label.get("difficulty"),
+                label.get("level"),
+            )
+        ]
     elif d.get("format") == "failed":
-        # ラベルを消したら、失敗メッセージの元の文面に戻す
+        # ラベルを消したら、失敗メッセージの元の文面に戻す（Embed は消す）
         content = d.get("original_content") or "OCR処理に失敗しました。"
+        embeds = []
     else:
         rows = prediction.get("results") or []
         if not rows:
             return "skipped"
         r0 = rows[0]
-        content = render_single(r0, r0.get("song_title"), r0.get("song_difficulty"))
-    ok, status = edit_message(d.get("channel_id"), d.get("message_id"), content)
+        content = RESULT_FORMULA_CONTENT
+        embeds = [
+            render_single_embed(
+                r0,
+                r0.get("song_title"),
+                r0.get("song_difficulty"),
+                r0.get("song_level"),
+            )
+        ]
+    ok, status = edit_message(
+        d.get("channel_id"), d.get("message_id"), content, embeds
+    )
     result = "ok" if ok else f"failed: {status}"
 
     original_id = d.get("original_message_id")

@@ -5,6 +5,11 @@ import { promises as fs } from 'fs';
 import FormData from 'form-data';
 import { REST } from '@discordjs/rest';
 import { Routes, SlashCommandBuilder, EmbedBuilder, Client, GatewayIntentBits, Colors } from 'discord.js';
+import {
+  RESULT_FORMULA_CONTENT,
+  buildSingleResultEmbed,
+  buildTeamResultEmbed,
+} from './result-embed.js';
 
 // 環境変数から設定を読み込む
 const token = process.env.MINI_DISCORD_TOKEN;
@@ -186,87 +191,23 @@ client.on('messageCreate', async (message) => {
           }
 
           if (result && result.results && result.results.length > 0) {
-            if (result.results.length >= 2) {
-              // 2人以上なら表形式＋順位でまとめて返信
-              const fields = ['perfect', 'great', 'good', 'bad', 'miss', 'score'];
-              const labels = [
-                'PERFECT(3)', 'GREAT(2)', 'GOOD(1)', 'BAD(0)', 'MISS(0)', 'score'
-              ];
-              const table = fields.map(() => []);
-              result.results.forEach(player => {
-                table[0].push(player.perfect);
-                table[1].push(player.great);
-                table[2].push(player.good);
-                table[3].push(player.bad);
-                table[4].push(player.miss);
-                table[5].push(player.score);
+            const okPlayers = result.results.filter(player => !player.error);
+            if (okPlayers.length >= 2) {
+              // 2人以上ならチームEmbed（順位順）でまとめて返信
+              await message.reply({
+                content: RESULT_FORMULA_CONTENT,
+                embeds: [buildTeamResultEmbed(okPlayers)],
               });
-
-              let header = '              ' + table[0].map((_, i) => (i+1).toString().padEnd(4)).join(' ');
-              let lines = [header];
-              for (let i = 0; i < fields.length; i++) {
-                let row = labels[i].padEnd(12) + ': ';
-                row += table[i].map(v => String(v).padEnd(4)).join(' ');
-                lines.push(row);
-              }
-
-              // スコアと精度で順位付け（①スコア優先、③同点なら同順位）
-              const scores = result.results.map((p, i) => ({
-                idx: i + 1,
-                score: p.score,
-                weight: p.perfect * 1000 + p.great * 10 + p.good * 5 - p.bad * 100 - p.miss * 500
-              }));
-
-              // スコア → 重み付き精度 でソート
-              scores.sort((a, b) => {
-                if (b.score !== a.score) return b.score - a.score;
-                return b.weight - a.weight;
+            } else if (okPlayers.length === 1) {
+              // 1人だけならスコア・達成率Embed（bot本体と同じ書式）
+              await message.reply({
+                content: RESULT_FORMULA_CONTENT,
+                embeds: [buildSingleResultEmbed(okPlayers[0])],
               });
-
-              const rankLines = [];
-              let currentRank = 1;
-              for (let i = 0; i < scores.length; i++) {
-                const { idx, score, weight } = scores[i];
-                const player = `Player_${idx}`;
-                if (i > 0 && scores[i].score === scores[i - 1].score && scores[i].weight === scores[i - 1].weight) {
-                  // 同点なら順位維持（③）
-                  rankLines.push(`## ${currentRank}位    ${player}（同率）`);
-                } else {
-                  currentRank = i + 1;
-                  const prefix = currentRank === 1 ? '#' : '##';
-                  rankLines.push(`${prefix} ${currentRank}位    ${player}`);
-                }
-              }
-
-              const reply = [
-                '### 認識結果',
-                '```',
-                ...lines,
-                '```',
-                ...rankLines
-              ].join('\n');
-              await message.reply(reply);
             } else {
-              // 1人だけなら従来通り
-              let reply = result.results.map(player => {
-                if (player.error) {
-                    return `Player_${player.player}: 認識失敗 (${player.error})  [エラー報告](https://docs.google.com/forms/d/e/1FAIpQLScqHbtMLhsVUS69ckg5QSXRTAhTJ4hJsKKyjmpGLLEnL7jxXw/viewform?usp=header)をお願いします。`;
-                } else {
-                    return [
-                    `### Player_${player.player} 認識結果`,
-                    '```',
-                    `PERFECT(3)  : ${player.perfect}`,
-                    `GREAT(2)    : ${player.great}`,
-                    `GOOD(1)     : ${player.good}`,
-                    `BAD(0)      : ${player.bad}`,
-                    `MISS(0)     : ${player.miss}`,
-                    '```',
-                    '',
-                    `## ランクマスコア  ${player.score}`,
-                    `-# 「 ${player.song_title} 」  ${player.song_difficulty} `
-                  ].join('\n');
-                }
-              }).join('\n\n');
+              const reply = result.results.map(player =>
+                `Player_${player.player}: 認識失敗 (${player.error})  [エラー報告](https://docs.google.com/forms/d/e/1FAIpQLScqHbtMLhsVUS69ckg5QSXRTAhTJ4hJsKKyjmpGLLEnL7jxXw/viewform?usp=header)をお願いします。`
+              ).join('\n\n');
               await message.reply(reply);
             }
           } else {
