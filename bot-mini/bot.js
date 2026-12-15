@@ -10,7 +10,13 @@ import {
   buildSingleResultEmbed,
   buildTeamResultEmbed,
 } from './result-embed.js';
-import { fetchResultCard } from './result-card.js';
+import {
+  buildCardPayload,
+  fetchResultCard,
+  handleRateToggleInteraction,
+  rateToggleButton,
+  saveCardState,
+} from './result-card.js';
 
 // 環境変数から設定を読み込む
 const token = process.env.MINI_DISCORD_TOKEN;
@@ -110,6 +116,7 @@ client.once('ready', async () => {
 // コマンド実行時の処理
 client.on('interactionCreate', async interaction => {
   try {
+    if (await handleRateToggleInteraction(interaction, OCR_API_URL)) return;
     console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'ping') {
@@ -198,7 +205,11 @@ client.on('messageCreate', async (message) => {
               // 描画に失敗したら従来の Embed 表示にフォールバック
               const card = await fetchResultCard(OCR_API_URL, 'team', okPlayers);
               if (card) {
-                await message.reply({ files: [card] });
+                const replyMsg = await message.reply({
+                  files: [card],
+                  components: [rateToggleButton()],
+                });
+                await saveCardState(replyMsg.id, buildCardPayload('team', okPlayers));
               } else {
                 await message.reply({
                   content: RESULT_FORMULA_CONTENT,
@@ -209,7 +220,11 @@ client.on('messageCreate', async (message) => {
               // 1人だけならスコア・達成率の画像カード（bot本体と同じ書式）
               const card = await fetchResultCard(OCR_API_URL, 'single', okPlayers);
               if (card) {
-                await message.reply({ files: [card] });
+                const replyMsg = await message.reply({
+                  files: [card],
+                  components: [rateToggleButton()],
+                });
+                await saveCardState(replyMsg.id, buildCardPayload('single', okPlayers));
               } else {
                 await message.reply({
                   content: RESULT_FORMULA_CONTENT,

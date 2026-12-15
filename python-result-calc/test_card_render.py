@@ -9,7 +9,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from card_render import _ranked, render_card
+from card_render import _ranked, format_rate, rate_from_counts, render_card
 
 SAMPLE = {
     "song_title": "ミルククラウン・オン・ソーネチカ",
@@ -87,6 +87,38 @@ class RenderCardTest(unittest.TestCase):
         for payload in bad_payloads:
             with self.assertRaises(ValueError, msg=str(payload)):
                 render_card(payload)
+
+
+class RateMode101Test(unittest.TestCase):
+    def test_sample_101(self):
+        counts = {"perfect": 1486, "great": 4, "good": 0, "bad": 0, "miss": 5}
+        self.assertEqual(format_rate(rate_from_counts(counts, "101"), "101"),
+                         "100.5946%")
+
+    def test_ap_is_101(self):
+        counts = {"perfect": 1495, "great": 0, "good": 0, "bad": 0, "miss": 0}
+        self.assertEqual(format_rate(rate_from_counts(counts, "101"), "101"),
+                         "101.0000%")
+        self.assertEqual(format_rate(rate_from_counts(counts, "100"), "100"),
+                         "100.00%")
+
+    def test_bad_miss_are_zero_in_101(self):
+        counts = {"perfect": 0, "great": 0, "good": 0, "bad": 5, "miss": 5}
+        self.assertEqual(rate_from_counts(counts, "101"), 0.0)
+
+    def test_render_all_types_101(self):
+        for card_type, players in [
+            ("single", [SAMPLE]),
+            ("team", [dict(SAMPLE, name="A"), dict(SAMPLE, name="B")]),
+            ("medley", [SAMPLE, SAMPLE]),
+        ]:
+            png_size(render_card({"type": card_type, "players": players,
+                                  "rate_mode": "101"}))
+
+    def test_invalid_rate_mode(self):
+        with self.assertRaises(ValueError):
+            render_card({"type": "single", "players": [SAMPLE],
+                         "rate_mode": "102"})
 
 
 if __name__ == "__main__":

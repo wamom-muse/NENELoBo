@@ -52,3 +52,38 @@ test('cardDescription は要約を返す', () => {
   assert.match(text, /スコア4466/);
   assert.match(text, /達成率99\.61%/);
 });
+
+import {
+  parseRateToggleCustomId,
+  rateToggleButton,
+  loadCardState,
+  saveCardState,
+} from './result-card.js';
+import { mkdtempSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+test('buildCardPayload は rate_mode を含む', () => {
+  assert.equal(buildCardPayload('single', [player]).rate_mode, '100');
+  assert.equal(buildCardPayload('single', [player], '101').rate_mode, '101');
+  assert.equal(buildCardPayload('single', [player], 'x').rate_mode, '100');
+});
+
+test('切替ボタンは反対モードへの custom_id とラベルを持つ', () => {
+  const to101 = rateToggleButton('100').toJSON().components[0];
+  assert.equal(to101.custom_id, 'result-card-rate:101');
+  assert.equal(to101.label, '最大101%で見る');
+  const to100 = rateToggleButton('101').toJSON().components[0];
+  assert.equal(to100.custom_id, 'result-card-rate:100');
+  assert.equal(to100.label, '最大100%で見る');
+  assert.equal(parseRateToggleCustomId('result-card-rate:101'), '101');
+  assert.equal(parseRateToggleCustomId('other:101'), null);
+});
+
+test('カード状態を保存して読み戻せる', async () => {
+  process.env.CARD_STATE_DIR = mkdtempSync(join(tmpdir(), 'card-states-'));
+  const payload = buildCardPayload('single', [player], '101');
+  await saveCardState('12345', payload);
+  assert.deepEqual(await loadCardState('12345'), payload);
+  assert.equal(await loadCardState('99999'), null);
+});

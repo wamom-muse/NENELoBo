@@ -2,10 +2,13 @@
 
 bot が .ocr.json に記録した discord 情報（channel_id / message_id / format /
 original_message_id）を使い、メッセージ本文をラベルの内容で編集する。
-ラベルを消した場合は元の表示に戻す。対象は次の2形式:
+ラベルを消した場合は元の表示に戻す。対象は次の形式:
+- "single-card": 1人リザルトの画像カード。ラベル内容でカードを再生成し、
+  添付差し替え（multipart PATCH）で編集する。最大100%/101%切替ボタンも付け直す
 - "single-embed": 1人リザルトの Embed メッセージ（元に戻す先は元の予測表示）
 - "single": 旧テキスト形式の1人リザルト。同期時に Embed 形式へ移行する
-- "failed": OCR 失敗メッセージ（元に戻す先は bot が記録した失敗文そのもの）
+- "failed": OCR 失敗メッセージ。ラベルが付けば画像カード化し、
+  ラベルを消せば bot が記録した失敗文に戻す
 
 あわせて、元の投稿（original_message_id）に付いた bot のリアクションも
 同期する。スコアは本文ではなく数字絵文字リアクションで表示されているため、
@@ -23,9 +26,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 API_BASE = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
+
+# カード描画エンドポイント。RESULT_CALC_URL（.../ocr）からも導出できる
+RENDER_CARD_URL = os.environ.get("RENDER_CARD_URL") or re.sub(
+    r"/ocr/?$",
+    "/render-card",
+    os.environ.get("RESULT_CALC_URL", "http://python-result-calc:53744/ocr"),
+)
+# bot / bot-mini と共有するカード状態（payload）の保存先
+CARD_STATE_DIR = os.environ.get("CARD_STATE_DIR", "/app/data/card-states")
 
 # bot/ocr.js が付けている絵文字（数字絵文字は EMOJI_<digit>_<pos> 環境変数）
 OCR_SCORE_EMOJI = "ocr_score:1389569033874968576"
@@ -154,7 +167,7 @@ def render_single_embed(counts, song_title, difficulty, level=None):
     }
 
 
-def _api_request(method, path, body=None):
+def _api_request(method, path, body=None, raw_data=None, content_type=None):
     """Discord API を叩き、(HTTPステータス, JSON or テキスト) を返す。
 
     ネットワークエラー等では (None, 理由) を返す。429 のときは
@@ -163,10 +176,12 @@ def _api_request(method, path, body=None):
     for attempt in range(2):
         req = urllib.request.Request(
             f"{API_BASE}{path}",
-            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            data=raw_data
+            if raw_data is not None
+            else (json.dumps(body).encode("utf-8") if body is not None else None),
             headers={
                 "Authorization": f"Bot {TOKEN}",
-                "Content-Type": "application/json",
+                "Content-Type": content_type or "application/json",
                 # User-Agent が無い（urllib のデフォルト）だと discord.com の
                 # Cloudflare に 403 (error code 1010) で弾かれるため、明示する
                 "User-Agent": "DiscordBot (https://github.com/wamom-question/NENELoBo, 1.0)",
@@ -194,16 +209,21 @@ def _api_request(method, path, body=None):
             return None, str(e)[:200]
 
 
-def edit_message(channel_id, message_id, content, embeds=None):
+def edit_message(channel_id, message_id, content, embeds=None,
+                 components=None, attachments=None):
     """成功で (True, 'ok')、それ以外は (False, 理由) を返す。
 
-    embeds を渡すと Embed も差し替える（[] で Embed を消す）。
+    embeds / components / attachments を渡すと差し替える（[] で消す）。
     """
     if not TOKEN:
         return False, "skipped"
     body = {"content": content}
     if embeds is not None:
         body["embeds"] = embeds
+    if components is not None:
+        body["components"] = components
+    if attachments is not None:
+        body["attachments"] = attachments
     status, resp = _api_request(
         "PATCH",
         f"/channels/{channel_id}/messages/{message_id}",
@@ -213,6 +233,130 @@ def edit_message(channel_id, message_id, content, embeds=None):
         return True, "ok"
     return False, f"HTTP {status}: {resp}" if status else str(resp)
 
+
+
+def rate_toggle_components(rate_mode):
+    """最大100%/101%切替ボタンの components（bot/result-card.js と同じ）。"""
+    next_mode = "100" if rate_mode == "101" else "101"
+    return [
+        {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": f"最大{next_mode}%で見る",
+                    "custom_id": f"result-card-rate:{next_mode}",
+                }
+            ],
+        }
+    ]
+
+
+def card_payload(counts, song_title, difficulty, level=None, rate_mode="100"):
+    player = {
+        "song_title": song_title,
+        "song_difficulty": difficulty,
+        "song_level": level,
+    }
+    for key, _label, _points, _weight in _JUDGEMENTS:
+        player[key] = _count(counts, key)
+    score = score_from_counts(player)
+    if score is not None:
+        player["score"] = score
+    return {"type": "single", "rate_mode": rate_mode, "players": [player]}
+
+
+def load_card_state(message_id):
+    try:
+        with open(os.path.join(CARD_STATE_DIR, f"{message_id}.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        return state if isinstance(state, dict) else None
+    except Exception:
+        return None
+
+
+def save_card_state(message_id, payload):
+    try:
+        os.makedirs(CARD_STATE_DIR, exist_ok=True)
+        with open(os.path.join(CARD_STATE_DIR, f"{message_id}.json"),
+                  "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def render_card_png(payload):
+    """result-calc の /render-card で PNG を生成する。失敗時は None。"""
+    req = urllib.request.Request(
+        RENDER_CARD_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status != 200:
+                return None
+            return resp.read()
+    except Exception:
+        return None
+
+
+def edit_message_card(channel_id, message_id, png, rate_mode, content=""):
+    """添付画像を新しいカード PNG に差し替える（multipart PATCH）。
+
+    attachments に新ファイルだけを指定することで旧添付が置き換わる。
+    成功で (True, 'ok')、それ以外は (False, 理由)。
+    """
+    if not TOKEN:
+        return False, "skipped"
+    payload = {
+        "content": content,
+        "embeds": [],
+        "attachments": [{"id": 0, "filename": "result-card.png"}],
+        "components": rate_toggle_components(rate_mode),
+    }
+    boundary = f"----nenelobo-{uuid.uuid4().hex}"
+    body = b"".join([
+        f"--{boundary}\r\n".encode(),
+        b'Content-Disposition: form-data; name="payload_json"\r\n',
+        b"Content-Type: application/json\r\n\r\n",
+        json.dumps(payload).encode("utf-8"),
+        f"\r\n--{boundary}\r\n".encode(),
+        b'Content-Disposition: form-data; name="files[0]"; '
+        b'filename="result-card.png"\r\n',
+        b"Content-Type: image/png\r\n\r\n",
+        png,
+        f"\r\n--{boundary}--\r\n".encode(),
+    ])
+    status, resp = _api_request(
+        "PATCH",
+        f"/channels/{channel_id}/messages/{message_id}",
+        raw_data=body,
+        content_type=f"multipart/form-data; boundary={boundary}",
+    )
+    if status == 200:
+        return True, "ok"
+    return False, f"HTTP {status}: {resp}" if status else str(resp)
+
+
+def sync_card_message(discord_info, counts, song_title, difficulty, level):
+    """カードを再生成して差し替える。rate_mode は状態ファイルから維持する。"""
+    message_id = discord_info.get("message_id")
+    state = load_card_state(message_id) or {}
+    rate_mode = state.get("rate_mode") if state.get("rate_mode") in ("100", "101") else "100"
+    payload = card_payload(counts, song_title, difficulty, level, rate_mode)
+    png = render_card_png(payload)
+    if not png:
+        return False, "card render failed"
+    ok, status = edit_message_card(
+        discord_info.get("channel_id"), message_id, png, rate_mode
+    )
+    if ok:
+        save_card_state(message_id, payload)
+    return ok, status
 
 def parse_emoji(value):
     """絵文字指定を REST API の "name:id" 形式に正規化する。
@@ -352,43 +496,70 @@ def sync_message(prediction, label):
     if not isinstance(d, dict) or d.get("format") not in (
         "single",
         "single-embed",
+        "single-card",
         "failed",
     ):
         return "skipped"
+    fmt = d.get("format")
     if label is not None:
         rows = label.get("players") or []
         if not rows:
             return "skipped"
-        content = RESULT_FORMULA_CONTENT
-        embeds = [
-            render_single_embed(
-                rows[0],
-                label.get("song_title"),
-                label.get("difficulty"),
-                label.get("level"),
+        if fmt in ("single-card", "failed"):
+            # 画像カードをラベル内容で再生成して差し替える
+            # （failed 形式はこのとき初めてカード化される）
+            ok, status = sync_card_message(
+                d, rows[0], label.get("song_title"),
+                label.get("difficulty"), label.get("level"),
             )
-        ]
-    elif d.get("format") == "failed":
-        # ラベルを消したら、失敗メッセージの元の文面に戻す（Embed は消す）
-        content = d.get("original_content") or "OCR処理に失敗しました。"
-        embeds = []
+        else:
+            ok, status = edit_message(
+                d.get("channel_id"),
+                d.get("message_id"),
+                RESULT_FORMULA_CONTENT,
+                [render_single_embed(
+                    rows[0],
+                    label.get("song_title"),
+                    label.get("difficulty"),
+                    label.get("level"),
+                )],
+            )
+    elif fmt == "failed":
+        # ラベルを消したら、失敗メッセージの元の文面に戻す
+        # （カード化されていた場合も含め、添付・Embed・ボタンを外す）
+        ok, status = edit_message(
+            d.get("channel_id"),
+            d.get("message_id"),
+            d.get("original_content") or "OCR処理に失敗しました。",
+            embeds=[],
+            components=[],
+            attachments=[],
+        )
+    elif fmt == "single-card":
+        rows = prediction.get("results") or []
+        if not rows:
+            return "skipped"
+        r0 = rows[0]
+        ok, status = sync_card_message(
+            d, r0, r0.get("song_title"),
+            r0.get("song_difficulty"), r0.get("song_level"),
+        )
     else:
         rows = prediction.get("results") or []
         if not rows:
             return "skipped"
         r0 = rows[0]
-        content = RESULT_FORMULA_CONTENT
-        embeds = [
-            render_single_embed(
+        ok, status = edit_message(
+            d.get("channel_id"),
+            d.get("message_id"),
+            RESULT_FORMULA_CONTENT,
+            [render_single_embed(
                 r0,
                 r0.get("song_title"),
                 r0.get("song_difficulty"),
                 r0.get("song_level"),
-            )
-        ]
-    ok, status = edit_message(
-        d.get("channel_id"), d.get("message_id"), content, embeds
-    )
+            )],
+        )
     result = "ok" if ok else f"failed: {status}"
 
     original_id = d.get("original_message_id")
