@@ -8,6 +8,7 @@ PERFECT のラベル文字だけ、左シアン→右ピンクのグラデーシ
 payload 形式:
     {
       "type": "single" | "team" | "medley",
+      "rate_mode": "100" | "101",        # 省略時は "100"
       "players": [
         {
           "name": "Player_1",            # team のみ（省略可）
@@ -86,6 +87,8 @@ COLORS = {
 GRADIENT_FROM = (110, 220, 235)
 GRADIENT_TO = (245, 150, 205)
 WEIGHTS = {"perfect": 1.0, "great": 0.8, "good": 0.5, "bad": 0.2, "miss": 0.0}
+# 最大101%表示の重み: ((P*100)+(G*75)+(Go*50))/(合計*100)*101 と等価
+WEIGHTS_101 = {"perfect": 1.01, "great": 0.7575, "good": 0.505, "bad": 0.0, "miss": 0.0}
 POINTS = {"perfect": 3, "great": 2, "good": 1, "bad": 0, "miss": 0}
 KEYS = ["perfect", "great", "good", "bad", "miss"]
 LABELS = [k.upper() for k in KEYS]
@@ -105,7 +108,33 @@ def _count(player, key):
     return int(value)
 
 
-def _stats(player):
+def rate_from_counts(counts, rate_mode="100"):
+    """判定カウントから達成率(%)を計算する。
+
+    100: P1.0/G0.8/Go0.5/B0.2/M0（最大100%）
+    101: ((P*100)+(G*75)+(Go*50))/(合計*100)*101（APで101.0000%）
+    """
+    total = sum(counts.get(k, 0) for k in KEYS)
+    if not total:
+        return 0.0
+    if rate_mode == "101":
+        return (
+            (counts.get("perfect", 0) * 100 + counts.get("great", 0) * 75
+             + counts.get("good", 0) * 50)
+            / (total * 100) * 101
+        )
+    return sum(counts.get(k, 0) * WEIGHTS[k] for k in KEYS) / total * 100
+
+
+def format_rate(rate, rate_mode="100"):
+    return f"{rate:.4f}%" if rate_mode == "101" else f"{rate:.2f}%"
+
+
+def _rate_max(rate_mode):
+    return 101.0 if rate_mode == "101" else 100.0
+
+
+def _stats(player, rate_mode="100"):
     counts = {k: _count(player, k) for k in KEYS}
     total = sum(counts.values())
     score = player.get("score")
@@ -113,10 +142,7 @@ def _stats(player):
         score = sum(counts[k] * POINTS[k] for k in KEYS)
     elif isinstance(score, bool) or not isinstance(score, (int, float)):
         raise ValueError("score must be a number")
-    rate = (
-        sum(counts[k] * WEIGHTS[k] for k in KEYS) / total * 100 if total else 0.0
-    )
-    return counts, total, int(score), rate
+    return counts, total, int(score), rate_from_counts(counts, rate_mode)
 
 
 def _difficulty_text(player):
@@ -233,8 +259,8 @@ def _base(height, title, subtitle):
     return img, draw
 
 
-def _render_single(player):
-    counts, total, score, rate = _stats(player)
+def _render_single(player, rate_mode="100"):
+    counts, total, score, rate = _stats(player, rate_mode)
     img, draw = _base(760, "スコア・達成率", _song_text(player))
     y = 180
     for key, label in zip(KEYS, LABELS):
@@ -261,22 +287,24 @@ def _render_single(player):
                26, MUTED, anchor="ra")
     y += 72
     _draw_text(draw, (LEFT, y), "RATE", 28, MUTED, bold=True)
-    _draw_text(draw, (230, y - 8), f"{rate:.2f}%", 44, GOLD, bold=True)
-    _draw_text(draw, (RIGHT, y + 4), "最大 100%", 26, MUTED, anchor="ra")
+    _draw_text(draw, (230, y - 8), format_rate(rate, rate_mode), 44, GOLD,
+               bold=True)
+    _draw_text(draw, (RIGHT, y + 4), f"最大 {int(_rate_max(rate_mode))}%",
+               26, MUTED, anchor="ra")
     y += 72
-    _gradient_bar(img, LEFT, y, RIGHT - LEFT, 18, rate / 100)
+    _gradient_bar(img, LEFT, y, RIGHT - LEFT, 18, rate / _rate_max(rate_mode))
     draw = ImageDraw.Draw(img)
     _draw_text(draw, (RIGHT, y + 30), f"NOTES {total:,}", 24, MUTED,
                bold=True, anchor="ra")
     return img
 
 
-def _ranked(players):
+def _ranked(players, rate_mode="100"):
     """result-embed.js と同じ順位付け: スコア優先、同点は精度の重み、
     完全同点は同順位。[(順位, 同率か, player, counts, total, score, rate)]"""
     entries = []
     for i, player in enumerate(players):
-        counts, total, score, rate = _stats(player)
+        counts, total, score, rate = _stats(player, rate_mode)
         weight = (
             counts["perfect"] * 1000 + counts["great"] * 10
             + counts["good"] * 5 - counts["bad"] * 100 - counts["miss"] * 500
@@ -298,8 +326,8 @@ def _ranked(players):
     return ranked
 
 
-def _render_team(players):
-    ranked = _ranked(players)
+def _render_team(players, rate_mode="100"):
+    ranked = _ranked(players, rate_mode)
     songs = {
         (p.get("song_title") or "", p.get("song_difficulty") or "")
         for p in players
@@ -309,7 +337,7 @@ def _render_team(players):
     img, draw = _base(height, "スコア・達成率（チーム）", subtitle)
     y = 176
     for idx, (rank, tied, name, _player, counts, _total, score, rate) in enumerate(ranked):
-        score_text = f"{score:,}  /  {rate:.2f}%"
+        score_text = f"{score:,}  /  {format_rate(rate, rate_mode)}"
         score_font, score_stroke = _font(32, bold=True)
         score_width = _text_width(draw, score_text, score_font, score_stroke)
         label = f"{rank}位  {name}" + ("（同率）" if tied else "")
@@ -331,7 +359,7 @@ def _render_team(players):
     return img
 
 
-def _render_medley(players):
+def _render_medley(players, rate_mode="100"):
     total_counts = {k: 0 for k in KEYS}
     for player in players:
         counts, _t, _s, _r = _stats(player)
@@ -339,21 +367,18 @@ def _render_medley(players):
             total_counts[key] += counts[key]
     total = sum(total_counts.values())
     score = sum(total_counts[k] * POINTS[k] for k in KEYS)
-    rate = (
-        sum(total_counts[k] * WEIGHTS[k] for k in KEYS) / total * 100
-        if total else 0.0
-    )
+    rate = rate_from_counts(total_counts, rate_mode)
     height = 316 + len(players) * 112 + 168
     img, draw = _base(height, f"{len(players)}曲メドレースコア",
                       "合計スコアと達成率（総ノーツ加重）")
     _draw_text(draw, (LEFT, 168), f"{score:,}", 64, TEXT, bold=True)
-    _draw_text(draw, (RIGHT, 190), f"RATE {rate:.2f}%", 36, GOLD,
+    _draw_text(draw, (RIGHT, 190), f"RATE {format_rate(rate, rate_mode)}", 36, GOLD,
                bold=True, anchor="ra")
-    _gradient_bar(img, LEFT, 256, RIGHT - LEFT, 18, rate / 100)
+    _gradient_bar(img, LEFT, 256, RIGHT - LEFT, 18, rate / _rate_max(rate_mode))
     draw = ImageDraw.Draw(img)
     y = 316
     for i, player in enumerate(players, 1):
-        counts, _total, song_score, song_rate = _stats(player)
+        counts, _total, song_score, song_rate = _stats(player, rate_mode)
         diff_text = _difficulty_text(player)
         diff_font, diff_stroke = _font(24)
         diff_width = _text_width(draw, diff_text, diff_font, diff_stroke)
@@ -364,7 +389,7 @@ def _render_medley(players):
         y += 46
         _draw_text(
             draw, (LEFT, y),
-            f"{song_score:,}  /  {song_rate:.2f}%   "
+            f"{song_score:,}  /  {format_rate(song_rate, rate_mode)}   "
             + " - ".join(str(counts[k]) for k in KEYS),
             26, MUTED, max_width=540 - LEFT,
         )
@@ -390,14 +415,17 @@ def render_card(payload):
         raise ValueError(f"players must be at most {MAX_PLAYERS}")
     if any(not isinstance(p, dict) for p in players):
         raise ValueError("each player must be an object")
+    rate_mode = payload.get("rate_mode", "100")
+    if rate_mode not in ("100", "101"):
+        raise ValueError('rate_mode must be "100" or "101"')
     if card_type == "single":
         if len(players) != 1:
             raise ValueError("single card needs exactly one player")
-        img = _render_single(players[0])
+        img = _render_single(players[0], rate_mode)
     elif card_type == "team":
-        img = _render_team(players)
+        img = _render_team(players, rate_mode)
     else:
-        img = _render_medley(players)
+        img = _render_medley(players, rate_mode)
     buf = BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
