@@ -1397,6 +1397,25 @@ def ocr_endpoint():
     return jsonify(response)
 
 
+@app.route("/render-card", methods=["POST"])
+def render_card_endpoint():
+    """リザルト認識結果の画像カードを描画して PNG を返す。
+
+    bot / bot-mini が表示用に叩く。payload 形式は card_render.py 参照。
+    不正な payload は 400。
+    """
+    from card_render import render_card
+
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return jsonify({"error": "JSON body is required"}), 400
+    try:
+        png = render_card(payload)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return send_file(BytesIO(png), mimetype="image/png")
+
+
 if __name__ == "__main__":
     logging.info("[Startup] OCR APIサーバー起動")
     app.run(host="0.0.0.0", port=53744)
