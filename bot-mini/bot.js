@@ -10,6 +10,7 @@ import {
   buildSingleResultEmbed,
   buildTeamResultEmbed,
 } from './result-embed.js';
+import { fetchResultCard } from './result-card.js';
 
 // 環境変数から設定を読み込む
 const token = process.env.MINI_DISCORD_TOKEN;
@@ -193,17 +194,28 @@ client.on('messageCreate', async (message) => {
           if (result && result.results && result.results.length > 0) {
             const okPlayers = result.results.filter(player => !player.error);
             if (okPlayers.length >= 2) {
-              // 2人以上ならチームEmbed（順位順）でまとめて返信
-              await message.reply({
-                content: RESULT_FORMULA_CONTENT,
-                embeds: [buildTeamResultEmbed(okPlayers)],
-              });
+              // 2人以上ならチーム画像カード（順位順）でまとめて返信。
+              // 描画に失敗したら従来の Embed 表示にフォールバック
+              const card = await fetchResultCard(OCR_API_URL, 'team', okPlayers);
+              if (card) {
+                await message.reply({ files: [card] });
+              } else {
+                await message.reply({
+                  content: RESULT_FORMULA_CONTENT,
+                  embeds: [buildTeamResultEmbed(okPlayers)],
+                });
+              }
             } else if (okPlayers.length === 1) {
-              // 1人だけならスコア・達成率Embed（bot本体と同じ書式）
-              await message.reply({
-                content: RESULT_FORMULA_CONTENT,
-                embeds: [buildSingleResultEmbed(okPlayers[0])],
-              });
+              // 1人だけならスコア・達成率の画像カード（bot本体と同じ書式）
+              const card = await fetchResultCard(OCR_API_URL, 'single', okPlayers);
+              if (card) {
+                await message.reply({ files: [card] });
+              } else {
+                await message.reply({
+                  content: RESULT_FORMULA_CONTENT,
+                  embeds: [buildSingleResultEmbed(okPlayers[0])],
+                });
+              }
             } else {
               const reply = result.results.map(player =>
                 `Player_${player.player}: 認識失敗 (${player.error})  [エラー報告](https://docs.google.com/forms/d/e/1FAIpQLScqHbtMLhsVUS69ckg5QSXRTAhTJ4hJsKKyjmpGLLEnL7jxXw/viewform?usp=header)をお願いします。`
