@@ -3,6 +3,12 @@ import { promises as fs } from 'fs';
 import FormData from 'form-data';
 import sharp from 'sharp';
 import { OCR_API_URL, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
+import {
+  RESULT_FORMULA_CONTENT,
+  buildSingleResultEmbed,
+  buildTeamResultEmbed,
+  buildMedleyResultEmbed,
+} from './result-embed.js';
 
 /**
  * =============================================================
@@ -15,9 +21,9 @@ import { OCR_API_URL, mentionDeveloper, ocrAlwaysChannelIds } from './config.js'
  *  1. 全画像をPromise.allで並列OCR処理
  *  2. 結果を集約（成功・エラー分離）
  *  3. 総プレイヤー数で表示形式を動的に切り替え
- *     - 1人: メッセージ + スコア絵文字リアクション
- *     - 複数人: Embedテーブル表示（リアクション不要）
- *     - メドレー: ステータス更新メッセージ
+ *     - 1人: Embed（スコア・達成率）+ スコア絵文字リアクション
+ *     - 複数人: Embed（チーム、順位順フィールド。リアクション不要）
+ *     - メドレー: Embed（合計 + 曲別フィールド）
  * =============================================================
  */
 
@@ -122,7 +128,7 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage) {
       // スコア絵文字リアクションは元の投稿に付くので、ラベル修正時に
       // labeling-app がリアクションを同期できるよう元の投稿IDも記録する
       original_message_id: originalMessage ? originalMessage.id : null,
-      format: 'single',
+      format: 'single-embed',
     };
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
   } catch (e) {
@@ -204,16 +210,15 @@ function aggregateOCRResults(ocrResults) {
 }
 
 /**
- * 1人リザルト用の詳細メッセージと絵文字リアクション
+ * 1人リザルト用のEmbedと絵文字リアクション。
+ * Embedなのは labeling-app のラベル修正時にメッセージ編集で書き換えるため
+ * （書式は labeling-app/discord_edit.py の render_single_embed と共通）。
  */
 async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null) {
-  const reply = [
-    `認識結果`,
-    `-# ${player.perfect} - ${player.great} - ${player.good} - ${player.bad} - ${player.miss}`,
-    `-# 「 ${player.song_title} 」  ${player.song_difficulty}  `,
-  ].join('\n');
-
-  const replyMsg = await message.reply(reply);
+  const replyMsg = await message.reply({
+    content: RESULT_FORMULA_CONTENT,
+    embeds: [buildSingleResultEmbed(player)],
+  });
 
   // スコア絵文字リアクション
   if (player.score !== undefined) {
@@ -241,65 +246,13 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
 }
 
 /**
- * 複数人リザルト用のEmbed表形式メッセージ
+ * 複数人（チーム）リザルト用のEmbed。順位付けは result-embed.js 側。
  */
 async function sendMultiPlayerResponse(message, players) {
-  const fields = ['perfect', 'great', 'good', 'bad', 'miss', 'score'];
-  const labels = ['PERFECT(3)', 'GREAT(2)', 'GOOD(1)', 'BAD(0)', 'MISS(0)', 'score'];
-  const table = fields.map(() => []);
-
-  players.forEach(player => {
-    table[0].push(player.perfect);
-    table[1].push(player.great);
-    table[2].push(player.good);
-    table[3].push(player.bad);
-    table[4].push(player.miss);
-    table[5].push(player.score);
+  return message.reply({
+    content: RESULT_FORMULA_CONTENT,
+    embeds: [buildTeamResultEmbed(players)],
   });
-
-  let header = '              ' + table[0].map((_, i) => (i + 1).toString().padEnd(4)).join(' ');
-  let lines = [header];
-  for (let i = 0; i < fields.length; i++) {
-    let row = labels[i].padEnd(12) + ': ';
-    row += table[i].map(v => String(v).padEnd(4)).join(' ');
-    lines.push(row);
-  }
-
-  // スコアと精度で順位付け
-  const scores = players.map((p, i) => ({
-    idx: i + 1,
-    score: p.score,
-    weight: p.perfect * 1000 + p.great * 10 + p.good * 5 - p.bad * 100 - p.miss * 500
-  }));
-
-  scores.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return b.weight - a.weight;
-  });
-
-  const rankLines = [];
-  let currentRank = 1;
-  for (let i = 0; i < scores.length; i++) {
-    const { idx } = scores[i];
-    const player = `Player_${idx}`;
-    if (i > 0 && scores[i].score === scores[i - 1].score && scores[i].weight === scores[i - 1].weight) {
-      rankLines.push(`## ${currentRank}位    ${player}（同率）`);
-    } else {
-      currentRank = i + 1;
-      const prefix = currentRank === 1 ? '#' : '##';
-      rankLines.push(`${prefix} ${currentRank}位    ${player}`);
-    }
-  }
-
-  const reply = [
-    '### 認識結果',
-    '```',
-    ...lines,
-    '```',
-    ...rankLines
-  ].join('\n');
-
-  return message.reply(reply);
 }
 
 /**
@@ -347,20 +300,11 @@ async function sendDebugImages(message, ocrResult) {
 
 /**
  * ocrAlwaysChannel用：メドレー計算（複数枚・全て1人リザルト）
- * 
- * 形式:
- * - タイトル: @[ユーザー名] の [枚数]曲メドレースコア
- * - サブタイトル: 現在の日本時刻
- * - メイン: 全画像の合計スコアを大きく表示
- * - 詳細: 「n曲目：曲名 難易度 / スコア / 判定内訳」
+ *
+ * 合計スコア・合計達成率（総ノーツ加重）と曲別フィールドのEmbedを返す。
+ * 投稿者へのメンションはEmbed内では通知にならないため本文に置く。
  */
 async function handleMedleyCalculation(message, allPlayers, ocrResults) {
-  const jstNow = new Intl.DateTimeFormat('ja-JP', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-    timeZone: 'Asia/Tokyo'
-  }).format(new Date());
-
   // 各画像ごとにプレイヤー情報を整理
   const playersByImage = [];
   for (let i = 0; i < ocrResults.length; i++) {
@@ -370,27 +314,10 @@ async function handleMedleyCalculation(message, allPlayers, ocrResults) {
     }
   }
 
-  const totalScore = playersByImage.reduce((sum, p) => sum + (p.score || 0), 0);
-  const songCount = playersByImage.length;
-
-  const detailLines = playersByImage.map((player, index) => {
-    const trackNum = index + 1;
-    return [
-      `**${trackNum} ** 曲目「 ** ${player.song_title} ** 」${player.song_difficulty}`,
-      `-# スコア ${player.score.toLocaleString()} / ${player.perfect} - ${player.great} - ${player.good} - ${player.bad} - ${player.miss}`
-    ].join('\n');
+  await message.reply({
+    content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
+    embeds: [buildMedleyResultEmbed(playersByImage)],
   });
-
-  const medleyMessage = [
-    `## <@${message.author.id}> の ${songCount}曲メドレースコア`,
-    `-# ${jstNow}`,
-    '',
-    `### 🎵 合計スコア ［${totalScore.toLocaleString()}］`,
-    '',
-    ...detailLines
-  ].join('\n');
-
-  await message.reply(medleyMessage);
 }
 
 /**
