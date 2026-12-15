@@ -6,3 +6,4 @@ pytesseract
 numpy<2
 rapidfuzz
 gunicorn
+Pillow

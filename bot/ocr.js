@@ -9,6 +9,7 @@ import {
   buildTeamResultEmbed,
   buildMedleyResultEmbed,
 } from './result-embed.js';
+import { fetchResultCard } from './result-card.js';
 
 /**
  * =============================================================
@@ -21,9 +22,10 @@ import {
  *  1. 全画像をPromise.allで並列OCR処理
  *  2. 結果を集約（成功・エラー分離）
  *  3. 総プレイヤー数で表示形式を動的に切り替え
- *     - 1人: Embed（スコア・達成率）+ スコア絵文字リアクション
- *     - 複数人: Embed（チーム、順位順フィールド。リアクション不要）
- *     - メドレー: Embed（合計 + 曲別フィールド）
+ *     - 1人: 画像カード（スコア・達成率）+ スコア絵文字リアクション
+ *     - 複数人: 画像カード（チーム、順位順。リアクション不要）
+ *     - メドレー: 画像カード（合計 + 曲別）
+ *     描画に失敗したときは従来の Embed 表示にフォールバックする
  * =============================================================
  */
 
@@ -115,7 +117,7 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
  * labeling-app でラベルが確定・修正されたとき、そのメッセージを
  * 編集して内容を同期するために使う（1人リザルト形式のみ）。
  */
-async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage) {
+async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, format = 'single-card') {
   try {
     const savedImageName = savedImageByUrl.get(attachmentUrl);
     if (!savedImageName || !replyMsg) return;
@@ -128,7 +130,7 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage) {
       // スコア絵文字リアクションは元の投稿に付くので、ラベル修正時に
       // labeling-app がリアクションを同期できるよう元の投稿IDも記録する
       original_message_id: originalMessage ? originalMessage.id : null,
-      format: 'single-embed',
+      format,
     };
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
   } catch (e) {
@@ -210,15 +212,20 @@ function aggregateOCRResults(ocrResults) {
 }
 
 /**
- * 1人リザルト用のEmbedと絵文字リアクション。
- * Embedなのは labeling-app のラベル修正時にメッセージ編集で書き換えるため
- * （書式は labeling-app/discord_edit.py の render_single_embed と共通）。
+ * 1人リザルト用の画像カードと絵文字リアクション。
+ * 描画に失敗したら従来の Embed 表示にフォールバックする。
+ * 戻り値は { replyMsg, format }（.ocr.json 記録用。画像は single-card、
+ * Embed フォールバック時は single-embed で labeling-app 同期対象になる）。
  */
 async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null) {
-  const replyMsg = await message.reply({
-    content: RESULT_FORMULA_CONTENT,
-    embeds: [buildSingleResultEmbed(player)],
-  });
+  const card = await fetchResultCard(OCR_API_URL, 'single', [player]);
+  const replyMsg = card
+    ? await message.reply({ files: [card] })
+    : await message.reply({
+        content: RESULT_FORMULA_CONTENT,
+        embeds: [buildSingleResultEmbed(player)],
+      });
+  const format = card ? 'single-card' : 'single-embed';
 
   // スコア絵文字リアクション
   if (player.score !== undefined) {
@@ -242,13 +249,16 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
     await sendDebugImages(message, ocrResult);
   }
 
-  return replyMsg;
+  return { replyMsg, format };
 }
 
 /**
- * 複数人（チーム）リザルト用のEmbed。順位付けは result-embed.js 側。
+ * 複数人（チーム）リザルト用の画像カード。順位付けは描画側
+ * （card_render.py、result-embed.js と同じロジック）。
  */
 async function sendMultiPlayerResponse(message, players) {
+  const card = await fetchResultCard(OCR_API_URL, 'team', players);
+  if (card) return message.reply({ files: [card] });
   return message.reply({
     content: RESULT_FORMULA_CONTENT,
     embeds: [buildTeamResultEmbed(players)],
@@ -301,8 +311,8 @@ async function sendDebugImages(message, ocrResult) {
 /**
  * ocrAlwaysChannel用：メドレー計算（複数枚・全て1人リザルト）
  *
- * 合計スコア・合計達成率（総ノーツ加重）と曲別フィールドのEmbedを返す。
- * 投稿者へのメンションはEmbed内では通知にならないため本文に置く。
+ * 合計スコア・合計達成率（総ノーツ加重）と曲別の画像カードを返す。
+ * 投稿者へのメンションは画像内では通知にならないため本文に置く。
  */
 async function handleMedleyCalculation(message, allPlayers, ocrResults) {
   // 各画像ごとにプレイヤー情報を整理
@@ -314,10 +324,18 @@ async function handleMedleyCalculation(message, allPlayers, ocrResults) {
     }
   }
 
-  await message.reply({
-    content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
-    embeds: [buildMedleyResultEmbed(playersByImage)],
-  });
+  const card = await fetchResultCard(OCR_API_URL, 'medley', playersByImage);
+  if (card) {
+    await message.reply({
+      content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア`,
+      files: [card],
+    });
+  } else {
+    await message.reply({
+      content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
+      embeds: [buildMedleyResultEmbed(playersByImage)],
+    });
+  }
 }
 
 /**
@@ -363,9 +381,9 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
       await handleMedleyCalculation(message, allPlayers, ocrResults);
     } else if (allPlayers.length === 1) {
       // 1人のみ
-      const replyMsg = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex]);
+      const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex]);
       const att = imageAttachments[allPlayers[0].imageIndex];
-      if (att) await recordDiscordReply(att.url, replyMsg, message);
+      if (att) await recordDiscordReply(att.url, replyMsg, message, format);
     } else {
       // 複数人
       await sendMultiPlayerResponse(message, allPlayers);
@@ -444,9 +462,9 @@ client.on('messageCreate', async (message) => {
 
         if (allPlayers.length === 1) {
           // 1人のみ
-          const replyMsg = await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex]);
+          const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex]);
           const att = imageAttachments[allPlayers[0].imageIndex];
-          if (att) await recordDiscordReply(att.url, replyMsg, message);
+          if (att) await recordDiscordReply(att.url, replyMsg, message, format);
         } else {
           // 複数人
           await sendMultiPlayerResponse(message, allPlayers);
