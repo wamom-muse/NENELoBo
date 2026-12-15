@@ -21,6 +21,7 @@ DISCORD_TOKEN が無い環境では何もしない（skipped）。
 """
 import json
 import os
+from datetime import datetime, timedelta, timezone
 import re
 import time
 import urllib.error
@@ -277,12 +278,26 @@ def load_card_state(message_id):
         return None
 
 
-def save_card_state(message_id, payload):
+def save_card_state(message_id, payload, channel_id=None):
+    """カード状態を保存する。
+
+    channel_id / created_at は掃除スクリプト（cleanup_cards.py）が
+    ボタン除去と経過日数判定に使うため、既存の値があれば引き継ぐ。
+    """
     try:
+        existing = load_card_state(message_id) or {}
+        state = dict(payload)
+        channel = channel_id or existing.get("channel_id") \
+            or state.get("channel_id")
+        if channel:
+            state["channel_id"] = str(channel)
+        state["created_at"] = existing.get("created_at") \
+            or state.get("created_at") or datetime.now(
+                timezone(timedelta(hours=9))).isoformat(timespec="seconds")
         os.makedirs(CARD_STATE_DIR, exist_ok=True)
         with open(os.path.join(CARD_STATE_DIR, f"{message_id}.json"),
                   "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            json.dump(state, fh, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -304,10 +319,12 @@ def render_card_png(payload):
         return None
 
 
-def edit_message_card(channel_id, message_id, png, rate_mode, content=""):
+def edit_message_card(channel_id, message_id, png, rate_mode, content="",
+                      components=None):
     """添付画像を新しいカード PNG に差し替える（multipart PATCH）。
 
     attachments に新ファイルだけを指定することで旧添付が置き換わる。
+    components を渡すとそれで差し替える（[] でボタン除去。掃除用）。
     成功で (True, 'ok')、それ以外は (False, 理由)。
     """
     if not TOKEN:
@@ -316,7 +333,8 @@ def edit_message_card(channel_id, message_id, png, rate_mode, content=""):
         "content": content,
         "embeds": [],
         "attachments": [{"id": 0, "filename": "result-card.png"}],
-        "components": rate_toggle_components(rate_mode),
+        "components": rate_toggle_components(rate_mode)
+        if components is None else components,
     }
     boundary = f"----nenelobo-{uuid.uuid4().hex}"
     body = b"".join([
@@ -355,8 +373,41 @@ def sync_card_message(discord_info, counts, song_title, difficulty, level):
         discord_info.get("channel_id"), message_id, png, rate_mode
     )
     if ok:
-        save_card_state(message_id, payload)
+        save_card_state(message_id, payload,
+                        channel_id=discord_info.get("channel_id"))
     return ok, status
+
+
+def get_message_content(channel_id, message_id):
+    """メッセージ本文を取得する。(成功か, 理由, 本文) を返す。
+
+    掃除スクリプトが、本文（メドレーのメンション等）を保ったまま
+    カードを差し替えたり、メッセージ削除済み（404）を判定したりする用。
+    """
+    if not TOKEN:
+        return False, "skipped", ""
+    status, resp = _api_request(
+        "GET", f"/channels/{channel_id}/messages/{message_id}")
+    if status == 200 and isinstance(resp, dict):
+        return True, "ok", resp.get("content") or ""
+    return False, (f"HTTP {status}: {resp}" if status else str(resp)), ""
+
+
+def remove_message_components(channel_id, message_id):
+    """ボタンを除去する（本文・添付には触らない）。
+
+    成功で (True, 'ok')、それ以外は (False, 理由)。
+    """
+    if not TOKEN:
+        return False, "skipped"
+    status, resp = _api_request(
+        "PATCH",
+        f"/channels/{channel_id}/messages/{message_id}",
+        {"components": []},
+    )
+    if status == 200:
+        return True, "ok"
+    return False, f"HTTP {status}: {resp}" if status else str(resp)
 
 def parse_emoji(value):
     """絵文字指定を REST API の "name:id" 形式に正規化する。
