@@ -40,6 +40,7 @@ class FakeResponse:
 class DiscordEditTest(unittest.TestCase):
     def setUp(self):
         self.calls = []  # (method, url)
+        self.patch_bodies = []
         self.message_reactions = []
         self.fail_get = False
         env = mock.patch.dict(os.environ, EMOJI_ENV)
@@ -63,6 +64,7 @@ class DiscordEditTest(unittest.TestCase):
         url = req.full_url
         self.calls.append((method, url))
         if method == "PATCH":
+            self.patch_bodies.append(json.loads(req.data.decode("utf-8")))
             return FakeResponse(200, b"{}")
         if method == "GET":
             if self.fail_get:
@@ -228,6 +230,54 @@ class DiscordEditTest(unittest.TestCase):
         }
         result = discord_edit.sync_message(self.prediction(), label)
         self.assertTrue(result.startswith("ok; reactions failed:"), result)
+
+    def test_render_single_embed(self):
+        embed = discord_edit.render_single_embed(
+            {"perfect": 1486, "great": 4, "good": 0, "bad": 0, "miss": 5},
+            "ミルククラウン・オン・ソーネチカ",
+            "APPEND",
+            31,
+        )
+        self.assertEqual(embed["title"], "スコア・達成率")
+        self.assertEqual(
+            embed["description"],
+            "**ミルククラウン・オン・ソーネチカ** ・ APPEND Lv.31+",
+        )
+        by_name = {f["name"]: f["value"] for f in embed["fields"]}
+        self.assertIn("**4,466** / 4,485", by_name["SCORE"])
+        self.assertIn("**99.61%**", by_name["RATE"])
+
+    def test_label_sync_sends_embed(self):
+        label = {
+            "players": [{"perfect": 40, "great": 1, "good": 1,
+                         "bad": 0, "miss": 0}],
+            "song_title": "曲",
+            "difficulty": "MASTER",
+            "level": "32",
+        }
+        result = discord_edit.sync_message(
+            self.prediction(fmt="single-embed", original_id=None), label
+        )
+        self.assertEqual(result, "ok")
+        body = self.patch_bodies[-1]
+        self.assertEqual(body["content"], discord_edit.RESULT_FORMULA_CONTENT)
+        self.assertEqual(body["embeds"][0]["description"], "**曲** ・ MASTER Lv.32")
+
+    def test_legacy_single_format_migrates_to_embed(self):
+        result = discord_edit.sync_message(
+            self.prediction(fmt="single", original_id=None), None
+        )
+        self.assertEqual(result, "ok")
+        self.assertEqual(self.patch_bodies[-1]["embeds"][0]["title"], "スコア・達成率")
+
+    def test_failed_restore_clears_embeds(self):
+        result = discord_edit.sync_message(
+            self.prediction(fmt="failed", original_id=None), None
+        )
+        self.assertEqual(result, "ok")
+        body = self.patch_bodies[-1]
+        self.assertEqual(body["content"], "OCR処理に失敗しました。")
+        self.assertEqual(body["embeds"], [])
 
 
 if __name__ == "__main__":
