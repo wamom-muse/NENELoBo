@@ -93,6 +93,11 @@ def collect(images_dir, force=False):
             skips["ocr.jsonが読めない"] += 1
             continue
         discord_info = prediction.get("discord")
+        if isinstance(discord_info, dict) \
+                and discord_info.get("format") == "released":
+            # 掃除スクリプトでメッセージIDを手放し済み
+            skips["手放し済み"] += 1
+            continue
         if (
             not isinstance(discord_info, dict)
             or not discord_info.get("channel_id")
