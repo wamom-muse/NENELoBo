@@ -29,28 +29,37 @@ from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 
-# フォント候補（上から順に探す）。コンテナには fonts-ipaexfont-gothic を
-# 入れる想定で、開発環境の Noto Sans CJK でも同じ見た目になるよう並べる。
+# フォント候補（上から順に探す）。本番コンテナには M PLUS 1 の
+# 可変フォント（wght 100-900）を Dockerfile で取得して入れる。
+# 通常=Medium(500)、太字=Bold(700) を variation で指定する。
+# 開発環境など M PLUS 1 が無い場合は Noto Sans CJK 等で代用する。
+_MPLUS1_PATH = "/usr/share/fonts/truetype/mplus1/MPLUS1-wght.ttf"
 _FONT_CANDIDATES = {
     False: [
+        _MPLUS1_PATH,
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/ipaexfont-gothic/ipaexg.ttf",
         "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ],
     True: [
+        _MPLUS1_PATH,
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        # IPAexゴシックに太字ウェイトは無いので通常ウェイトで代用し、
-        # その場合は stroke で太らせて見た目を寄せる（_font 参照）
         "/usr/share/fonts/opentype/ipaexfont-gothic/ipaexg.ttf",
         "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ],
 }
+# M PLUS 1 のウェイト指定（通常=Medium、太字=Bold）
+_FONT_WEIGHTS = {False: 500, True: 700}
 _font_path_cache = {}
 
 
 def _font_path(bold):
+    # CARD_FONT_PATH で明示指定できる（ローカル確認用）
+    override = os.environ.get("CARD_FONT_PATH")
+    if override and os.path.exists(override):
+        return override
     if bold not in _font_path_cache:
         _font_path_cache[bold] = next(
             (p for p in _FONT_CANDIDATES[bold] if os.path.exists(p)), None
@@ -59,13 +68,23 @@ def _font_path(bold):
 
 
 def _font(size, bold=False):
-    """(フォント, stroke_width) を返す。太字フォントが無い環境では
-    通常ウェイト＋stroke で太字らしく見せる。"""
+    """(フォント, stroke_width) を返す。
+
+    M PLUS 1 のような可変フォントでは wght を Medium/Bold に指定する
+    （既定値が Thin(100) なので指定は必須）。可変フォントでない
+    代用フォントでは variation 指定をスキップし、太字ファイルが無く
+    通常ウェイトで代用する場合だけ stroke で太らせて見た目を寄せる。
+    """
     path = _font_path(bold)
     if path is None:
         return ImageFont.load_default(), 0
     # Noto Sans CJK の TTC は index 0 が JP
     font = ImageFont.truetype(path, size, index=0)
+    try:
+        font.set_variation_by_axes([_FONT_WEIGHTS[bold]])
+        return font, 0
+    except (OSError, AttributeError):
+        pass
     stroke = 1 if bold and path == _font_path(False) else 0
     return font, stroke
 
