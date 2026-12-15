@@ -9,7 +9,13 @@ import {
   buildTeamResultEmbed,
   buildMedleyResultEmbed,
 } from './result-embed.js';
-import { fetchResultCard } from './result-card.js';
+import {
+  buildCardPayload,
+  fetchResultCard,
+  handleRateToggleInteraction,
+  rateToggleButton,
+  saveCardState,
+} from './result-card.js';
 
 /**
  * =============================================================
@@ -220,12 +226,15 @@ function aggregateOCRResults(ocrResults) {
 async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null) {
   const card = await fetchResultCard(OCR_API_URL, 'single', [player]);
   const replyMsg = card
-    ? await message.reply({ files: [card] })
+    ? await message.reply({ files: [card], components: [rateToggleButton()] })
     : await message.reply({
         content: RESULT_FORMULA_CONTENT,
         embeds: [buildSingleResultEmbed(player)],
       });
   const format = card ? 'single-card' : 'single-embed';
+  if (card) {
+    await saveCardState(replyMsg.id, buildCardPayload('single', [player]));
+  }
 
   // スコア絵文字リアクション
   if (player.score !== undefined) {
@@ -258,7 +267,14 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
  */
 async function sendMultiPlayerResponse(message, players) {
   const card = await fetchResultCard(OCR_API_URL, 'team', players);
-  if (card) return message.reply({ files: [card] });
+  if (card) {
+    const replyMsg = await message.reply({
+      files: [card],
+      components: [rateToggleButton()],
+    });
+    await saveCardState(replyMsg.id, buildCardPayload('team', players));
+    return replyMsg;
+  }
   return message.reply({
     content: RESULT_FORMULA_CONTENT,
     embeds: [buildTeamResultEmbed(players)],
@@ -326,10 +342,12 @@ async function handleMedleyCalculation(message, allPlayers, ocrResults) {
 
   const card = await fetchResultCard(OCR_API_URL, 'medley', playersByImage);
   if (card) {
-    await message.reply({
+    const replyMsg = await message.reply({
       content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア`,
       files: [card],
+      components: [rateToggleButton()],
     });
+    await saveCardState(replyMsg.id, buildCardPayload('medley', playersByImage));
   } else {
     await message.reply({
       content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
@@ -478,4 +496,17 @@ client.on('messageCreate', async (message) => {
     }
   }
 });
+}
+
+/**
+ * 最大100%/101%表示の切替ボタン処理。
+ */
+export function registerRateToggleHandler(client) {
+  client.on('interactionCreate', async (interaction) => {
+    try {
+      await handleRateToggleInteraction(interaction, OCR_API_URL);
+    } catch (e) {
+      console.error('表示切替ボタンの処理に失敗:', e);
+    }
+  });
 }
