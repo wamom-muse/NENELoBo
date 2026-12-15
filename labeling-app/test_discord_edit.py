@@ -4,6 +4,7 @@
 """
 import io
 import json
+import tempfile
 import os
 import unittest
 import urllib.error
@@ -41,6 +42,13 @@ class DiscordEditTest(unittest.TestCase):
     def setUp(self):
         self.calls = []  # (method, url)
         self.patch_bodies = []
+        self.patch_raws = []
+        self.render_payloads = []
+        state_dir = tempfile.mkdtemp(prefix="card-states-")
+        p = mock.patch.object(discord_edit, "CARD_STATE_DIR", state_dir)
+        p.start()
+        self.addCleanup(p.stop)
+        self.state_dir = state_dir
         self.message_reactions = []
         self.fail_get = False
         env = mock.patch.dict(os.environ, EMOJI_ENV)
@@ -63,8 +71,15 @@ class DiscordEditTest(unittest.TestCase):
         method = req.get_method()
         url = req.full_url
         self.calls.append((method, url))
+        if "render-card" in url:
+            self.render_payloads.append(json.loads(req.data.decode("utf-8")))
+            return FakeResponse(200, b"\x89PNG-fake")
         if method == "PATCH":
-            self.patch_bodies.append(json.loads(req.data.decode("utf-8")))
+            self.patch_raws.append(req.data)
+            try:
+                self.patch_bodies.append(json.loads(req.data.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError):
+                pass  # multipart は patch_raws 側で検証する
             return FakeResponse(200, b"{}")
         if method == "GET":
             if self.fail_get:
@@ -270,6 +285,66 @@ class DiscordEditTest(unittest.TestCase):
         self.assertEqual(result, "ok")
         self.assertEqual(self.patch_bodies[-1]["embeds"][0]["title"], "スコア・達成率")
 
+    def test_single_card_label_replaces_attachment(self):
+        # 101%表示中の状態を仕込んでおき、rate_mode が維持されるか見る
+        discord_edit.save_card_state(
+            "msg1", {"type": "single", "rate_mode": "101", "players": [{}]})
+        label = {
+            "players": [{"perfect": 40, "great": 1, "good": 1,
+                         "bad": 0, "miss": 0}],
+            "song_title": "曲",
+            "difficulty": "MASTER",
+            "level": "32",
+        }
+        result = discord_edit.sync_message(
+            self.prediction(fmt="single-card", original_id=None), label
+        )
+        self.assertEqual(result, "ok")
+        # 描画 payload はラベル内容＋101%維持
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["rate_mode"], "101")
+        self.assertEqual(payload["players"][0]["perfect"], 40)
+        self.assertEqual(payload["players"][0]["song_title"], "曲")
+        # multipart PATCH: payload_json + files[0]、attachments は新ファイルのみ
+        raw = self.patch_raws[-1]
+        self.assertIn(b'name="payload_json"', raw)
+        self.assertIn(b'name="files[0]"', raw)
+        self.assertIn(b"\x89PNG-fake", raw)
+        body = json.loads(
+            raw.split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0])
+        self.assertEqual(body["attachments"],
+                         [{"id": 0, "filename": "result-card.png"}])
+        self.assertEqual(body["embeds"], [])
+        button = body["components"][0]["components"][0]
+        self.assertEqual(button["custom_id"], "result-card-rate:100")
+        self.assertEqual(button["label"], "最大100%で見る")
+        # 状態ファイルもラベル内容に更新される
+        state = discord_edit.load_card_state("msg1")
+        self.assertEqual(state["players"][0]["perfect"], 40)
+        self.assertEqual(state["rate_mode"], "101")
+
+    def test_failed_with_label_becomes_card(self):
+        label = {
+            "players": [{"perfect": 10, "great": 0, "good": 0,
+                         "bad": 0, "miss": 0}],
+            "song_title": "曲",
+            "difficulty": "EXPERT",
+        }
+        result = discord_edit.sync_message(
+            self.prediction(fmt="failed", original_id=None), label
+        )
+        self.assertEqual(result, "ok")
+        self.assertEqual(self.render_payloads[-1]["rate_mode"], "100")
+        self.assertIn(b'name="files[0]"', self.patch_raws[-1])
+
+    def test_single_card_label_delete_restores_prediction_card(self):
+        result = discord_edit.sync_message(
+            self.prediction(fmt="single-card", original_id=None), None
+        )
+        self.assertEqual(result, "ok")
+        self.assertEqual(self.render_payloads[-1]["players"][0]["perfect"], 300)
+        self.assertIn(b'name="files[0]"', self.patch_raws[-1])
+
     def test_failed_restore_clears_embeds(self):
         result = discord_edit.sync_message(
             self.prediction(fmt="failed", original_id=None), None
@@ -278,6 +353,8 @@ class DiscordEditTest(unittest.TestCase):
         body = self.patch_bodies[-1]
         self.assertEqual(body["content"], "OCR処理に失敗しました。")
         self.assertEqual(body["embeds"], [])
+        self.assertEqual(body["components"], [])
+        self.assertEqual(body["attachments"], [])
 
 
 if __name__ == "__main__":
