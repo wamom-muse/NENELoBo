@@ -25,7 +25,10 @@ export const spoilerNoticeChannelId = process.env.SPOILER_NOTICE_CHANNEL_ID
 export const mysekai_guildId = process.env.MYSEKAI_GUILD_ID
 export const mysekai_titleChannelId = process.env.MYSEKAI_TITLE_CHANNEL
 // OCR APIエンドポイント
-export const OCR_API_URL = 'http://python-result-calc:53744/ocr';
+export const OCR_API_URL = process.env.OCR_API_URL || 'http://python-result-calc:53744/ocr';
+// OCR APIキー（python-result-calc 側で OCR_API_KEY を設定した場合のみ必要。
+// 設定時は X-API-Key ヘッダーを付ける。docs/api.md 参照）
+export const OCR_API_KEY = process.env.OCR_API_KEY || '';
 
 export const mentionDeveloper = process.env.MENTION_USER_USUALLY_YOU
 
