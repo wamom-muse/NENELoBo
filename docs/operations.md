@@ -39,7 +39,29 @@ GHCR にはコミット sha タグのイメージも残っている。戻した�
 
 ## 注意
 
-- labeling-app（:53750）は認証なし。
+- labeling-app（:53750）は認証なし。LAN の外へ公開しないこと。
+- dashboard（:53751）は Discord ログイン必須の公開用サービス。
+  compose では localhost バインドのみにしてあり、公開は Cloudflare Tunnel
+  （nenelobo.wamom.f5.si → http://localhost:53751）経由だけにする。
+
+## ダッシュボード（リザルト確認・SEKAI rec連携）の初回設定
+
+1. Discord 開発者ポータルで、Bot のアプリケーションに OAuth2 redirect URI
+   `https://nenelobo.wamom.f5.si/auth/callback` を登録し、Client Secret を控える。
+2. サーバーの `.env` に追記する（テンプレートは `[.env].txt` の末尾）:
+   `DASHBOARD_DISCORD_CLIENT_SECRET`、`DASHBOARD_SESSION_SECRET`（ランダムな長い文字列）、
+   `DASHBOARD_TOKEN_ENCRYPTION_KEY`（Fernet 鍵。未設定だと連携トークン登録が無効になる）。
+3. Cloudflare Tunnel に公開ホスト名 `nenelobo.wamom.f5.si` →
+   `http://localhost:53751` を追加する。
+4. CI のビルド完了を待ってから反映する:
+
+```bash
+cd ~/NENELoBo-live
+bash ./update.sh bot bot-mini dashboard
+```
+
+5. Discord で `/dashboard` を実行し、リンクからログインできること、
+   自分のリザルトが一覧に出ることを確認する。
 
 ## 画像カードの掃除（ボタン・状態・メッセージIDの手放し）
 
