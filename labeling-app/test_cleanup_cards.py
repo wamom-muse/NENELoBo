@@ -26,7 +26,7 @@ def days_ago(n):
 def prediction(fmt="single-card", message_id="m1", channel_id="ch1"):
     return {
         "results": [dict(COUNTS, score=922, song_title="曲",
-                          song_difficulty="MASTER", song_level=32)],
+                          song_difficulty="MASTER")],
         "discord": {
             "channel_id": channel_id,
             "message_id": message_id,
@@ -37,10 +37,8 @@ def prediction(fmt="single-card", message_id="m1", channel_id="ch1"):
 
 def label(labeled_days_ago=40):
     return {
-        "players": [dict(COUNTS)],
+        "players": [dict(COUNTS, difficulty="MASTER")],
         "song_title": "曲",
-        "difficulty": "MASTER",
-        "level": "32",
         "labeled_at": days_ago(labeled_days_ago),
     }
 
@@ -51,7 +49,7 @@ def state(rate_mode="100", created_days_ago=40, channel_id="ch1",
         "type": type_,
         "rate_mode": rate_mode,
         "players": [dict(COUNTS, song_title="曲",
-                         song_difficulty="MASTER", song_level=32)],
+                         song_difficulty="MASTER")],
         "created_at": days_ago(created_days_ago),
     }
     if channel_id:
@@ -248,6 +246,19 @@ class CleanupCardsTest(unittest.TestCase):
         targets, skips = migrate_cards.collect(self.dir)
         self.assertEqual(targets, [])
         self.assertEqual(skips["手放し済み"], 1)
+
+    def test_execute_101_old_state_song_level_stripped(self):
+        # 旧カード状態（song_level 入り）の再描画 payload には含めない
+        self.write("a.png", prediction(message_id="m1"), label(40))
+        old_state = state(rate_mode="101")
+        old_state["players"][0]["song_level"] = 32
+        self.write_state("m1", old_state)
+        stats = self.run_cleanup(execute=True)
+        self.assertEqual(stats["succeeded"], 1)
+        render_payload = [c for c in self.calls if c[0] == "render"][0][1]
+        self.assertNotIn("song_level", render_payload["players"][0])
+        self.assertEqual(
+            render_payload["players"][0]["song_difficulty"], "MASTER")
 
 
 if __name__ == "__main__":
