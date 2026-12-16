@@ -150,3 +150,27 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # DASHBOARD_INTERNAL_SECRET=
 # 内部APIの宛先（既定 http://dashboard:53751。compose のサービス名で届く）
 # DASHBOARD_INTERNAL_URL=http://dashboard:53751
+
+# --- bot-mini（外部公開用） ---
+# MINI_DISCORD_TOKEN / MINI_CLIENT_ID は bot-mini のログインに必須
+# MINI_DISCORD_TOKEN=
+# MINI_CLIENT_ID=
+# 自動計算チャンネルで最後にOCRしてから自動退出するまでの日数（既定7）
+# MINI_AUTO_LEAVE_DAYS=7
+# 自動退出の対象外にするギルドID（カンマ区切り。自分のサーバーはここへ）
+# MINI_LEAVE_EXEMPT_GUILD_IDS=
+# watch未設定のまま放置されたサーバーから退出するまでの日数（0=しない、既定0）
+# MINI_AUTO_LEAVE_UNCONFIGURED_DAYS=0
+# レート制限: ユーザー単位（既定6/分）と watchチャンネルのギルド単位（既定12/分）
+# MINI_RATE_LIMIT_PER_MINUTE=6
+# MINI_WATCH_RATE_LIMIT_PER_MINUTE=12
+# 自動計算チャンネル設定の保存先（既定は共有データボリューム内）
+# MINI_WATCH_STORE_PATH=/app/data/mini-watch-channels.json
+
+# --- OCR 優先キュー（python-result-calc） ---
+# 同時実行数（既定2）、待ち行列の上限（既定20）、
+# 低優先が昇格するまでの待ち秒数（既定60）、待ち時間の上限秒数（既定110）
+# OCR_MAX_CONCURRENT=2
+# OCR_QUEUE_MAX=20
+# OCR_AGING_SECONDS=60
+# OCR_QUEUE_WAIT_SECONDS=110
