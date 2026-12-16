@@ -148,10 +148,9 @@ class DiscordEditTest(unittest.TestCase):
             {"me": True, "emoji": {"id": "555", "name": "other"}},
         ]
         label = {
-            "players": [{"perfect": 40, "great": 1, "good": 1,
-                         "bad": 0, "miss": 0}],  # score = 123
+            "players": [{"difficulty": "MASTER", "perfect": 40, "great": 1,
+                         "good": 1, "bad": 0, "miss": 0}],  # score = 123
             "song_title": "曲",
-            "difficulty": "MASTER",
         }
         result = discord_edit.sync_message(
             self.prediction(fmt="failed"), label
@@ -206,10 +205,9 @@ class DiscordEditTest(unittest.TestCase):
 
     def test_no_original_id_skips_reactions(self):
         label = {
-            "players": [{"perfect": 1, "great": 0, "good": 0,
-                         "bad": 0, "miss": 0}],
+            "players": [{"difficulty": "MASTER", "perfect": 1, "great": 0,
+                         "good": 0, "bad": 0, "miss": 0}],
             "song_title": "曲",
-            "difficulty": "MASTER",
         }
         result = discord_edit.sync_message(
             self.prediction(original_id=None), label
@@ -226,10 +224,9 @@ class DiscordEditTest(unittest.TestCase):
             {"me": True, "emoji": {"id": "333", "name": "d3_3"}},
         ]
         label = {
-            "players": [{"perfect": 40, "great": 1, "good": 1,
-                         "bad": 0, "miss": 0}],
+            "players": [{"difficulty": "MASTER", "perfect": 40, "great": 1,
+                         "good": 1, "bad": 0, "miss": 0}],
             "song_title": "曲",
-            "difficulty": "MASTER",
         }
         result = discord_edit.sync_message(self.prediction(), label)
         self.assertEqual(result, "ok")
@@ -238,10 +235,9 @@ class DiscordEditTest(unittest.TestCase):
     def test_reaction_failure_keeps_edit_ok(self):
         self.fail_get = True
         label = {
-            "players": [{"perfect": 1, "great": 0, "good": 0,
-                         "bad": 0, "miss": 0}],
+            "players": [{"difficulty": "MASTER", "perfect": 1, "great": 0,
+                         "good": 0, "bad": 0, "miss": 0}],
             "song_title": "曲",
-            "difficulty": "MASTER",
         }
         result = discord_edit.sync_message(self.prediction(), label)
         self.assertTrue(result.startswith("ok; reactions failed:"), result)
@@ -251,12 +247,12 @@ class DiscordEditTest(unittest.TestCase):
             {"perfect": 1486, "great": 4, "good": 0, "bad": 0, "miss": 5},
             "ミルククラウン・オン・ソーネチカ",
             "APPEND",
-            31,
         )
         self.assertEqual(embed["title"], "スコア・達成率")
+        # Embed の難易度表示にレベルは付けない
         self.assertEqual(
             embed["description"],
-            "**ミルククラウン・オン・ソーネチカ** ・ APPEND Lv.31+",
+            "**ミルククラウン・オン・ソーネチカ** ・ APPEND",
         )
         by_name = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertIn("**4,466** / 4,485", by_name["SCORE"])
@@ -264,11 +260,9 @@ class DiscordEditTest(unittest.TestCase):
 
     def test_label_sync_sends_embed(self):
         label = {
-            "players": [{"perfect": 40, "great": 1, "good": 1,
-                         "bad": 0, "miss": 0}],
+            "players": [{"difficulty": "MASTER", "perfect": 40, "great": 1,
+                         "good": 1, "bad": 0, "miss": 0}],
             "song_title": "曲",
-            "difficulty": "MASTER",
-            "level": "32",
         }
         result = discord_edit.sync_message(
             self.prediction(fmt="single-embed", original_id=None), label
@@ -276,7 +270,7 @@ class DiscordEditTest(unittest.TestCase):
         self.assertEqual(result, "ok")
         body = self.patch_bodies[-1]
         self.assertEqual(body["content"], discord_edit.RESULT_FORMULA_CONTENT)
-        self.assertEqual(body["embeds"][0]["description"], "**曲** ・ MASTER Lv.32")
+        self.assertEqual(body["embeds"][0]["description"], "**曲** ・ MASTER")
 
     def test_legacy_single_format_migrates_to_embed(self):
         result = discord_edit.sync_message(
@@ -290,11 +284,9 @@ class DiscordEditTest(unittest.TestCase):
         discord_edit.save_card_state(
             "msg1", {"type": "single", "rate_mode": "101", "players": [{}]})
         label = {
-            "players": [{"perfect": 40, "great": 1, "good": 1,
-                         "bad": 0, "miss": 0}],
+            "players": [{"difficulty": "MASTER", "perfect": 40, "great": 1,
+                         "good": 1, "bad": 0, "miss": 0}],
             "song_title": "曲",
-            "difficulty": "MASTER",
-            "level": "32",
         }
         result = discord_edit.sync_message(
             self.prediction(fmt="single-card", original_id=None), label
@@ -305,6 +297,8 @@ class DiscordEditTest(unittest.TestCase):
         self.assertEqual(payload["rate_mode"], "101")
         self.assertEqual(payload["players"][0]["perfect"], 40)
         self.assertEqual(payload["players"][0]["song_title"], "曲")
+        self.assertEqual(payload["players"][0]["song_difficulty"], "MASTER")
+        self.assertNotIn("song_level", payload["players"][0])
         # multipart PATCH: payload_json + files[0]、attachments は新ファイルのみ
         raw = self.patch_raws[-1]
         self.assertIn(b'name="payload_json"', raw)
@@ -321,14 +315,14 @@ class DiscordEditTest(unittest.TestCase):
         # 状態ファイルもラベル内容に更新される
         state = discord_edit.load_card_state("msg1")
         self.assertEqual(state["players"][0]["perfect"], 40)
+        self.assertNotIn("song_level", state["players"][0])
         self.assertEqual(state["rate_mode"], "101")
 
     def test_failed_with_label_becomes_card(self):
         label = {
-            "players": [{"perfect": 10, "great": 0, "good": 0,
-                         "bad": 0, "miss": 0}],
+            "players": [{"difficulty": "EXPERT", "perfect": 10, "great": 0,
+                         "good": 0, "bad": 0, "miss": 0}],
             "song_title": "曲",
-            "difficulty": "EXPERT",
         }
         result = discord_edit.sync_message(
             self.prediction(fmt="failed", original_id=None), label
@@ -379,11 +373,9 @@ class DiscordEditTest(unittest.TestCase):
             "image_names": ["a.png"],
         })
         label = {
-            "players": [{"perfect": 40, "great": 1, "good": 1,
-                         "bad": 0, "miss": 0}],
+            "players": [{"difficulty": "MASTER", "perfect": 40, "great": 1,
+                         "good": 1, "bad": 0, "miss": 0}],
             "song_title": "曲",
-            "difficulty": "MASTER",
-            "level": "32",
         }
         result = discord_edit.sync_message(
             self.prediction(fmt="single-card", original_id=None), label
@@ -399,6 +391,75 @@ class DiscordEditTest(unittest.TestCase):
         self.assertEqual(state["author_id"], "555")
         self.assertTrue(state["sekai_send_button"])
         self.assertEqual(state["image_names"], ["a.png"])
+
+    def test_old_format_label_still_syncs(self):
+        # 旧形式ラベル（トップ difficulty/level）も読める
+        label = {
+            "players": [{"perfect": 40, "great": 1, "good": 1,
+                         "bad": 0, "miss": 0}],
+            "song_title": "曲",
+            "difficulty": "EXPERT",
+            "level": "29",
+        }
+        result = discord_edit.sync_message(
+            self.prediction(fmt="single-card", original_id=None), label
+        )
+        self.assertEqual(result, "ok")
+        player = self.render_payloads[-1]["players"][0]
+        self.assertEqual(player["song_difficulty"], "EXPERT")
+        self.assertNotIn("song_level", player)
+
+    def test_old_prediction_song_level_not_sent(self):
+        # 旧予測（song_level 入り）から戻す場合も payload に含めない
+        pred = self.prediction(fmt="single-card", original_id=None)
+        pred["results"][0]["song_level"] = 32
+        result = discord_edit.sync_message(pred, None)
+        self.assertEqual(result, "ok")
+        player = self.render_payloads[-1]["players"][0]
+        self.assertEqual(player["song_difficulty"], "MASTER")
+        self.assertNotIn("song_level", player)
+        state = discord_edit.load_card_state("msg1")
+        self.assertNotIn("song_level", state["players"][0])
+
+    def test_old_card_state_song_level_stripped_on_save(self):
+        discord_edit.save_card_state("msg9", {
+            "type": "team", "rate_mode": "100",
+            "players": [{"song_title": "曲", "song_difficulty": "MASTER",
+                         "song_level": 32, "perfect": 1}],
+        })
+        state = discord_edit.load_card_state("msg9")
+        self.assertNotIn("song_level", state["players"][0])
+
+    def test_null_difficulty_label(self):
+        label = {
+            "players": [{"difficulty": None, "perfect": 0, "great": 0,
+                         "good": 0, "bad": 0, "miss": 0}],
+            "song_title": "曲",
+        }
+        result = discord_edit.sync_message(
+            self.prediction(fmt="single-embed", original_id=None), label
+        )
+        self.assertEqual(result, "ok")
+        self.assertEqual(self.patch_bodies[-1]["embeds"][0]["description"],
+                         "**曲** ・ 難易度不明")
+
+    def test_team_format_not_synced(self):
+        # マルチ（team）のラベル修正を Discord へ反映する経路は現行に無い
+        label = {
+            "players": [
+                {"difficulty": "MASTER", "perfect": 40, "great": 1,
+                 "good": 1, "bad": 0, "miss": 0},
+                {"difficulty": "EXPERT", "perfect": 30, "great": 2,
+                 "good": 0, "bad": 0, "miss": 1},
+            ],
+            "song_title": "曲",
+        }
+        for fmt in ("team-card", "team-embed", "medley-card"):
+            result = discord_edit.sync_message(
+                self.prediction(fmt=fmt, original_id=None), label
+            )
+            self.assertEqual(result, "skipped", fmt)
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":
