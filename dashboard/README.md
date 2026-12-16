@@ -26,8 +26,12 @@
 
 ## セキュリティ
 
-- labeling-app（認証なし）とは別サービス。公開ポートは localhost バインド
-  のみで、Cloudflare Tunnel 経由でだけ届く。
+- labeling-app（認証なし）とは別サービス。公開ポートは既定で localhost
+  バインドのみで、Cloudflare Tunnel 経由でだけ届く。
+  cloudflared がコンテナで動く環境では Tunnel コンテナから localhost に
+  届かないため、`.env` の `DASHBOARD_BIND` にホストの LAN IP を設定し、
+  Tunnel の宛先も `http://<LAN IP>:53751` にする。その場合は LAN に
+  開くので、ufw で LAN 内からのみ許可すること。
 - SEKAI rec 連携トークンは暗号化して保存し、画面に再表示しない。
   暗号化鍵 `DASHBOARD_TOKEN_ENCRYPTION_KEY` が無いと登録を受け付けない。
 - セッション cookie は Secure / HttpOnly / SameSite=Lax、状態変更は CSRF 対策付き。
@@ -42,6 +46,7 @@
 | `DASHBOARD_DISCORD_CLIENT_SECRET` | OAuth2 Client Secret |
 | `DASHBOARD_SESSION_SECRET` | セッション署名鍵（未設定だと再起動でログインが切れる） |
 | `DASHBOARD_TOKEN_ENCRYPTION_KEY` | トークン暗号化鍵（Fernet 鍵。未設定だと登録無効） |
+| `DASHBOARD_BIND` | バインド先 IP（既定 `127.0.0.1`。cloudflared がコンテナなら LAN IP） |
 | `DISCORD_TOKEN` / `MINI_DISCORD_TOKEN` | 過去投稿の投稿者特定に使う bot トークン |
 | `LABELING_APP_URL` | ラベル反映先（既定 `http://labeling-app:53750`） |
 | `DASHBOARD_DEV_LOGIN` | `1` で開発用ログイン有効（本番では付けない） |
@@ -49,13 +54,21 @@
 Discord 開発者ポータルで OAuth2 の redirect URI に
 `<DASHBOARD_PUBLIC_URL>/auth/callback` を登録すること。
 
+鍵の生成は venv 無しで openssl だけでできる
+（Fernet 鍵は32バイト乱数の URL-safe Base64）:
+
+```bash
+openssl rand -hex 32                          # DASHBOARD_SESSION_SECRET
+openssl rand -base64 32 | tr '+/' '-_'        # DASHBOARD_TOKEN_ENCRYPTION_KEY
+```
+
 ## ローカル確認
 
 ```bash
 cd dashboard
 python3 -m venv /tmp/dash-venv && /tmp/dash-venv/bin/pip install -r requirements.txt
 DATA_DIR=/tmp/dash-data DASHBOARD_DEV_LOGIN=1 \
-  DASHBOARD_TOKEN_ENCRYPTION_KEY=$(/tmp/dash-venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())") \
+  DASHBOARD_TOKEN_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_') \
   /tmp/dash-venv/bin/python app.py
 # http://127.0.0.1:53751/dev-login?user_id=<DiscordユーザーID> でログイン
 ```

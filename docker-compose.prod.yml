@@ -92,8 +92,10 @@ services:
       - /mnt/hdd1/services/nenelobo-data:/app/data
       - /mnt/hdd1/services/nenelobo-assets:/app/assets
     ports:
-      # Cloudflare Tunnel からだけ届くよう localhost に閉じる
-      - "127.0.0.1:53751:53751"
+      # 既定は localhost バインド。cloudflared がコンテナで動く環境では
+      # .env の DASHBOARD_BIND にホストの LAN IP を設定し、Tunnel の宛先も
+      # http://<LAN IP>:53751 にする（LAN に開くので ufw で LAN 内のみ許可）
+      - "${DASHBOARD_BIND:-127.0.0.1}:53751:53751"
     env_file:
       - .env
     networks:
