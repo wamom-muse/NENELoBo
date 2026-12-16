@@ -53,3 +53,14 @@ test('medley: 合計達成率は総ノーツ加重', () => {
   assert.match(embed.description, /合計 \*\*8,224\*\* ・ RATE \*\*99\.59%\*\*/);
   assert.equal(embed.fields.length, 2);
 });
+
+test('team: 名前があれば順位表示に使う', () => {
+  const embed = buildTeamResultEmbed([
+    { ...milkCrown, name: 'わもむ?' },
+    { ...milkCrown, name: 'セカイのにゃんこ', perfect: 1400, score: 4200 },
+  ]);
+  assert.deepEqual(
+    embed.fields.map(f => f.name),
+    ['1位 わもむ?', '2位 セカイのにゃんこ'],
+  );
+});
