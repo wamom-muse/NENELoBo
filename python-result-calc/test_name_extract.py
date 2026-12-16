@@ -10,9 +10,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from name_extract import clean_player_name, extract_player_name, name_crop_rect
 
-# 1800x1080 正規化・5人マルチ実測値（1人目）
-PERFECT = (120, 575, 110, 30)
-MISS = (120, 800, 70, 35)  # 下端 835
+# 1800x1080 正規化・5人マルチ実測値（1人目、iPad 2388x1668 実例）
+# PERFECT/MISS はテキスト実寸の bbox。名前 y≈465-495、
+# バッジ y≈512-548、スコア下端 y≈448
+PERFECT = (105, 588, 110, 24)
+MISS = (105, 788, 70, 24)  # 下端 812
 
 
 class FakeReader:
@@ -29,13 +31,23 @@ def bbox(x):
 
 class NameCropRectTest(unittest.TestCase):
     def test_rect_matches_measured_layout(self):
-        # 名前 y≈465-495 が入り、スコア下端450・バッジ上端515を避ける
+        # 名前 y≈465-495 が入り、スコア下端448・バッジ上端512を避ける。
+        # base比例だった頃は帯が下へずれて名前上部が切れバッジが入った
         x1, y1, x2, y2 = name_crop_rect(PERFECT, MISS)
         self.assertLessEqual(y1, 465)
-        self.assertGreater(y1, 450)
+        self.assertGreater(y1, 448)
         self.assertGreaterEqual(y2, 495)
-        self.assertLess(y2, 515)
-        self.assertEqual((x1, x2), (94, 94 + 338))
+        self.assertLess(y2, 512)
+        self.assertEqual((x1, x2), (84, 84 + 309))
+
+    def test_rect_with_row_sized_bbox(self):
+        # bbox が行全体（y≈575・base≈260）でも同じ帯になる
+        x1, y1, x2, y2 = name_crop_rect(
+            (120, 575, 110, 30), (120, 800, 70, 35))
+        self.assertLessEqual(y1, 465)
+        self.assertGreater(y1, 448)
+        self.assertGreaterEqual(y2, 495)
+        self.assertLess(y2, 512)
 
     def test_rect_none_on_bad_positions(self):
         self.assertIsNone(name_crop_rect((0, 500, 10, 10), (0, 400, 10, 10)))
