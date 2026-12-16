@@ -236,3 +236,32 @@ test('saved:false はボタンを無効化しない', async () => {
   assert.match(confirm.replies.at(-1).content, /保存はされていません/);
   assert.equal(confirm.originalMessage.edits.length, 0);
 });
+
+test('マルチ行選択は名前ラベルと名前切り抜き添付を持つ', async () => {
+  const tinyPng = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64');
+  const multi = {
+    ...soloEntry,
+    key: 'card:31',
+    kind: 'multi',
+    players: [
+      { name: 'ねこまんま', name_image_base64: tinyPng, disconnected: true,
+        perfect: 0, great: 0, good: 0, bad: 0, miss: 0 },
+      { name: 'A(*≧ω≦)', name_image_base64: tinyPng,
+        perfect: 1109, great: 17, good: 0, bad: 0, miss: 0 },
+      { name: null, perfect: 1080, great: 46, good: 0, bad: 0, miss: 0 },
+    ],
+  };
+  const { fetchImpl } = fakeFetch([
+    ['/internal/entries/by-message',
+      { author_id: USER, has_token: true, entries: [multi] }],
+  ]);
+  const open = fakeInteraction({ customId: 'sekai-send', messageId: '31' });
+  await handleSekaiSendInteraction(open,
+    { fetchImpl, env: ENV, dashboardUrl: 'https://example.com' });
+  const screen = open.replies.at(-1);
+  const menu = screen.components[0].toJSON().components[0];
+  assert.deepEqual(menu.options.map(o => o.label),
+    ['1人目 ねこまんま（切断）', '2人目 A(*≧ω≦)', '3人目']);
+  assert.equal(screen.files.length, 2);
+  assert.deepEqual(screen.files.map(f => f.name), ['name-1.png', 'name-2.png']);
+});
