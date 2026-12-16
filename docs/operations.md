@@ -61,15 +61,25 @@ docker compose -f docker-compose.prod.yml exec labeling-app python cleanup_cards
 ## 過去カードの遡り調査・再描画
 
 チーム／メドレーの旧カード（横長化前）は、カード状態ファイルと
-候補チャンネルの履歴照合で特定できる分だけ再描画できる。
-状態に無い投稿は候補として一覧表示されるだけで自動編集されない。
+候補チャンネルの履歴照合で特定できる分（確定マッチ）を再描画できる。
+状態に無い投稿は候補として、返信参照先の元投稿の添付枚数と、
+教師データ（.ocr.json の recognized_at）が元投稿〜候補投稿+60秒の
+窓に厳密一致するかで復元判定する（添付1枚・教師データ1件・2人以上
+ならチーム、添付n枚・教師データn件・各1人ならメドレー。ラベルが
+あればラベル優先）。曖昧な候補は復元不可として理由が表示され、
+編集対象にならない。
 
 labeling-app コンテナ内で実行する（既定は dry-run）:
 
 ```bash
-docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_cards.py            # dry-run（調査と一覧）
-docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_cards.py --execute  # 確定マッチ分だけ再描画
+docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_cards.py                      # dry-run（調査・復元判定と一覧）
+docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_cards.py --execute            # 確定マッチ分だけ再描画
+docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_cards.py --execute-candidates # 復元できた候補分だけ再描画
 ```
+
+--execute と --execute-candidates は両方指定もできる。候補を再描画
+した場合はカード状態ファイルが新規保存されるので、以降は101%切替や
+掃除スクリプトの対象になる。
 
 候補チャンネルは .ocr.json の記録から自動で集める。足りない場合は
 `--channel <チャンネルID>`（複数可）か環境変数 `OLD_CARD_CHANNEL_IDS`
