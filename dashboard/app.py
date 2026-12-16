@@ -333,60 +333,139 @@ def create_app(config=None):
         return f"https://discord.com/channels/{guild}/{channel_id}/{message_id}"
 
     # ---- ラベル反映 ----
-    def write_label(entry, song_title, players, source):
-        """修正内容をラベルJSONへ反映する。labeling-app API 経由を優先し、
-        カード再生成同期（discord_edit）も効かせる。失敗時は直接書く。
+    def _labeling_post(path, payload):
+        """labeling-app API を叩き、(HTTPステータス, JSON or None) を返す。"""
+        req = urllib.request.Request(
+            f"{cfg['labeling_app_url']}{path}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read()
+                try:
+                    return resp.status, json.loads(body) if body else None
+                except ValueError:
+                    return resp.status, None
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read())
+            except Exception:
+                return e.code, None
 
-        新ラベル形式 {song_title, players: [{difficulty|None, 判定...}]}。
-        レベルは保存しない（表示・送信時にマスターから引く）。
-        5人マルチも labeling-app API 経由で書く。
+    def sync_card_state(entry, song_title, label_players):
+        """card-state 経由で Discord カードを更新する。状態文字列を返す。
+
+        画像・予測が無いエントリや、ラベル経由の同期が skipped だった
+        エントリでも、card-state があればここで更新できる。
         """
-        image_name = entry.get("image_name")
-        if not image_name:
-            return "skipped"
+        message_id = entry.get("message_id")
+        if not message_id or not cfg["labeling_app_url"]:
+            return None
+        try:
+            _status, body = _labeling_post(
+                f"/api/sync-card-state/{urllib.parse.quote(str(message_id))}",
+                {
+                    "song_title": song_title,
+                    "players": label_players,
+                    "image_name": entry.get("image_name"),
+                    "medley_index": entry.get("medley_index"),
+                })
+        except Exception as e:
+            app.logger.warning("card-state 同期に失敗: %s", e)
+            return f"failed: labeling-app に接続できません（{e}）"
+        if isinstance(body, dict) and body.get("discord_edit"):
+            return body["discord_edit"]
+        return "failed: labeling-app の応答が読めません"
+
+    def write_label(entry, song_title, players, source):
+        """修正内容をラベルJSONへ反映し、Discord 表示も更新する。
+
+        labeling-app API 経由を優先し、その discord_edit 結果を見る。
+        同期が skipped / 失敗で card-state がある場合は card-state
+        経由の同期にフォールバックする。画像が無いエントリは最初から
+        card-state 経由。戻り値は同期状態文字列
+        （"ok" / "skipped: ..." / "failed: ..."）。
+        """
         label_players = [
             {"difficulty": entries_mod.normalize_difficulty(
                 p.get("difficulty")),
              **{k: p.get(k) for k in COUNT_KEYS}}
             for p in players
         ]
-        if cfg["labeling_app_url"]:
+        image_name = entry.get("image_name")
+        sync_status = None
+        if image_name and cfg["labeling_app_url"]:
             try:
-                payload = json.dumps({
-                    "song_title": song_title,
-                    "players": label_players,
-                    "source": source,
-                }, ensure_ascii=False).encode("utf-8")
-                req = urllib.request.Request(
-                    f"{cfg['labeling_app_url']}/api/labels/"
-                    f"{urllib.parse.quote(image_name)}",
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    if resp.status == 200:
-                        return "ok"
+                status, body = _labeling_post(
+                    f"/api/labels/{urllib.parse.quote(image_name)}",
+                    {
+                        "song_title": song_title,
+                        "players": label_players,
+                        "source": source,
+                    })
+                if status == 200 and isinstance(body, dict):
+                    sync_status = body.get("discord_edit") or "ok"
+                elif status == 404:
+                    # 画像ファイルが無い（card-state のみのエントリ等）
+                    sync_status = None
+                else:
+                    sync_status = (
+                        (body or {}).get("discord_edit")
+                        or f"failed: labeling-app HTTP {status}")
             except Exception as e:
                 app.logger.warning("labeling-app へのラベル反映に失敗: %s", e)
-        # フォールバック: ラベルJSONを直接書く（Discordカード同期は効かない）
-        label = {
-            "image": image_name,
-            "song_title": song_title,
-            "players": label_players,
-            "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
-            "source": source,
-        }
-        prediction_path = cfg["images_dir"] / (image_name + ".ocr.json")
-        try:
-            with open(prediction_path, encoding="utf-8") as f:
-                label["prediction"] = json.load(f)
-        except Exception:
-            pass
-        with open(cfg["images_dir"] / (image_name + ".json"), "w",
-                  encoding="utf-8") as f:
-            json.dump(label, f, ensure_ascii=False, indent=2)
-        return "direct"
+                sync_status = f"failed: labeling-app に接続できません（{e}）"
+        if sync_status is None or sync_status.startswith(
+                ("skipped", "failed")):
+            # ラベル経由で更新できなかった分を card-state 経由で試す
+            card_status = sync_card_state(entry, song_title, label_players)
+            if card_status == "ok":
+                sync_status = "ok"
+            elif card_status and sync_status is None:
+                sync_status = card_status
+            elif card_status and sync_status.startswith("skipped"):
+                sync_status = card_status
+        if sync_status == "ok":
+            return "ok"
+        if image_name and not (
+                cfg["labeling_app_url"] and sync_status
+                and not sync_status.startswith(
+                    "failed: labeling-app に接続できません")):
+            # labeling-app 経由で書けなかった場合はラベルJSONを直接書く
+            # （Discord 同期は効かないので、状態文字列で理由を返す）
+            label = {
+                "image": image_name,
+                "song_title": song_title,
+                "players": label_players,
+                "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
+                "source": source,
+            }
+            prediction_path = cfg["images_dir"] / (image_name + ".ocr.json")
+            try:
+                with open(prediction_path, encoding="utf-8") as f:
+                    label["prediction"] = json.load(f)
+            except Exception:
+                pass
+            try:
+                with open(cfg["images_dir"] / (image_name + ".json"), "w",
+                          encoding="utf-8") as f:
+                    json.dump(label, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                app.logger.warning("ラベルJSONの直接書き込みに失敗: %s", e)
+        return sync_status or "skipped: Discordメッセージ情報がありません"
+
+    def flash_sync_result(sync_status, saved_message):
+        """保存＋Discord同期の結果を画面に出す。"""
+        if sync_status == "ok":
+            flash(f"{saved_message}Discordの表示も更新しました。")
+        elif sync_status and sync_status.startswith("ok"):
+            flash(f"{saved_message}Discordの表示は更新しましたが"
+                  f"注意があります: {sync_status}")
+        else:
+            flash(f"{saved_message}ただしDiscordの表示は更新できて"
+                  f"いません: {sync_status}", "error")
 
     def discard_image(entry):
         image_name = entry.get("image_name")
@@ -509,9 +588,11 @@ def create_app(config=None):
             flash("認識結果に不足があるため、そのままでは確定できません。"
                   "「認識できていません」から修正してください。", "error")
             return redirect(url_for("index"))
-        if entry.get("image_name") and not entry.get("has_label"):
-            write_label(entry, entry["song_title"], entry["players"],
-                        "ocr-confirmed")
+        sync_status = write_label(
+            entry, entry["song_title"], entry["players"],
+            entry.get("label_source") if entry.get("has_label")
+            else "ocr-confirmed")
+        flash_sync_result(sync_status, "確定しました。")
         store.upsert_entry_state(key, user["id"], status="confirmed",
                                  last_error=None)
         return redirect(url_for("confirm_page", key=key))
@@ -528,8 +609,9 @@ def create_app(config=None):
         if error:
             flash(error, "error")
             return redirect(url_for("index"))
-        write_label(entry, parsed["song_title"], parsed["players"],
-                    "manual")
+        sync_status = write_label(entry, parsed["song_title"],
+                                  parsed["players"], "manual")
+        flash_sync_result(sync_status, "修正を保存しました。")
         store.upsert_entry_state(
             key, user["id"], status="confirmed",
             corrected_json=json.dumps(parsed, ensure_ascii=False),
@@ -610,8 +692,12 @@ def create_app(config=None):
         if not require_confirmed and state.get("status") in (None, "pending"):
             # Discord の確認画面で確定した扱い。ラベルにも反映する
             if entry.get("image_name") and not entry.get("has_label"):
-                write_label(entry, entry["song_title"], entry["players"],
-                            "ocr-confirmed")
+                sync_status = write_label(
+                    entry, entry["song_title"], entry["players"],
+                    "ocr-confirmed")
+                if sync_status != "ok":
+                    app.logger.warning(
+                        "送信確定時のDiscord同期結果: %s", sync_status)
             store.upsert_entry_state(key, user_id, status="confirmed",
                                      last_error=None)
         difficulty = player["difficulty"]
