@@ -57,3 +57,21 @@ docker compose -f docker-compose.prod.yml exec labeling-app python cleanup_cards
 ```
 
 1日1回の定期実行はサーバー側 cron で回す想定（設置は別途）。
+
+## 過去カードの遡り調査・再描画
+
+チーム／メドレーの旧カード（横長化前）は、カード状態ファイルと
+候補チャンネルの履歴照合で特定できる分だけ再描画できる。
+状態に無い投稿は候補として一覧表示されるだけで自動編集されない。
+
+labeling-app コンテナ内で実行する（既定は dry-run）:
+
+```bash
+docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_cards.py            # dry-run（調査と一覧）
+docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_cards.py --execute  # 確定マッチ分だけ再描画
+```
+
+候補チャンネルは .ocr.json の記録から自動で集める。足りない場合は
+`--channel <チャンネルID>`（複数可）か環境変数 `OLD_CARD_CHANNEL_IDS`
+（カンマ区切り）で追加する。履歴取得は `--max-pages`（既定3ページ＝
+チャンネルごと最大300件）で調整できる。
