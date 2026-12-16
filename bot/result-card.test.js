@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildCardPayload,
   cardDescription,
+  ocrApiKeyHeaders,
   renderCardUrl,
 } from './result-card.js';
 
@@ -27,6 +28,15 @@ test('renderCardUrl は /ocr を /render-card に置き換える', () => {
   assert.equal(
     renderCardUrl('https://example.com/ocr/'),
     'https://example.com/render-card',
+  );
+});
+
+test('ocrApiKeyHeaders は OCR_API_KEY 設定時のみヘッダーを付ける', () => {
+  assert.deepEqual(ocrApiKeyHeaders({}), {});
+  assert.deepEqual(ocrApiKeyHeaders({ OCR_API_KEY: '' }), {});
+  assert.deepEqual(
+    ocrApiKeyHeaders({ OCR_API_KEY: 'k' }),
+    { 'X-API-Key': 'k' },
   );
 });
 
