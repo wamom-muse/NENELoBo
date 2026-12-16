@@ -99,3 +99,22 @@ test('カード状態を保存して読み戻せる', async () => {
   assert.equal(reloaded.created_at, loaded.created_at);
   assert.equal(await loadCardState('99999'), null);
 });
+
+test('カード状態の投稿者メタ情報は切替時の再保存でも引き継がれる', async () => {
+  process.env.CARD_STATE_DIR = mkdtempSync(join(tmpdir(), 'card-states-'));
+  const payload = buildCardPayload('team', [player, player]);
+  await saveCardState('22222', payload, '33333', {
+    author_id: '44444',
+    posted_at: '2026-12-16T05:00:00.000Z',
+    original_message_id: '55555',
+    guild_id: '66666',
+    image_names: ['2026-12-16T05-00-00-000Z.png'],
+  });
+  await saveCardState('22222', { ...payload, rate_mode: '101' });
+  const loaded = await loadCardState('22222');
+  assert.equal(loaded.author_id, '44444');
+  assert.equal(loaded.posted_at, '2026-12-16T05:00:00.000Z');
+  assert.equal(loaded.original_message_id, '55555');
+  assert.equal(loaded.guild_id, '66666');
+  assert.deepEqual(loaded.image_names, ['2026-12-16T05-00-00-000Z.png']);
+});
