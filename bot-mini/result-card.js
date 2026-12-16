@@ -191,6 +191,8 @@ const CARD_STATE_META_FIELDS = [
   'image_names',
   'sekai_send_button',
   'sekai_sent',
+  // 投稿したbot（'main' / 'mini'）。labeling-app の編集トークン選択用
+  'bot',
 ];
 
 /**
