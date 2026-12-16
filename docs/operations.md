@@ -167,9 +167,12 @@ bot-mini は外部サーバーへ招待して使ってもらう想定の軽量�
 - watch 未設定のまま放置されたサーバーからの退出は既定ではしない。
   有効にする場合は `MINI_AUTO_LEAVE_UNCONFIGURED_DAYS` に日数を入れる
   （メンション運用だけの自分のサーバーがある場合は免除リスト必須）。
-- レート制限はユーザー単位 `MINI_RATE_LIMIT_PER_MINUTE`（既定6/分）、
-  watch チャンネルはギルド単位でも `MINI_WATCH_RATE_LIMIT_PER_MINUTE`
-  （既定12/分）。
+- レート制限はユーザー単位で1回/`MINI_RATE_INTERVAL_SECONDS`
+  （既定120秒。プロセカの曲自体が2分以上かかるため）。
+  watch チャンネルは複数人が同時に遊ぶ想定で、ギルド単位でも
+  `MINI_WATCH_RATE_LIMIT_PER_MINUTE`（既定12/分）を併用する。
+  混雑・エラーで処理されなかった分はカウントを戻すので、
+  その場合はすぐ送り直せる（認識失敗はOCRが回っているので数える）。
 
 ### OCR 優先キュー
 
