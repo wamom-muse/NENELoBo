@@ -102,8 +102,18 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
   const ocrRes = await fetch(OCR_API_URL, {
     method: 'POST',
     body: form,
-    headers: form.getHeaders()
+    // 優先キュー用。bot 本体由来は bot-mini / API 経由より優先される
+    headers: { ...form.getHeaders(), 'X-Nenelobo-Source': 'bot' }
   });
+  if (ocrRes.status === 503 || ocrRes.status === 429) {
+    // キュー溢れ・待ち時間超過。教師データに未処理画像を残さない
+    if (savedImageName) {
+      const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
+      await fs.unlink(`${labelingDir}/${savedImageName}`).catch(() => null);
+      savedImageByUrl.delete(attachmentUrl);
+    }
+    return { busy: true, results: [] };
+  }
   const ocrJson = await ocrRes.json();
 
   // 認識結果も画像と並べて保存する（labeling-app で予測として表示し、
@@ -450,7 +460,9 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
     if (allPlayers.length === 0) {
       // 全て失敗
       await message.react('<:ocr_error_api:1389800393332101311>');
-      const failText = `<@${mentionDeveloper}> OCR処理に失敗しました。`;
+      const failText = ocrResults.some(r => r && r.busy)
+        ? 'いまOCRが混雑しています。少し待ってからもう一度送ってください。'
+        : `<@${mentionDeveloper}> OCR処理に失敗しました。`;
       const failMsg = await message.channel.send(failText);
       // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
       // （labeling-app でラベルを直したとき、失敗メッセージを結果表示に書き換えるため）
@@ -547,7 +559,9 @@ client.on('messageCreate', async (message) => {
         
         if (allPlayers.length === 0) {
           await message.react('<:ocr_error_api:1389800393332101311>');
-          const failText = `<@${mentionDeveloper}> OCR処理に失敗しました。`;
+          const failText = ocrResults.some(r => r && r.busy)
+            ? 'いまOCRが混雑しています。少し待ってからもう一度送ってください。'
+            : `<@${mentionDeveloper}> OCR処理に失敗しました。`;
           const failMsg = await message.channel.send(failText);
           // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
           if (imageAttachments.length === 1) {

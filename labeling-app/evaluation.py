@@ -249,7 +249,11 @@ def fetch_prediction(url, filename, data: bytes, timeout=180):
     req = urllib.request.Request(
         url,
         data=head + data + tail,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            # 優先キュー用。リプレイは bot / bot-mini より後回しでよい
+            "X-Nenelobo-Source": "labeling-app",
+        },
         method="POST",
     )
     try:
