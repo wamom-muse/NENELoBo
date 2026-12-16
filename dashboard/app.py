@@ -33,6 +33,7 @@ from flask import (
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import api_keys as api_keys_mod
 import discord_api
 import entries as entries_mod
 import sekai_rec
@@ -90,6 +91,13 @@ def create_app(config=None):
         "assets_dir": Path(os.environ.get("ASSETS_DIR", "/app/assets")),
         "db_path": Path(os.environ.get(
             "DASHBOARD_DB_PATH", data_dir / "dashboard" / "dashboard.sqlite3")),
+        # 公開API用ユーザーキー（result-calc と共有。api_keys.py 参照）
+        "api_keys_path": Path(os.environ.get(
+            "API_KEYS_PATH", data_dir / "api-keys.json")),
+        # 運用者キー未設定のままユーザーキーを発行すると認証必須に
+        # なり内部Botが止まるため、UIで警告するために見る
+        "operator_key_set": bool(
+            os.environ.get("OCR_API_KEY", "").strip()),
         "labeling_app_url": os.environ.get(
             "LABELING_APP_URL", "http://labeling-app:53750"),
         "public_url": os.environ.get(
@@ -127,6 +135,8 @@ def create_app(config=None):
 
     store = Store(cfg["db_path"], cipher=cfg.get("cipher") or TokenCipher())
     app.config["STORE"] = store
+    api_key_store = api_keys_mod.ApiKeyStore(cfg["api_keys_path"])
+    app.config["API_KEY_STORE"] = api_key_store
     if not store.cipher.available:
         app.logger.warning(
             "DASHBOARD_TOKEN_ENCRYPTION_KEY 未設定/不正のため、"
@@ -489,15 +499,7 @@ def create_app(config=None):
                 shutil.move(str(src), str(cfg["discarded_dir"] / src.name))
 
     # ---- 画面 ----
-    @app.route("/")
-    def index():
-        user = current_user()
-        if not user:
-            return render_template_string(
-                LOGIN_HTML, flashes=pop_flashes(),
-                oauth_ready=bool(cfg["discord_client_id"]
-                                 and cfg["discord_client_secret"]),
-                dev_login=cfg["dev_login"], csrf=csrf_token())
+    def render_index(user, new_api_key=None):
         titles, _table = song_data()
         return render_template_string(
             INDEX_HTML,
@@ -510,7 +512,47 @@ def create_app(config=None):
             titles=titles,
             difficulties=sekai_rec.DIFFICULTIES,
             count_keys=COUNT_KEYS,
+            api_keys=api_key_store.list_for_user(user["id"]),
+            api_key_max=api_keys_mod.MAX_KEYS_PER_USER,
+            new_api_key=new_api_key,
+            operator_key_set=cfg["operator_key_set"],
         )
+
+    @app.route("/")
+    def index():
+        user = current_user()
+        if not user:
+            return render_template_string(
+                LOGIN_HTML, flashes=pop_flashes(),
+                oauth_ready=bool(cfg["discord_client_id"]
+                                 and cfg["discord_client_secret"]),
+                dev_login=cfg["dev_login"], csrf=csrf_token())
+        return render_index(user)
+
+    @app.route("/api-keys", methods=["POST"])
+    def issue_api_key():
+        user = current_user() or abort(401)
+        check_csrf()
+        try:
+            _record, plaintext = api_key_store.issue(
+                user["id"], request.form.get("label", ""))
+        except api_keys_mod.ApiKeyLimitExceeded as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("index"))
+        # 平文はこのレスポンスで一度だけ表示する。セッションや
+        # リダイレクト先には載せない（cookieに平文を残さないため）。
+        flash("APIキーを発行しました。この画面を離れると再表示できません。")
+        return render_index(user, new_api_key=plaintext)
+
+    @app.route("/api-keys/<key_id>/delete", methods=["POST"])
+    def delete_api_key(key_id):
+        user = current_user() or abort(401)
+        check_csrf()
+        if api_key_store.revoke(user["id"], key_id):
+            flash("APIキーを失効させました。")
+        else:
+            flash("そのAPIキーは見つかりませんでした。", "error")
+        return redirect(url_for("index"))
 
     @app.route("/healthz")
     def healthz():
@@ -1182,6 +1224,29 @@ _BASE_CSS = """
     background: #565d7d;
   }
   table.counts .name-crop { height: 26px; max-width: 170px; }
+
+  .api-key-new { margin-top: 10px; }
+  .api-key-new .token-row input {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+  }
+  .api-key-list { list-style: none; margin: 10px 0 0; padding: 0; }
+  .api-key-item {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; margin-bottom: 8px; background: var(--surface);
+  }
+  .api-key-item .grow { flex: 1 1 220px; min-width: 0; }
+  .api-key-prefix {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 700;
+  }
+  .api-key-item form { margin-left: auto; }
+  .warn-note {
+    background: var(--warn-bg); color: var(--warn-text);
+    border: 1px solid var(--warn-border); border-radius: 10px;
+    padding: 10px 14px; margin: 8px 0;
+  }
   @media (max-width: 640px) {
     main { padding: 12px 10px 32px; }
     .card { padding: 13px; border-radius: 12px; }
@@ -1287,6 +1352,64 @@ INDEX_HTML = """<!DOCTYPE html>
            placeholder="連携トークン">
     <button type="submit" class="primary">保存</button>
   </form>
+  {% endif %}
+</div>
+
+
+<div class="card">
+  <h2>公開APIキー（nenelobo-calc）</h2>
+  <p>リザルト認識APIを自分のBotやスクリプトから使うためのキーです。
+  発行したキーを <code>X-API-Key</code> ヘッダーに付けて
+  <code>https://nenelobo-calc.wamom.f5.si/ocr</code> へ送ってください。
+  レート制限は同時1件・15秒に1回・1日200回までです。</p>
+  {% if not operator_key_set %}
+  <p class="warn-note">注意: サーバー側の運用者キー（OCR_API_KEY）が未設定です。
+  このままキーを発行するとAPI認証が必須になり、内部Botが止まる可能性があります。
+  管理者が設定を終えるまで発行は控えてください。</p>
+  {% endif %}
+  {% if new_api_key %}
+  <div class="api-key-new">
+    <p><strong>発行したキー（この画面でのみ表示されます）</strong></p>
+    <div class="token-row">
+      <input type="text" id="new-api-key" readonly value="{{ new_api_key }}"
+             onclick="this.select()">
+      <button type="button" class="primary" onclick="copyApiKey(this)">コピー</button>
+    </div>
+    <p class="meta">単体bot-miniで使う場合は .env に
+    <code>OCR_API_KEY=&lt;このキー&gt;</code> と入れてください。</p>
+  </div>
+  {% endif %}
+  {% if api_keys %}
+  <ul class="api-key-list">
+    {% for key in api_keys %}
+    <li class="api-key-item">
+      <span class="grow">
+        <span class="api-key-prefix">{{ key.prefix }}…</span>
+        {% if key.label %}<span>{{ key.label }}</span>{% endif %}<br>
+        <span class="meta">作成 {{ key.created_at_text }} /
+        最終利用 {{ key.last_used_at_text }} / 利用 {{ key.use_count }}回</span>
+      </span>
+      <form method="post" action="{{ url_for('delete_api_key', key_id=key.id) }}"
+            onsubmit="return confirm('このAPIキーを失効させますか？即時に使えなくなります。')">
+        <input type="hidden" name="csrf_token" value="{{ csrf }}">
+        <button type="submit" class="danger">失効</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="meta">まだキーはありません。</p>
+  {% endif %}
+  {% if api_keys|length < api_key_max %}
+  <form method="post" action="{{ url_for('issue_api_key') }}" class="token-row">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <input type="text" name="label" maxlength="40" autocomplete="off"
+           placeholder="名前ラベル（任意、例: 自宅bot-mini）">
+    <button type="submit" class="primary">APIキーを発行</button>
+  </form>
+  <p class="meta">キーは{{ api_key_max }}つまで発行できます。平文は発行時に一度だけ表示されます。</p>
+  {% else %}
+  <p class="meta">キーは{{ api_key_max }}つまでです。新しいキーが要る場合は古いものを失効させてください。</p>
   {% endif %}
 </div>
 
@@ -1406,6 +1529,19 @@ INDEX_HTML = """<!DOCTYPE html>
 </datalist>
 </main>
 <script>
+function copyApiKey(button) {
+  const input = document.getElementById('new-api-key');
+  if (!input) return;
+  input.select();
+  const done = () => { button.textContent = 'コピーしました'; };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(input.value).then(done, () => {
+      document.execCommand('copy'); done();
+    });
+  } else {
+    document.execCommand('copy'); done();
+  }
+}
 function toggleCorrection(button) {
   const card = button.closest('.card');
   const panel = card.querySelector('.correction');
