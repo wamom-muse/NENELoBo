@@ -14,9 +14,14 @@ import {
   buildCardPayload,
   fetchResultCard,
   handleRateToggleInteraction,
-  rateToggleButton,
+  resultComponents,
   saveCardState,
+  sekaiSendButtonRow,
 } from './result-card.js';
+import {
+  fetchSekaiRegistered,
+  handleSekaiSendInteraction,
+} from './sekai-send.js';
 
 // 環境変数から設定を読み込む
 const token = process.env.MINI_DISCORD_TOKEN;
@@ -121,6 +126,9 @@ client.once('ready', async () => {
 client.on('interactionCreate', async interaction => {
   try {
     if (await handleRateToggleInteraction(interaction, OCR_API_URL)) return;
+    if (await handleSekaiSendInteraction(interaction, {
+      dashboardUrl: process.env.DASHBOARD_URL || 'https://nenelobo.wamom.f5.si',
+    })) return;
     console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'dashboard') {
@@ -278,34 +286,41 @@ client.on('messageCreate', async (message) => {
               // 2人以上ならチーム画像カード（順位順）でまとめて返信。
               // 描画に失敗したら従来の Embed 表示にフォールバック
               const card = await fetchResultCard(OCR_API_URL, 'team', okPlayers);
+              // SEKAI rec トークン登録済みの投稿者にだけ送信ボタンを付ける
+              const registered = await fetchSekaiRegistered(message.author.id);
               if (card) {
                 const replyMsg = await message.reply({
                   files: [card],
-                  components: [rateToggleButton()],
+                  components: resultComponents('100', { sendButton: registered }),
                 });
-                await saveCardState(replyMsg.id, buildCardPayload('team', okPlayers), replyMsg.channel.id, discordMeta(message, savedImageName));
+                await saveCardState(replyMsg.id, buildCardPayload('team', okPlayers), replyMsg.channel.id,
+                  { ...discordMeta(message, savedImageName), sekai_send_button: registered });
                 await recordDiscordReply(savedImageName, replyMsg, message, 'team-card');
               } else {
                 const replyMsg = await message.reply({
                   content: RESULT_FORMULA_CONTENT,
                   embeds: [buildTeamResultEmbed(okPlayers)],
+                  components: registered ? sekaiSendButtonRow() : [],
                 });
                 await recordDiscordReply(savedImageName, replyMsg, message, 'team-embed');
               }
             } else if (okPlayers.length === 1) {
               // 1人だけならスコア・達成率の画像カード（bot本体と同じ書式）
               const card = await fetchResultCard(OCR_API_URL, 'single', okPlayers);
+              const registered = await fetchSekaiRegistered(message.author.id);
               if (card) {
                 const replyMsg = await message.reply({
                   files: [card],
-                  components: [rateToggleButton()],
+                  components: resultComponents('100', { sendButton: registered }),
                 });
-                await saveCardState(replyMsg.id, buildCardPayload('single', okPlayers), replyMsg.channel.id, discordMeta(message, savedImageName));
+                await saveCardState(replyMsg.id, buildCardPayload('single', okPlayers), replyMsg.channel.id,
+                  { ...discordMeta(message, savedImageName), sekai_send_button: registered });
                 await recordDiscordReply(savedImageName, replyMsg, message, 'single-card');
               } else {
                 const replyMsg = await message.reply({
                   content: RESULT_FORMULA_CONTENT,
                   embeds: [buildSingleResultEmbed(okPlayers[0])],
+                  components: registered ? sekaiSendButtonRow() : [],
                 });
                 await recordDiscordReply(savedImageName, replyMsg, message, 'single-embed');
               }
