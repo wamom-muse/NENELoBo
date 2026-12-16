@@ -38,6 +38,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord_edit
+import label_format
 
 JST = timezone(timedelta(hours=9))
 
@@ -246,6 +247,8 @@ def _release_target(target, now=None):
         # 100%で再描画して添付差し替えし、ボタンも一緒に外す。
         payload = {k: v for k, v in state.items()
                    if k not in ("channel_id", "created_at")}
+        # 旧カード状態の song_level は描画 payload に含めない
+        payload = label_format.strip_song_level(payload)
         payload["rate_mode"] = "100"
         png = discord_edit.render_card_png(payload)
         if not png:
