@@ -40,3 +40,20 @@ GHCR にはコミット sha タグのイメージも残っている。戻した�
 ## 注意
 
 - labeling-app（:53750）は認証なし。
+
+## 画像カードの掃除（ボタン・状態・メッセージIDの手放し）
+
+ラベル確定から30日経過した1人リザルトと、作成から30日経過した
+チーム／メドレーのカードは、101%表示中なら100%に戻したうえで
+切替ボタンを外し、カード状態ファイルと .ocr.json のメッセージID記録を
+手放す（手放し後はラベル修正のDiscord反映と101%切替はできない）。
+未確定のものは対象外。
+
+labeling-app コンテナ内で実行する（既定は dry-run）:
+
+```bash
+docker compose -f docker-compose.prod.yml exec labeling-app python cleanup_cards.py            # dry-run
+docker compose -f docker-compose.prod.yml exec labeling-app python cleanup_cards.py --execute  # 実行
+```
+
+1日1回の定期実行はサーバー側 cron で回す想定（設置は別途）。

@@ -83,7 +83,19 @@ test('切替ボタンは反対モードへの custom_id とラベルを持つ', 
 test('カード状態を保存して読み戻せる', async () => {
   process.env.CARD_STATE_DIR = mkdtempSync(join(tmpdir(), 'card-states-'));
   const payload = buildCardPayload('single', [player], '101');
-  await saveCardState('12345', payload);
-  assert.deepEqual(await loadCardState('12345'), payload);
+  await saveCardState('12345', payload, '67890');
+  const loaded = await loadCardState('12345');
+  assert.equal(loaded.type, payload.type);
+  assert.equal(loaded.rate_mode, '101');
+  assert.deepEqual(loaded.players, payload.players);
+  // 掃除スクリプト用に channel_id / created_at が付く
+  assert.equal(loaded.channel_id, '67890');
+  assert.ok(loaded.created_at);
+  // 切替時の再保存でも channel_id / created_at は引き継がれる
+  await saveCardState('12345', { ...payload, rate_mode: '100' });
+  const reloaded = await loadCardState('12345');
+  assert.equal(reloaded.rate_mode, '100');
+  assert.equal(reloaded.channel_id, '67890');
+  assert.equal(reloaded.created_at, loaded.created_at);
   assert.equal(await loadCardState('99999'), null);
 });

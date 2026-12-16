@@ -233,7 +233,7 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
       });
   const format = card ? 'single-card' : 'single-embed';
   if (card) {
-    await saveCardState(replyMsg.id, buildCardPayload('single', [player]));
+    await saveCardState(replyMsg.id, buildCardPayload('single', [player]), replyMsg.channel.id);
   }
 
   // スコア絵文字リアクション
@@ -272,7 +272,7 @@ async function sendMultiPlayerResponse(message, players) {
       files: [card],
       components: [rateToggleButton()],
     });
-    await saveCardState(replyMsg.id, buildCardPayload('team', players));
+    await saveCardState(replyMsg.id, buildCardPayload('team', players), replyMsg.channel.id);
     return replyMsg;
   }
   return message.reply({
@@ -347,7 +347,7 @@ async function handleMedleyCalculation(message, allPlayers, ocrResults) {
       files: [card],
       components: [rateToggleButton()],
     });
-    await saveCardState(replyMsg.id, buildCardPayload('medley', playersByImage));
+    await saveCardState(replyMsg.id, buildCardPayload('medley', playersByImage), replyMsg.channel.id);
   } else {
     await message.reply({
       content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,

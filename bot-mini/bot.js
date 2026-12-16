@@ -209,7 +209,7 @@ client.on('messageCreate', async (message) => {
                   files: [card],
                   components: [rateToggleButton()],
                 });
-                await saveCardState(replyMsg.id, buildCardPayload('team', okPlayers));
+                await saveCardState(replyMsg.id, buildCardPayload('team', okPlayers), replyMsg.channel.id);
               } else {
                 await message.reply({
                   content: RESULT_FORMULA_CONTENT,
@@ -224,7 +224,7 @@ client.on('messageCreate', async (message) => {
                   files: [card],
                   components: [rateToggleButton()],
                 });
-                await saveCardState(replyMsg.id, buildCardPayload('single', okPlayers));
+                await saveCardState(replyMsg.id, buildCardPayload('single', okPlayers), replyMsg.channel.id);
               } else {
                 await message.reply({
                   content: RESULT_FORMULA_CONTENT,

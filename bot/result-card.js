@@ -137,13 +137,21 @@ export function cardStateDir() {
   return process.env.CARD_STATE_DIR || '/app/data/card-states';
 }
 
-export async function saveCardState(messageId, payload) {
+export async function saveCardState(messageId, payload, channelId = null) {
   try {
     const dir = cardStateDir();
     await fs.mkdir(dir, { recursive: true });
+    // channel_id / created_at は掃除スクリプト（cleanup_cards.py）が
+    // ボタン除去と経過日数判定に使う。切替時の再保存でも引き継ぐ。
+    const existing = (await loadCardState(messageId)) || {};
+    const state = { ...payload };
+    const channel = channelId || existing.channel_id || state.channel_id;
+    if (channel) state.channel_id = String(channel);
+    state.created_at =
+      existing.created_at || state.created_at || new Date().toISOString();
     await fs.writeFile(
       `${dir}/${messageId}.json`,
-      JSON.stringify(payload, null, 2),
+      JSON.stringify(state, null, 2),
     );
   } catch (e) {
     console.error('カード状態の保存に失敗:', e);
