@@ -20,6 +20,8 @@ import { difficultyLine, resultStats } from './result-embed.js';
 
 const PLAYER_FIELDS = [
   'name',
+  'name_image_base64',
+  'disconnected',
   'song_title',
   'song_difficulty',
   'song_level',
