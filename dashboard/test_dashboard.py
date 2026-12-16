@@ -1,10 +1,12 @@
 """ダッシュボードの単体テスト。Discord OAuth と SEKAI rec 実送信はモック。"""
 import base64
+import io
 import json
 import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1076,6 +1078,10 @@ class DashboardFlowTest(unittest.TestCase):
         class FakeResponse:
             status = 200
 
+            def read(self):
+                return json.dumps(
+                    {"ok": True, "discord_edit": "ok"}).encode()
+
             def __enter__(self):
                 return self
 
@@ -1098,6 +1104,171 @@ class DashboardFlowTest(unittest.TestCase):
         # API 経由で書けたので直接書きフォールバックはしていない
         self.assertFalse((self.images / "team5.png.json").exists())
 
+    def _recreate_app_with_labeling(self):
+        self.app = create_app({
+            "images_dir": self.images,
+            "discarded_dir": self.discarded,
+            "card_state_dir": self.cards,
+            "assets_dir": self.assets,
+            "db_path": self.root / "dashboard" / "db.sqlite3",
+            "labeling_app_url": "http://labeling-app:53750",
+            "dev_login": True,
+            "internal_secret": "test-internal-secret",
+            "cipher": TokenCipher(Fernet.generate_key().decode()),
+            "sekai_post": self.fake_post,
+            "fetch_message_author": self.fake_fetch_author,
+            "bot_tokens": ["dummy"],
+        })
+        self.app.config["TESTING"] = True
+        self.client = self.app.test_client()
+        self.login()
+
+    def test_correct_card_state_only_syncs_via_labeling(self):
+        # 画像が無い card-state のみエントリの編集でも Discord 同期する
+        (self.cards / "80.json").write_text(json.dumps({
+            "type": "team", "channel_id": "10", "created_at": iso(NOW),
+            "author_id": USER, "posted_at": iso(NOW),
+            "players": [
+                new_player(difficulty="MASTER", counts=(1290, 5, 0, 0, 0),
+                           name="Alice"),
+                new_player(difficulty="EXPERT", counts=(1120, 6, 0, 0, 0),
+                           name="Bob"),
+            ]}), encoding="utf-8")
+        self._recreate_app_with_labeling()
+        calls = []
+
+        class FakeResponse:
+            status = 200
+
+            def read(self):
+                return json.dumps(
+                    {"ok": True, "discord_edit": "ok"}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req)
+            return FakeResponse()
+
+        form = {"song_title": "Calc."}
+        for i, (difficulty, counts) in enumerate((
+                ("MASTER", (1294, 1, 0, 0, 0)),
+                ("EXPERT", (1100, 20, 6, 0, 0)))):
+            form[f"p{i}_difficulty"] = difficulty
+            for k, v in zip(
+                    ("perfect", "great", "good", "bad", "miss"), counts):
+                form[f"p{i}_{k}"] = str(v)
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.post("/entries/card:80/correct", form)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("/api/sync-card-state/80", calls[0].full_url)
+        payload = json.loads(calls[0].data.decode("utf-8"))
+        self.assertEqual(payload["players"][0]["perfect"], 1294)
+        self.assertEqual(
+            [p["difficulty"] for p in payload["players"]],
+            ["MASTER", "EXPERT"])
+        # 同期結果が画面に出る
+        page = self.client.get(
+            "/entries/card:80/confirm").get_data(as_text=True)
+        self.assertIn("Discordの表示も更新しました", page)
+
+    def test_correct_sync_failure_is_shown(self):
+        # ラベル経由も card-state 経由も失敗したら理由が画面に出る
+        key = self.solo_entry()
+        self._recreate_app_with_labeling()
+        responses = iter([
+            {"ok": True, "discord_edit": "skipped: 対象外"},
+            {"ok": False, "discord_edit": "failed: HTTP 403: forbidden"},
+        ])
+
+        class FakeResponse:
+            status = 200
+
+            def __init__(self, body):
+                self._body = json.dumps(body).encode()
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            return FakeResponse(next(responses))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.post(f"/entries/{key}/correct", {
+                "song_title": "ジェヘナ", "p0_difficulty": "APPEND",
+                "p0_perfect": "1620", "p0_great": "13", "p0_good": "0",
+                "p0_bad": "0", "p0_miss": "0"})
+        # ラベル同期 skipped → card-state 同期へフォールバックする
+        self.assertEqual(len(calls), 2)
+        self.assertIn("/api/labels/solo.png", calls[0])
+        self.assertIn("/api/sync-card-state/20", calls[1])
+        page = self.client.get(
+            f"/entries/{key}/confirm").get_data(as_text=True)
+        self.assertIn("Discordの表示は更新できていません", page)
+        self.assertIn("HTTP 403", page)
+
+    def test_correct_medley_card_state_passes_index(self):
+        (self.cards / "90.json").write_text(json.dumps({
+            "type": "medley", "channel_id": "10", "created_at": iso(NOW),
+            "author_id": USER, "posted_at": iso(NOW),
+            "image_names": ["a.png", "b.png"],
+            "players": [
+                new_player(title="曲A", difficulty="MASTER",
+                           counts=(1000, 0, 0, 0, 0)),
+                new_player(title="曲B", difficulty="EXPERT",
+                           counts=(900, 10, 0, 0, 0)),
+            ]}), encoding="utf-8")
+        self._recreate_app_with_labeling()
+        calls = []
+
+        class FakeResponse:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = json.dumps(body).encode()
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req)
+            if "/api/labels/" in req.full_url:
+                # 画像 b.png が無いので labeling-app は 404
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "not found", None,
+                    io.BytesIO(b'{"error": "not found"}'))
+            return FakeResponse(200, {"ok": True, "discord_edit": "ok"})
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.post("/entries/card:90:1/correct", {
+                "song_title": "曲B改", "p0_difficulty": "MASTER",
+                "p0_perfect": "950", "p0_great": "2", "p0_good": "0",
+                "p0_bad": "0", "p0_miss": "0"})
+        self.assertEqual(len(calls), 2)
+        self.assertIn("/api/labels/b.png", calls[0].full_url)
+        self.assertIn("/api/sync-card-state/90", calls[1].full_url)
+        payload = json.loads(calls[1].data.decode("utf-8"))
+        self.assertEqual(payload["medley_index"], 1)
+        self.assertEqual(payload["image_name"], "b.png")
+        self.assertEqual(payload["song_title"], "曲B改")
 
 if __name__ == "__main__":
     unittest.main()
