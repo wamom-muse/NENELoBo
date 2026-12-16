@@ -29,6 +29,13 @@ from count_correction import (
     pair_label_positions,
 )
 from difficulty_resolve import load_total_notes_map, resolve_difficulties
+from api_guard import (
+    API_VERSION,
+    debug_allowed,
+    image_too_large,
+    is_authorized,
+    max_upload_bytes,
+)
 from jacket_crop import detect_jacket_crop
 from name_extract import extract_player_name
 from priority_queue import PriorityGate, QueueFull, QueueTimeout
@@ -39,6 +46,36 @@ logging.basicConfig(
 )
 
 app = Flask(__name__)
+
+# リクエストボディ全体の上限（multipart の境界等の余裕込み）。
+# 超えたら Flask が 413 を返す。画像単体の上限は api_guard 側でも見る。
+app.config["MAX_CONTENT_LENGTH"] = max_upload_bytes() + 1024 * 1024
+
+
+def _error(message, status, code):
+    """エラー応答。従来の {"error": ...} 形式に code を足したもの。"""
+    return jsonify({"error": message, "code": code,
+                    "api_version": API_VERSION}), status
+
+
+@app.errorhandler(404)
+def _not_found(_e):
+    return _error("Not Found", 404, "not_found")
+
+
+@app.errorhandler(405)
+def _method_not_allowed(_e):
+    return _error("Method Not Allowed", 405, "method_not_allowed")
+
+
+@app.errorhandler(413)
+def _payload_too_large(_e):
+    return _error("Payload Too Large", 413, "payload_too_large")
+
+
+@app.errorhandler(500)
+def _internal_error(_e):
+    return _error("Internal Server Error", 500, "internal_error")
 
 
 def _int_env(name, default):
@@ -63,9 +100,10 @@ OCR_GATE = PriorityGate(
 def _ocr_priority():
     """呼び出し元ヘッダから優先度を決める。bot 由来だけ高優先。
 
-    ヘッダは自己申告なので、/ocr を外部公開すると誰でも bot を
-    名乗れてしまう。内部ネットワーク（botnet）前提の仕組みであり、
-    /ocr をインターネットへ直接公開しないこと。
+    ヘッダは自己申告なので、認証なしで /ocr を外部公開すると誰でも
+    bot を名乗れてしまう。公開URL（nenelobo-calc）経由でも使われる
+    ため、OCR_API_KEY を設定して認証を有効化するのが前提
+    （docs/api.md）。キー保有者同士では依然として自己申告。
     """
     source = request.headers.get("X-Nenelobo-Source", "").strip().lower()
     return "high" if source == "bot" else "low"
@@ -945,64 +983,113 @@ def get_jp_en_reader():
     return _reader_jp_en
 
 
+@app.route("/", methods=["GET"])
+def index():
+    """サービス情報。仕様の詳細はリポジトリの docs/api.md。"""
+    return jsonify({
+        "service": "nenelobo-result-calc",
+        "api_version": API_VERSION,
+        "endpoints": {
+            "GET /": "この情報",
+            "GET /healthz": "疎通確認とOCRキューの状態",
+            "POST /ocr": "リザルト画像の認識（multipart: image）",
+            "POST /render-card": "認識結果の画像カード描画（JSON）",
+        },
+    })
+
+
 @app.route("/healthz", methods=["GET"])
 def healthz():
-    """疎通確認用。bot-mini の /ping がキューの待ち件数も含めて表示する。"""
-    return jsonify({"status": "ok", "queue": OCR_GATE.stats()})
+    """疎通確認用。bot-mini の /ping がキューの待ち件数も含めて表示する。
+
+    認証は掛けない（状態とキュー件数だけのため）。
+    """
+    return jsonify({"status": "ok", "api_version": API_VERSION,
+                    "queue": OCR_GATE.stats()})
 
 
 @app.route("/ocr", methods=["POST"])
 def ocr_endpoint():
+    if not is_authorized(request.headers):
+        return _error("API key required or invalid", 401, "unauthorized")
+
     if "image" not in request.files:
         logging.error("No image uploaded")
-        return jsonify({"error": "No image uploaded"}), 400
+        return _error("No image uploaded", 400, "no_image")
 
     file = request.files["image"]
 
     # MIMEタイプチェック
     if file.mimetype not in ["image/png", "image/jpeg", "image/webp"]:
         logging.error("Invalid file type")
-        return jsonify(
-            {"error": "Invalid file type. Only PNG, JPEG and WebP are allowed."}
-        ), 400
+        return _error(
+            "Invalid file type. Only PNG, JPEG and WebP are allowed.",
+            400, "invalid_file_type")
 
-    # 最大ファイルサイズのチェック
-    if file.content_length > 10 * 1024 * 1024:
+    # 最大ファイルサイズのチェック。content_length は欠けることが
+    # あるため、実バイト数を上限+1まで読んで判定する。
+    limit = max_upload_bytes()
+    raw = file.stream.read(limit + 1)
+    if len(raw) > limit:
         logging.error("File too large")
-        return jsonify({"error": "File too large. Maximum size is 10MB."}), 400
+        return _error(
+            f"File too large. Maximum size is {limit // (1024 * 1024)}MB.",
+            413, "file_too_large")
 
     try:
-        in_memory_file = BytesIO()
-        file.save(in_memory_file)
-        data = np.frombuffer(in_memory_file.getvalue(), dtype=np.uint8)
+        data = np.frombuffer(raw, dtype=np.uint8)
         img = cv2.imdecode(data, cv2.IMREAD_COLOR)
 
         if img is None:
             logging.error("Image could not be decoded")
-            return jsonify({"error": "Could not decode the image."}), 400
+            return _error("Could not decode the image.",
+                          400, "decode_failed")
+
+        # 展開後のピクセル数上限（小さいファイルの巨大画像対策）
+        if image_too_large(img.shape):
+            logging.error(f"Image pixels too large: {img.shape}")
+            return _error("Image dimensions too large.",
+                          413, "image_too_large")
 
         logging.info(f"Image loaded successfully: img.shape={img.shape}")
     except Exception as e:
         logging.error(f"Error processing image: {str(e)}")
-        return jsonify({"error": "An error occurred while processing the image."}), 500
+        return _error("An error occurred while processing the image.",
+                      500, "internal_error")
 
-    logging.info(
-        f"画像読み込み成功: img.shape={img.shape if img is not None else 'None'}"
-    )
-    # debug フラグはクエリ引数またはフォームから受け取れる（例: ?debug=1）
+    # debug フラグはクエリ引数またはフォームから受け取れる（例: ?debug=1）。
+    # ただし本番露出を抑えるため、許可条件（api_guard.debug_allowed）を
+    # 満たさない場合は無視して通常レスポンスを返す。
     debug_param = request.args.get("debug", request.form.get("debug", "0"))
-    debug = str(debug_param).lower() in ("1")
+    debug = str(debug_param).lower() in ("1") and debug_allowed(
+        request.headers)
     # ここから先が重い処理。優先キューを通して同時実行数を絞る。
-    # 検証（MIME・サイズ・デコード）はキューに入る前に済ませてある。
+    # 検証（認証・MIME・サイズ・デコード）はキューに入る前に済ませてある。
     try:
         with OCR_GATE.acquire(_ocr_priority()):
             return _ocr_process(img, debug)
-    except (QueueFull, QueueTimeout):
-        return jsonify({
+    except QueueFull:
+        resp = jsonify({
             "error": "busy",
+            "code": "queue_full",
+            "api_version": API_VERSION,
             "message": "OCRが混雑しています。しばらくしてから再度お試しください。",
             "queue": OCR_GATE.stats(),
-        }), 503
+        })
+        resp.status_code = 429
+        resp.headers["Retry-After"] = "30"
+        return resp
+    except QueueTimeout:
+        resp = jsonify({
+            "error": "busy",
+            "code": "queue_timeout",
+            "api_version": API_VERSION,
+            "message": "OCRが混雑しています。しばらくしてから再度お試しください。",
+            "queue": OCR_GATE.stats(),
+        })
+        resp.status_code = 503
+        resp.headers["Retry-After"] = "30"
+        return resp
 
 
 def _ocr_process(img, debug):
@@ -1016,6 +1103,7 @@ def _ocr_process(img, debug):
             logging.warning(f"対戦画面処理で例外: {e}")
             versus_result = {"results": []}
         if versus_result is not None:
+            versus_result["api_version"] = API_VERSION
             return jsonify(versus_result)
     # ジャケット照合（曲名の最優先ソース。失敗しても OCR にフォールバック）
     jacket_title = None
@@ -1445,6 +1533,7 @@ def _ocr_process(img, debug):
             logging.warning(f"ぼけフォールバックで例外: {e}")
             blur_result = None
         if blur_result is not None:
+            blur_result["api_version"] = API_VERSION
             return jsonify(blur_result)
 
     # 難易度をプレイヤーごとに確定する。マルチでは画面上部のラベルを
@@ -1473,7 +1562,7 @@ def _ocr_process(img, debug):
             f"マルチ={is_multi} 結果={difficulties}"
         )
 
-    response = {"results": all_player_scores}
+    response = {"results": all_player_scores, "api_version": API_VERSION}
     if debug and label_regions:
         # 通常処理で認識できた場合のみラベル画像を返す
         labeled_image = draw_labels(
@@ -1502,17 +1591,20 @@ def render_card_endpoint():
     """リザルト認識結果の画像カードを描画して PNG を返す。
 
     bot / bot-mini が表示用に叩く。payload 形式は card_render.py 参照。
-    不正な payload は 400。
+    不正な payload は 400。認証は /ocr と同じ（OCR_API_KEY 設定時のみ）。
     """
+    if not is_authorized(request.headers):
+        return _error("API key required or invalid", 401, "unauthorized")
+
     from card_render import render_card
 
     payload = request.get_json(silent=True)
     if payload is None:
-        return jsonify({"error": "JSON body is required"}), 400
+        return _error("JSON body is required", 400, "invalid_json")
     try:
         png = render_card(payload)
     except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+        return _error(str(e), 400, "invalid_payload")
     return send_file(BytesIO(png), mimetype="image/png")
 
 
