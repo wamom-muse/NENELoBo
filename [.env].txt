@@ -175,3 +175,16 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # OCR_QUEUE_MAX=20
 # OCR_AGING_SECONDS=60
 # OCR_QUEUE_WAIT_SECONDS=110
+
+# --- 公開API認証・制限（python-result-calc、docs/api.md） ---
+# OCR_API_KEY を設定すると /ocr と /render-card に X-API-Key が必須になる。
+# bot / bot-mini / labeling-app は同じ .env を読んで自動でヘッダーを付ける。
+# 単体 bot-mini（公開URL経由）でも同じ値を .env に入れること。
+# 生成: openssl rand -hex 32
+# OCR_API_KEY=
+# debug 出力（注釈画像）の許可。既定は無効。APIキー認証が有効なら
+# キー保有者の debug は許可されるため、通常は設定不要
+# OCR_ALLOW_DEBUG=1
+# アップロード上限MB（既定10）とデコード後ピクセル数上限（既定40000000）
+# OCR_MAX_UPLOAD_MB=10
+# OCR_MAX_PIXELS=40000000
