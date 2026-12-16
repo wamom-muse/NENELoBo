@@ -19,6 +19,9 @@ services:
       - OCR_ALLOW_DEBUG=${OCR_ALLOW_DEBUG:-}
       - OCR_MAX_UPLOAD_MB=${OCR_MAX_UPLOAD_MB:-}
       - OCR_MAX_PIXELS=${OCR_MAX_PIXELS:-}
+      # ユーザーAPIキー（ダッシュボード発行）のレート制限。既定 15秒/200回
+      - OCR_USER_KEY_MIN_INTERVAL_SECONDS=${OCR_USER_KEY_MIN_INTERVAL_SECONDS:-}
+      - OCR_USER_KEY_DAILY_LIMIT=${OCR_USER_KEY_DAILY_LIMIT:-}
     volumes:
       - ./data:/app/data
       - ./assets:/app/assets
