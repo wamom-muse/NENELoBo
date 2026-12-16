@@ -7,6 +7,7 @@ from flask import Flask, jsonify, render_template_string, request, send_from_dir
 
 from evaluation import evaluate_pairs, load_pairs, replay_pairs
 from discord_edit import sync_message
+import label_format
 
 app = Flask(__name__)
 
@@ -22,7 +23,7 @@ RESULT_CALC_URL = os.environ.get("RESULT_CALC_URL", "http://python-result-calc:5
 REPLAY_MAX = 50
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
-DIFFICULTIES = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
+DIFFICULTIES = list(label_format.DIFFICULTIES)
 JST = timezone(timedelta(hours=9))
 
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
@@ -70,6 +71,12 @@ def load_prediction(name: str):
         return None
 
 
+def total_notes_map():
+    # 旧形式ラベル・旧予測の難易度逆引き用（曲名 -> {難易度: 総ノーツ数}）
+    return label_format.load_total_notes_map_cached(
+        MUSICS_JSON, DIFFICULTIES_JSON)
+
+
 def safe_image_path(name: str) -> Path | None:
     # パストラバーサル防止: ファイル名のみ許可
     if name != Path(name).name:
@@ -101,32 +108,15 @@ def serve_image(name):
 
 @app.route("/api/titles")
 def api_titles():
-    # 曲名一覧に加え、musicDifficulties.json から引いた
-    # 曲名×難易度 → レベル（playLevel）の対応も返す（レベル欄の自動入力用）
+    # 曲名候補のみ返す（レベルは保存も表示もしないため levels は返さない）
     titles = []
-    levels = {}
     try:
         with open(MUSICS_JSON, encoding="utf-8") as f:
             musics = json.load(f)
-        by_id = {}
-        for s in musics:
-            if s.get("title"):
-                titles.append(s["title"])
-                by_id[s.get("id")] = s["title"]
-        try:
-            with open(DIFFICULTIES_JSON, encoding="utf-8") as f:
-                diffs = json.load(f)
-            for d in diffs:
-                title = by_id.get(d.get("musicId"))
-                if title and d.get("musicDifficulty") and d.get("playLevel") is not None:
-                    levels.setdefault(title, {})[
-                        str(d["musicDifficulty"]).upper()
-                    ] = d["playLevel"]
-        except Exception:
-            pass
-        return jsonify({"titles": titles, "levels": levels})
+        titles = [s["title"] for s in musics if s.get("title")]
     except Exception:
-        return jsonify({"titles": [], "levels": {}})
+        titles = []
+    return jsonify({"titles": titles})
 
 
 @app.route("/api/predictions/<name>")
@@ -136,6 +126,8 @@ def get_prediction(name):
     pred = load_prediction(name)
     if pred is None:
         return jsonify({"has_prediction": False})
+    # 旧予測（song_level 入り・難易度コピー）も新形式で返す
+    pred = label_format.normalize_prediction(pred, total_notes_map())
     return jsonify({"has_prediction": True, "prediction": pred})
 
 
@@ -147,7 +139,11 @@ def get_label(name):
     if not sc.exists():
         return jsonify({"labeled": False})
     with open(sc, encoding="utf-8") as f:
-        return jsonify({"labeled": True, "label": json.load(f)})
+        label = json.load(f)
+    # 旧形式ラベルは正規化して返す（複数人は判定合計から逆引き、
+    # できなければ difficulty=null。level は捨てる）
+    label = label_format.normalize_label(label, total_notes_map())
+    return jsonify({"labeled": True, "label": label})
 
 
 @app.route("/api/labels/<name>", methods=["POST"])
@@ -156,17 +152,23 @@ def save_label(name):
         return jsonify({"error": "not found"}), 404
     body = request.get_json(force=True)
 
-    difficulty = str(body.get("difficulty", "")).upper()
-    if difficulty not in DIFFICULTIES:
-        return jsonify({"error": "difficulty が不正です"}), 400
-
     players_in = body.get("players")
-    if not isinstance(players_in, list) or not (1 <= len(players_in) <= 4):
-        return jsonify({"error": "players は1〜4件で指定してください"}), 400
+    if not isinstance(players_in, list) or not (1 <= len(players_in) <= 5):
+        return jsonify({"error": "players は1〜5件で指定してください"}), 400
 
     players = []
     for p in players_in:
-        row = {}
+        if not isinstance(p, dict):
+            return jsonify({"error": "players の各行はオブジェクトで指定してください"}), 400
+        # 難易度はプレイヤーごと。有効値か null/空（不明）のみ受け付ける
+        raw_difficulty = p.get("difficulty")
+        if raw_difficulty is None or str(raw_difficulty).strip() == "":
+            difficulty = None
+        else:
+            difficulty = label_format.normalize_difficulty(raw_difficulty)
+            if difficulty is None:
+                return jsonify({"error": "difficulty が不正です"}), 400
+        row = {"difficulty": difficulty}
         for key in ("perfect", "great", "good", "bad", "miss"):
             try:
                 v = int(p.get(key))
@@ -177,20 +179,22 @@ def save_label(name):
             row[key] = v
         players.append(row)
 
+    # トップレベルの difficulty / level は受け取っても書かない
+    # （難易度はプレイヤーごと、レベルは保存しない）
     label = {
         "image": name,
         "song_title": str(body.get("song_title", "")).strip(),
-        "difficulty": difficulty,
-        "level": str(body.get("level", "")).strip(),
         "players": players,
         "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
         # ocr-confirmed = OCR 予測をそのまま確定 / manual = 人間が入力・修正
         "source": body.get("source") if body.get("source") in ("ocr-confirmed", "manual") else "manual",
     }
     # 機械の予測をラベルと一緒に保存し、予測 vs 正解で精度を測れるようにする
+    # （旧形式の予測は新形式に揃えて保存する）
     pred = load_prediction(name)
     if pred is not None:
-        label["prediction"] = pred
+        label["prediction"] = label_format.normalize_prediction(
+            pred, total_notes_map())
     with open(sidecar_path(name), "w", encoding="utf-8") as f:
         json.dump(label, f, ensure_ascii=False, indent=2)
     # Discord の認識結果メッセージにも修正を反映する（失敗しても保存は成立）
@@ -216,7 +220,8 @@ def export():
     for item in list_images():
         if item["labeled"]:
             with open(sidecar_path(item["name"]), encoding="utf-8") as f:
-                out.append(json.load(f))
+                out.append(label_format.normalize_label(
+                    json.load(f), total_notes_map()))
     return jsonify({"count": len(out), "labels": out})
 
 
@@ -277,7 +282,7 @@ def api_restore(name):
 @app.route("/api/evaluate")
 def api_evaluate():
     # 保存済みの予測（投稿時点の OCR 結果）とラベルの突き合わせ
-    return jsonify(evaluate_pairs(load_pairs(IMAGES_DIR)))
+    return jsonify(evaluate_pairs(load_pairs(IMAGES_DIR, total_notes_map())))
 
 
 def select_replay_pairs(pairs, limit):
@@ -304,7 +309,7 @@ def select_replay_pairs(pairs, limit):
 @app.route("/api/evaluate/replay", methods=["POST"])
 def api_evaluate_replay():
     # ラベル画像を現在の result-calc に送り直して計測（改修の前後比較用）
-    pairs = load_pairs(IMAGES_DIR)
+    pairs = load_pairs(IMAGES_DIR, total_notes_map())
     if not pairs:
         return jsonify({"error": "ラベルがまだありません"}), 400
     body = request.get_json(silent=True) or {}
@@ -398,6 +403,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   table { border-collapse: collapse; }
   th, td { border: 1px solid #ccc; padding: 2px 3px; font-size: 12px; text-align: center; }
   th { background: #f0f0f4; font-weight: bold; }
+  td select { min-width: 98px; padding: 5px 2px; font-size: 13px; border: none; background: transparent; }
   td input { width: 62px; padding: 5px 4px; font-size: 15px; text-align: right; border: none; }
   button { padding: 9px 16px; font-size: 14px; border: none; border-radius: 6px; cursor: pointer; }
   #save { background: #3b6fe0; color: #fff; }
@@ -461,20 +467,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <datalist id="titles"></datalist>
           </div>
           <div class="field">
-            <label>難易度</label>
-            <select id="difficulty">
-              <option>EASY</option><option>NORMAL</option><option>HARD</option>
-              <option>EXPERT</option><option selected>MASTER</option><option>APPEND</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>レベル</label>
-            <input type="text" id="level" placeholder="例: 32" size="6">
-          </div>
-          <div class="field">
-            <label>判定数</label>
+            <label>判定数（難易度はプレイヤーごと）</label>
             <table id="players">
-              <thead><tr><th>Player</th><th>PERFECT</th><th>GREAT</th><th>GOOD</th><th>BAD</th><th>MISS</th><th></th></tr></thead>
+              <thead><tr><th>Player</th><th>難易度</th><th>PERFECT</th><th>GREAT</th><th>GOOD</th><th>BAD</th><th>MISS</th><th></th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -505,22 +500,11 @@ function badge(i) {
   return '';
 }
 
-let titleLevels = {};
 async function loadTitles() {
   const data = await (await fetch('/api/titles')).json();
   const titles = Array.isArray(data) ? data : (data.titles || []);
-  titleLevels = Array.isArray(data) ? {} : (data.levels || {});
   document.getElementById('titles').innerHTML = titles.map(t => `<option value="${t.replace(/"/g,'&quot;')}">`).join('');
 }
-// 曲名と難易度が決まればレベルはマスターデータで一意に決まるので自動入力する
-function fillLevel() {
-  const t = document.getElementById('song_title').value;
-  const d = document.getElementById('difficulty').value;
-  const lv = titleLevels[t] && titleLevels[t][d];
-  if (lv != null) document.getElementById('level').value = lv;
-}
-document.getElementById('song_title').addEventListener('change', fillLevel);
-document.getElementById('difficulty').addEventListener('change', fillLevel);
 async function refresh() {
   const data = await (await fetch('/api/images')).json();
   document.getElementById('progress').textContent = `進捗: ${data.labeled} / ${data.total} 件 入力済み`;
@@ -548,9 +532,15 @@ async function refresh() {
 }
 function addPlayerRow(values = {}) {
   const tbody = document.querySelector('#players tbody');
-  if (tbody.rows.length >= 4) return;
+  if (tbody.rows.length >= 5) return;
   const tr = document.createElement('tr');
+  // 難易度はプレイヤーごと。不明（切断・逆引き不能）は空欄で保存され null になる
+  const current = String(values.difficulty ?? values.song_difficulty ?? '').toUpperCase();
+  const options = ['<option value="">不明</option>']
+    .concat(DIFFS.map(d => `<option value="${d}"${d === current ? ' selected' : ''}>${d}</option>`))
+    .join('');
   tr.innerHTML = `<td>P${tbody.rows.length+1}</td>` +
+    `<td><select data-k="difficulty">${options}</select></td>` +
     KEYS.map(k => `<td><input type="number" min="0" data-k="${k}" value="${values[k] ?? ''}"></td>`).join('') +
     `<td><button class="sub" type="button">✕</button></td>`;
   tr.querySelector('button').onclick = () => { tr.remove(); renumber(); };
@@ -576,23 +566,16 @@ async function select(name) {
   tbody.innerHTML = '';
   if (res.labeled) {
     document.getElementById('song_title').value = res.label.song_title || '';
-    document.getElementById('difficulty').value = res.label.difficulty || 'MASTER';
-    document.getElementById('level').value = res.label.level || '';
     (res.label.players || [{}]).forEach(p => addPlayerRow(p));
   } else {
     document.getElementById('song_title').value = '';
-    document.getElementById('level').value = '';
     const pr = await (await fetch('/api/predictions/' + encodeURIComponent(name))).json();
     const results = (pr.has_prediction && pr.prediction && Array.isArray(pr.prediction.results)) ? pr.prediction.results : [];
     if (results.length > 0) {
       const first = results[0];
       if (first.song_title) document.getElementById('song_title').value = first.song_title;
-      if (first.song_difficulty && DIFFS.includes(String(first.song_difficulty).toUpperCase())) {
-        document.getElementById('difficulty').value = String(first.song_difficulty).toUpperCase();
-      }
-      if (first.song_level != null) document.getElementById('level').value = first.song_level;
-      fillLevel();
-      results.slice(0, 4).forEach(p => addPlayerRow(p));
+      // 難易度は各行の song_difficulty をそのままプリフィルする
+      results.slice(0, 5).forEach(p => addPlayerRow(p));
       prefilled = true;
       confirmBtn.style.display = 'inline-block';
       confirmBtn.disabled = false;
@@ -619,12 +602,12 @@ async function submit(source) {
   const players = [...document.querySelectorAll('#players tbody tr')].map(tr => {
     const o = {};
     tr.querySelectorAll('input').forEach(inp => o[inp.dataset.k] = inp.value === '' ? 0 : Number(inp.value));
+    const diff = tr.querySelector('select[data-k="difficulty"]').value;
+    o.difficulty = diff === '' ? null : diff;
     return o;
   });
   const body = {
     song_title: document.getElementById('song_title').value,
-    difficulty: document.getElementById('difficulty').value,
-    level: document.getElementById('level').value,
     players,
     source
   };
@@ -662,7 +645,9 @@ function renderStats(m, label) {
   let text =
     `<b>精度（${label}・評価 ${m.evaluated} 件）</b>: 完全一致 ${fmtRate(m.images_full_match)}` +
     ` / 曲名 ${fmtRate(m.title)}（null ${m.title.null_predictions}件）` +
-    ` / 難易度 ${fmtRate(m.difficulty)} / 判定数 ${counts}` +
+    ` / 難易度 ${fmtRate(m.difficulty)}（プレイヤー単位・予測null ${m.difficulty.null_predictions}人` +
+    `・真値不明 ${m.difficulty.unknown_truth}人・カバー率 ${fmtRate(m.difficulty.coverage)}）` +
+    ` / 判定数 ${counts}` +
     (m.without_prediction ? ` / 予測なしのラベル ${m.without_prediction} 件` : '');
   if (m.replay && m.replay.skipped > 0) {
     text += `（全${m.replay.total_labels}件中 手入力${m.replay.manual_selected}件＋予測確定${m.replay.confirmed_selected}件を選別）`;
