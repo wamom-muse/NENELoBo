@@ -126,14 +126,14 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
 /**
  * 認識結果の返信メッセージ情報を .ocr.json に記録する。
  * labeling-app でラベルが確定・修正されたとき、そのメッセージを
- * 編集して内容を同期するために使う（1人リザルト形式のみ）。
+ * 編集して内容を同期するために使う（team/medley 含む全形式）。
  */
 /**
  * ダッシュボードの投稿者帰属・一覧表示に使う付帯情報。
  * 元投稿（リザルト画像を貼ったメッセージ）から取る。
  */
 function discordMeta(originalMessage, imageNames = null) {
-  const meta = {};
+  const meta = { bot: 'main' };
   if (originalMessage) {
     if (originalMessage.author?.id) meta.author_id = String(originalMessage.author.id);
     if (originalMessage.createdAt) meta.posted_at = originalMessage.createdAt.toISOString();
@@ -168,6 +168,8 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, form
       posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
       guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
       format,
+      // labeling-app が編集トークンを使い分けるための投稿bot種別
+      bot: 'main',
     };
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
   } catch (e) {
@@ -203,6 +205,7 @@ async function recordDiscordFailure(attachmentUrl, failMsg, originalContent, ori
       posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
       guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
       format: 'failed',
+      bot: 'main',
       original_content: originalContent,
     };
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
