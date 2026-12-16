@@ -9,6 +9,12 @@ original_message_id）を使い、メッセージ本文をラベルの内容で�
 - "single": 旧テキスト形式の1人リザルト。同期時に Embed 形式へ移行する
 - "failed": OCR 失敗メッセージ。ラベルが付けば画像カード化し、
   ラベルを消せば bot が記録した失敗文に戻す
+- "team-card" / "team-embed": マルチ。ラベルの全プレイヤー行で
+  カード再生成／Embed 再生成して編集する。名前・名前切り抜き・切断
+  フラグは予測／card-state から引き継ぐ
+- "medley-card" / "medley-embed": メドレー（複数画像で1メッセージ）。
+  編集した画像の曲だけを card-state（無ければ同メッセージの他画像の
+  予測・ラベル）から組み立てた全体の中で差し替えて編集する
 
 あわせて、元の投稿（original_message_id）に付いた bot のリアクションも
 同期する。スコアは本文ではなく数字絵文字リアクションで表示されているため、
@@ -18,6 +24,9 @@ original_message_id）を使い、メッセージ本文をラベルの内容で�
 original_message_id が無い過去分はリアクション同期をスキップする。
 
 DISCORD_TOKEN が無い環境では何もしない（skipped）。
+bot-mini 投稿は MINI_DISCORD_TOKEN で編集する。記録に bot 種別が無い
+過去分は、メッセージ投稿者botを特定してトークンを使い分ける
+（特定できなければ両トークンを順に試す）。
 
 難易度はプレイヤーごと（新ラベル形式 players[].difficulty）。レベルは
 保存しないため、カード payload に song_level は含めない（描画側が
@@ -25,9 +34,9 @@ DISCORD_TOKEN が無い環境では何もしない（skipped）。
 （bot 側にマスターが無いため）。旧形式ラベル（トップ difficulty/level）・
 旧 card-state（song_level 入り）も読める。
 
-マルチ（team）・メドレーの統合メッセージは同期対象外（現行範囲）。
-bot は team-card 等の format も .ocr.json に記録するが、ラベル修正を
-そのメッセージへ反映する経路は現行に無いため、ここでも扱わない。
+Embed 形式はカード化せず Embed のまま編集する（既存表示形式の維持。
+カード描画が落ちているときに Embed へフォールバックした経緯があるため、
+編集のたびに表示形式が変わるのは避ける）。
 """
 import json
 import os
@@ -43,6 +52,15 @@ import label_format
 
 API_BASE = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
+MINI_TOKEN = os.environ.get("MINI_DISCORD_TOKEN", "")
+
+# メドレー Embed（card-state が無い）の全体組み立て用に、同メッセージの
+# 他画像の予測・ラベルを探す場所
+LABELING_IMAGES_DIR = os.environ.get(
+    "LABELING_IMAGES_DIR",
+    os.path.join(
+        os.environ.get("LABELING_DATA_DIR", "/app/data/labeling"), "images"),
+)
 
 # カード描画エンドポイント。RESULT_CALC_URL（.../ocr）からも導出できる
 RENDER_CARD_URL = os.environ.get("RENDER_CARD_URL") or re.sub(
@@ -180,6 +198,149 @@ def render_single_embed(counts, song_title, difficulty):
     }
 
 
+_JUDGEMENT_SQUARES = ["🟦", "🟪", "🟩", "🟨", "⬜"]
+_STACKED_LEGEND = " ".join(
+    f"{square}{label}"
+    for square, (_key, label, _points, _weight)
+    in zip(_JUDGEMENT_SQUARES, _JUDGEMENTS)
+)
+
+
+def _stats(player):
+    """bot/result-embed.js の resultStats と同じ集計。"""
+    values = {key: _count(player, key) for key, _, _, _ in _JUDGEMENTS}
+    total = sum(values.values())
+    computed = sum(values[key] * points for key, _, points, _ in _JUDGEMENTS)
+    raw_score = player.get("score") if isinstance(player, dict) else None
+    try:
+        score = int(raw_score) if raw_score is not None else computed
+    except (TypeError, ValueError):
+        score = computed
+    rate = (
+        sum(values[key] * weight for key, _, _, weight in _JUDGEMENTS)
+        / total * 100 if total > 0 else 0.0
+    )
+    return values, total, score, rate
+
+
+def _stacked_bar(values, total):
+    """bot/result-embed.js の stackedBar（20マス・最大剰余法）と同じ。"""
+    if total <= 0:
+        return "⬜" * 20
+    raw = [values[key] / total * 20 for key, _, _, _ in _JUDGEMENTS]
+    cells = [int(v) for v in raw]
+    rest = 20 - sum(cells)
+    order = sorted(range(len(raw)), key=lambda i: -(raw[i] - cells[i]))
+    for i in order:
+        if rest <= 0:
+            break
+        cells[i] += 1
+        rest -= 1
+    return "".join(
+        square * cells[i] for i, square in enumerate(_JUDGEMENT_SQUARES))
+
+
+def _counts_line(values):
+    return " - ".join(str(values[key]) for key, _, _, _ in _JUDGEMENTS)
+
+
+def _player_difficulty(player):
+    difficulty = player.get("song_difficulty") if isinstance(player, dict) else None
+    return str(difficulty).upper() if difficulty else None
+
+
+def render_team_embed(players):
+    """bot の buildTeamResultEmbed と同じ書式の Embed dict を返す。"""
+    entries = []
+    for i, player in enumerate(players):
+        values, total, score, rate = _stats(player)
+        weight = (
+            values["perfect"] * 1000 + values["great"] * 10
+            + values["good"] * 5 - values["bad"] * 100
+            - values["miss"] * 500
+        )
+        entries.append({
+            "name": player.get("name") or f"Player_{i + 1}",
+            "player": player, "values": values, "total": total,
+            "score": score, "rate": rate, "weight": weight,
+        })
+    ranked = sorted(entries, key=lambda e: (-e["score"], -e["weight"]))
+    fields = []
+    current_rank = 1
+    for i, entry in enumerate(ranked):
+        tied = (
+            i > 0 and entry["score"] == ranked[i - 1]["score"]
+            and entry["weight"] == ranked[i - 1]["weight"]
+        )
+        if not tied:
+            current_rank = i + 1
+        difficulty = _player_difficulty(entry["player"])
+        # 切断・逆引き不能（null）は難易度表示なし（bot と同じ）
+        diff_text = (
+            "" if entry["player"].get("disconnected") or not difficulty
+            else f"{difficulty} ・ "
+        )
+        fields.append({
+            "name": f"{current_rank}位 {entry['name']}"
+                    + ("（同率）" if tied else ""),
+            "value": f"{diff_text}**{entry['score']:,}** ・ "
+                     f"RATE **{entry['rate']:.2f}%**\n"
+                     f"{_counts_line(entry['values'])}\n"
+                     f"{_stacked_bar(entry['values'], entry['total'])}",
+            "inline": False,
+        })
+    titles = {player.get("song_title") or "" for player in players}
+    title = (
+        _escape_markdown(players[0].get("song_title"))
+        if players and players[0].get("song_title") else "曲名不明"
+    )
+    first_diff = next(
+        (_player_difficulty(p) for p in players if _player_difficulty(p)),
+        None)
+    return {
+        "title": "スコア・達成率（チーム）",
+        "description": f"**{title}**" if len(titles) == 1 else "複数曲",
+        "color": _DIFFICULTY_COLORS.get(first_diff, _DEFAULT_COLOR),
+        "fields": fields,
+        "footer": {"text": _STACKED_LEGEND},
+    }
+
+
+def render_medley_embed(players):
+    """bot の buildMedleyResultEmbed と同じ書式の Embed dict を返す。"""
+    total_values = {key: 0 for key, _, _, _ in _JUDGEMENTS}
+    for player in players:
+        for key, _, _, _ in _JUDGEMENTS:
+            total_values[key] += _count(player, key)
+    _values, _total, total_score, total_rate = _stats(
+        {**total_values, "score": None})
+    fields = []
+    for i, player in enumerate(players):
+        values, total, score, rate = _stats(player)
+        title = (
+            _escape_markdown(player.get("song_title"))
+            if player.get("song_title") else "曲名不明"
+        )
+        difficulty = _player_difficulty(player) or "難易度不明"
+        fields.append({
+            "name": f"{i + 1}曲目 {title}",
+            "value": f"{difficulty} ・ **{score:,}** / {rate:.2f}%\n"
+                     f"{_counts_line(values)}\n"
+                     f"{_stacked_bar(values, total)}",
+            "inline": False,
+        })
+    return {
+        "title": f"{len(players)}曲メドレースコア",
+        "description": f"合計 **{total_score:,}** ・ "
+                       f"RATE **{total_rate:.2f}%**（総ノーツ加重）",
+        "color": _DEFAULT_COLOR,
+        "fields": fields,
+        "footer": {"text": _STACKED_LEGEND},
+        "timestamp": datetime.now(timezone.utc).isoformat()
+        .replace("+00:00", "Z"),
+    }
+
+
 def _api_request(method, path, body=None, raw_data=None, content_type=None,
                  token=None):
     """Discord API を叩き、(HTTPステータス, JSON or テキスト) を返す。
@@ -223,14 +384,80 @@ def _api_request(method, path, body=None, raw_data=None, content_type=None,
             return None, str(e)[:200]
 
 
-def edit_message(channel_id, message_id, content, embeds=None,
-                 components=None, attachments=None):
-    """成功で (True, 'ok')、それ以外は (False, 理由) を返す。
+def _tokens():
+    """使える bot トークン（本体→mini、重複除去）。"""
+    tokens = []
+    for token in (TOKEN, MINI_TOKEN):
+        if token and token not in tokens:
+            tokens.append(token)
+    return tokens
 
-    embeds / components / attachments を渡すと差し替える（[] で消す）。
+
+_bot_user_id_cache = {}
+
+
+def _bot_user_id(token):
+    """GET /users/@me で bot 自身のユーザーIDを返す。失敗時は None。"""
+    if not token:
+        return None
+    if token not in _bot_user_id_cache:
+        status, resp = _api_request("GET", "/users/@me", token=token)
+        _bot_user_id_cache[token] = (
+            str(resp["id"])
+            if status == 200 and isinstance(resp, dict) and resp.get("id")
+            else None
+        )
+    return _bot_user_id_cache[token]
+
+
+def _resolve_tokens(discord_info):
+    """編集に使うトークンの優先順を返す。
+
+    記録に bot 種別（"main" / "mini"）があればそれを優先する。無い
+    過去分はメッセージ投稿者botを特定して合わせる。特定できなければ
+    本体→mini の順（他bot名義の編集は 403 になるだけで副作用は無い
+    ので、呼び出し側が順に試す）。
     """
-    if not TOKEN:
-        return False, "skipped"
+    tokens = _tokens()
+    if len(tokens) <= 1:
+        return tokens
+    bot_kind = (discord_info or {}).get("bot")
+    preferred = MINI_TOKEN if bot_kind == "mini" else TOKEN
+    if bot_kind in ("main", "mini") and preferred in tokens:
+        return [preferred] + [t for t in tokens if t != preferred]
+    channel_id = (discord_info or {}).get("channel_id")
+    message_id = (discord_info or {}).get("message_id")
+    if channel_id and message_id:
+        author_id = None
+        for token in tokens:
+            status, resp = _api_request(
+                "GET", f"/channels/{channel_id}/messages/{message_id}",
+                token=token)
+            if status == 200 and isinstance(resp, dict):
+                author_id = str((resp.get("author") or {}).get("id") or "")
+                break
+        if author_id:
+            for token in tokens:
+                if _bot_user_id(token) == author_id:
+                    return [token] + [t for t in tokens if t != token]
+    return tokens
+
+
+def _candidate_tokens(token, tokens):
+    if tokens:
+        return list(tokens)
+    if token:
+        return [token]
+    return _tokens()
+
+
+def _edit_message(channel_id, message_id, content, embeds=None,
+                  components=None, attachments=None, token=None,
+                  tokens=None):
+    """edit_message の内部版。(成功か, 理由, 使ったトークン) を返す。"""
+    candidates = _candidate_tokens(token, tokens)
+    if not candidates:
+        return False, "skipped", None
     body = {"content": content}
     if embeds is not None:
         body["embeds"] = embeds
@@ -238,14 +465,41 @@ def edit_message(channel_id, message_id, content, embeds=None,
         body["components"] = components
     if attachments is not None:
         body["attachments"] = attachments
-    status, resp = _api_request(
-        "PATCH",
-        f"/channels/{channel_id}/messages/{message_id}",
-        body,
-    )
-    if status == 200:
-        return True, "ok"
-    return False, f"HTTP {status}: {resp}" if status else str(resp)
+    last = (False, "skipped", None)
+    for candidate in candidates:
+        status, resp = _api_request(
+            "PATCH",
+            f"/channels/{channel_id}/messages/{message_id}",
+            body,
+            token=candidate,
+        )
+        if status == 200:
+            return True, "ok", candidate
+        last = (
+            False,
+            f"HTTP {status}: {resp}" if status else str(resp),
+            candidate,
+        )
+        # 403 は他bot名義の投稿の可能性。次のトークンで試す
+        if status != 403:
+            break
+    return last
+
+
+def edit_message(channel_id, message_id, content, embeds=None,
+                 components=None, attachments=None, token=None,
+                 tokens=None):
+    """成功で (True, 'ok')、それ以外は (False, 理由) を返す。
+
+    embeds / components / attachments を渡すと差し替える（[] で消す）。
+    渡さなければ既存の Embed・ボタン・添付はそのまま残る。
+    token / tokens を渡さなければ本体→mini の順に試す。
+    """
+    ok, status, _used = _edit_message(
+        channel_id, message_id, content, embeds=embeds,
+        components=components, attachments=attachments,
+        token=token, tokens=tokens)
+    return ok, status
 
 
 
@@ -320,6 +574,7 @@ CARD_STATE_META_FIELDS = (
     "image_names",
     "sekai_send_button",
     "sekai_sent",
+    "bot",
 )
 
 
@@ -376,17 +631,12 @@ def render_card_png(payload):
         return None
 
 
-def edit_message_card(channel_id, message_id, png, rate_mode, content="",
-                      components=None, token=None):
-    """添付画像を新しいカード PNG に差し替える（multipart PATCH）。
-
-    attachments に新ファイルだけを指定することで旧添付が置き換わる。
-    components を渡すとそれで差し替える（[] でボタン除去。掃除用）。
-    成功で (True, 'ok')、それ以外は (False, 理由)。
-    token を渡すとその bot 名義で編集する（bot-mini 投稿の差し替え用）。
-    """
-    if not (token or TOKEN):
-        return False, "skipped"
+def _edit_message_card(channel_id, message_id, png, rate_mode, content="",
+                       components=None, token=None, tokens=None):
+    """edit_message_card の内部版。(成功か, 理由, 使ったトークン)。"""
+    candidates = _candidate_tokens(token, tokens)
+    if not candidates:
+        return False, "skipped", None
     payload = {
         "content": content,
         "embeds": [],
@@ -407,67 +657,387 @@ def edit_message_card(channel_id, message_id, png, rate_mode, content="",
         png,
         f"\r\n--{boundary}--\r\n".encode(),
     ])
-    status, resp = _api_request(
-        "PATCH",
-        f"/channels/{channel_id}/messages/{message_id}",
-        raw_data=body,
-        content_type=f"multipart/form-data; boundary={boundary}",
-        token=token,
-    )
-    if status == 200:
-        return True, "ok"
-    return False, f"HTTP {status}: {resp}" if status else str(resp)
+    last = (False, "skipped", None)
+    for candidate in candidates:
+        status, resp = _api_request(
+            "PATCH",
+            f"/channels/{channel_id}/messages/{message_id}",
+            raw_data=body,
+            content_type=f"multipart/form-data; boundary={boundary}",
+            token=candidate,
+        )
+        if status == 200:
+            return True, "ok", candidate
+        last = (
+            False,
+            f"HTTP {status}: {resp}" if status else str(resp),
+            candidate,
+        )
+        if status != 403:
+            break
+    return last
 
 
-def sync_card_message(discord_info, counts, song_title, difficulty):
-    """カードを再生成して差し替える。rate_mode は状態ファイルから維持する。"""
+def edit_message_card(channel_id, message_id, png, rate_mode, content="",
+                      components=None, token=None, tokens=None):
+    """添付画像を新しいカード PNG に差し替える（multipart PATCH）。
+
+    attachments に新ファイルだけを指定することで旧添付が置き換わる。
+    components を渡すとそれで差し替える（[] でボタン除去。掃除用）。
+    成功で (True, 'ok')、それ以外は (False, 理由)。
+    token を渡すとその bot 名義で編集する（bot-mini 投稿の差し替え用）。
+    tokens を渡すと候補を順に試す（403 のときだけ次へ）。
+    """
+    ok, status, _used = _edit_message_card(
+        channel_id, message_id, png, rate_mode, content=content,
+        components=components, token=token, tokens=tokens)
+    return ok, status
+
+
+def _payload_player(row, song_title, difficulty, base=None, index=0,
+                    card_type="single"):
+    """カード payload の1行を組み立てる。
+
+    名前・名前切り抜き・切断フラグは base（予測／card-state の同順位行）
+    から引き継ぐ。判定が入っている行は切断扱いにしない。
+    """
+    base = base if isinstance(base, dict) else {}
+    row = row if isinstance(row, dict) else {}
+    player = {}
+    name = row.get("name") or base.get("name")
+    if card_type == "team" and not name:
+        name = f"Player_{index + 1}"
+    if name:
+        player["name"] = name
+    image = row.get("name_image_base64") or base.get("name_image_base64")
+    if isinstance(image, str) and image:
+        player["name_image_base64"] = image
+    player["song_title"] = song_title
+    player["song_difficulty"] = label_format.normalize_difficulty(difficulty)
+    for key, _label, _points, _weight in _JUDGEMENTS:
+        player[key] = _count(row, key)
+    if (row.get("disconnected") or base.get("disconnected")) \
+            and sum(player[key] for key, _, _, _ in _JUDGEMENTS) == 0:
+        player["disconnected"] = True
+        player["song_difficulty"] = None
+    score = score_from_counts(player)
+    if score is not None:
+        player["score"] = score
+    return player
+
+
+def _prediction_players(prediction):
+    """予測 results[]（エラー行を除く）を payload 行のリストにする。
+
+    旧予測（難易度コピー・song_level 入り）は正規化してから使う。
+    """
+    normalized = label_format.normalize_prediction(
+        prediction, label_format.default_total_notes_map())
+    players = []
+    for row in normalized.get("results") or []:
+        if not isinstance(row, dict) or row.get("error"):
+            continue
+        players.append(_payload_player(
+            row, row.get("song_title"), row.get("song_difficulty"),
+            base=row, index=len(players), card_type="team"))
+    return players
+
+
+def _state_players(state):
+    """card-state の players[] を payload 行のリストにする。"""
+    normalized = label_format.normalize_card_state(
+        state, label_format.default_total_notes_map())
+    return [
+        _payload_player(
+            row, row.get("song_title"), row.get("song_difficulty"),
+            base=row, index=i,
+            card_type=normalized.get("type") or "team")
+        for i, row in enumerate(normalized.get("players") or [])
+        if isinstance(row, dict)
+    ]
+
+
+def _label_players(label, base_players, card_type):
+    """ラベル行を payload 行にする（名前等は base の同順位から引き継ぐ）。"""
+    normalized = label_format.normalize_label(
+        label, label_format.default_total_notes_map())
+    players = []
+    for i, row in enumerate(normalized.get("players") or []):
+        if not isinstance(row, dict):
+            continue
+        base = base_players[i] if i < len(base_players) else {}
+        players.append(_payload_player(
+            row, normalized.get("song_title"), row.get("difficulty"),
+            base=base, index=len(players), card_type=card_type))
+    return players
+
+
+def _medley_siblings(message_id):
+    """同メッセージのメドレー画像（予測・ラベル）を画像名順に集める。
+
+    card-state が無い medley-embed の全体組み立て用。保存画像名は
+    タイムスタンプ付きで、投稿順と概ね一致する。
+    """
+    siblings = []
+    try:
+        names = sorted(os.listdir(LABELING_IMAGES_DIR))
+    except OSError:
+        return siblings
+    for name in names:
+        if not name.endswith(".ocr.json"):
+            continue
+        image_name = name[: -len(".ocr.json")]
+        try:
+            with open(os.path.join(LABELING_IMAGES_DIR, name),
+                      encoding="utf-8") as fh:
+                prediction = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(prediction, dict):
+            continue
+        info = prediction.get("discord") or {}
+        if str(info.get("message_id")) != str(message_id) \
+                or not str(info.get("format") or "").startswith("medley"):
+            continue
+        label = None
+        try:
+            with open(os.path.join(LABELING_IMAGES_DIR,
+                                   image_name + ".json"),
+                      encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            label = loaded if isinstance(loaded, dict) else None
+        except Exception:
+            pass
+        siblings.append({
+            "image_name": image_name,
+            "prediction": prediction,
+            "label": label,
+        })
+    return siblings
+
+
+def _medley_players(discord_info, prediction, label, image_name):
+    """メドレー全体の payload 行を組み立てる。(players, エラー理由)。
+
+    編集対象の曲だけ label（削除時は予測）で差し替え、他の曲は
+    card-state の現在表示（他の曲のラベル修正を含む）を維持する。
+    card-state が無ければ同メッセージの他画像のラベル／予測から組む。
+    """
     message_id = discord_info.get("message_id")
     state = load_card_state(message_id) or {}
-    rate_mode = state.get("rate_mode") if state.get("rate_mode") in ("100", "101") else "100"
-    payload = card_payload(counts, song_title, difficulty, rate_mode)
+    state_players = _state_players(state) if state.get("players") else []
+    image_names = state.get("image_names") or []
+    index = None
+    if image_name and image_name in image_names:
+        index = image_names.index(image_name)
+
+    def replacement(base):
+        if label is not None:
+            rows = _label_players(label, [base], "medley")
+            return rows[0] if rows else None
+        rows = _prediction_players(prediction)
+        if rows:
+            row = rows[0]
+            # 名前等は現在の表示から引き継ぐ（メドレーでは通常無い）
+            for key in ("name", "name_image_base64"):
+                if not row.get(key) and base.get(key):
+                    row[key] = base[key]
+            return row
+        return None
+
+    if state_players:
+        if index is None:
+            return None, (
+                "メドレーの対象曲を特定できません"
+                f"（image_name={image_name!r} が card-state の "
+                "image_names にありません）")
+        players = list(state_players)
+        row = replacement(players[index])
+        if row is None:
+            return None, "差し替える曲データがありません"
+        players[index] = row
+        return players, None
+
+    siblings = _medley_siblings(message_id)
+    if not siblings:
+        return None, (
+            "メドレーの card-state も同メッセージの他画像も見つからず、"
+            "全体を組み立てられません")
+    players = []
+    replaced = False
+    for sibling in siblings:
+        if image_name and sibling["image_name"] == image_name:
+            row = replacement({})
+            replaced = row is not None
+        elif sibling["label"] is not None:
+            rows = _label_players(sibling["label"], [], "medley")
+            row = rows[0] if rows else None
+        else:
+            rows = _prediction_players(sibling["prediction"])
+            row = rows[0] if rows else None
+        if row is None:
+            return None, (
+                f"メドレーの曲データが読めません: {sibling['image_name']}")
+        players.append(row)
+    if image_name and not replaced:
+        return None, (
+            "メドレーの対象曲を特定できません"
+            f"（image_name={image_name!r}）")
+    return players, None
+
+
+def _card_content(discord_info, card_type, player_count):
+    """カードメッセージの本文（メドレーは投稿者メンション付き）。"""
+    if card_type == "medley":
+        author_id = discord_info.get("author_id")
+        if author_id:
+            return f"<@{author_id}> の {player_count}曲メドレースコア"
+    return ""
+
+
+def _sync_payload_card(discord_info, payload, tokens=None):
+    """payload でカードを再生成して差し替える。(成功か, 理由, トークン)。
+
+    rate_mode・送信ボタン状態・付帯情報は card-state から維持する。
+    """
+    message_id = discord_info.get("message_id")
+    state = load_card_state(message_id) or {}
+    rate_mode = state.get("rate_mode") \
+        if state.get("rate_mode") in ("100", "101") else "100"
+    payload = {**payload, "rate_mode": rate_mode}
     png = render_card_png(payload)
     if not png:
-        return False, "card render failed"
-    ok, status = edit_message_card(
+        return False, "card render failed", None
+    content = _card_content(
+        discord_info, payload.get("type"), len(payload.get("players") or []))
+    if payload.get("type") == "medley" and not content:
+        # 投稿者が分からない旧記録は現在の本文を保つ
+        ok, _status, fetched = get_message_content(
+            discord_info.get("channel_id"), message_id, tokens=tokens)
+        if ok:
+            content = fetched
+    ok, status, used = _edit_message_card(
         discord_info.get("channel_id"), message_id, png, rate_mode,
+        content=content,
         components=result_components(rate_mode, state),
+        tokens=tokens,
     )
     if ok:
         save_card_state(message_id, payload,
                         channel_id=discord_info.get("channel_id"))
+    return ok, status, used
+
+
+def sync_card_message(discord_info, counts, song_title, difficulty,
+                      tokens=None):
+    """1人カードを再生成して差し替える。rate_mode は状態から維持する。"""
+    state = load_card_state(discord_info.get("message_id")) or {}
+    rate_mode = state.get("rate_mode") \
+        if state.get("rate_mode") in ("100", "101") else "100"
+    payload = card_payload(counts, song_title, difficulty, rate_mode)
+    ok, status, _used = _sync_payload_card(discord_info, payload,
+                                           tokens=tokens)
     return ok, status
 
 
-def get_message_content(channel_id, message_id, token=None):
+def sync_card_state_edit(message_id, song_title, players_in,
+                         image_name=None, medley_index=None):
+    """card-state だけがあるエントリの編集を Discord へ反映する。
+
+    dashboard 用。players_in はラベル形式の行（difficulty＋判定数）。
+    single / team は全行、medley は該当曲（medley_index か
+    image_names 上の image_name の位置）だけを差し替える。
+    戻り値: "ok" / "failed: ..." / "skipped: ..."
+    """
+    state = load_card_state(message_id)
+    if not state:
+        return f"failed: card-state が見つかりません（{message_id}）"
+    channel_id = state.get("channel_id")
+    if not channel_id:
+        return "failed: card-state に channel_id が記録されていません"
+    card_type = state.get("type") or "single"
+    if card_type not in ("single", "team", "medley"):
+        return f"failed: 未対応のカード種別です（{card_type}）"
+    discord_info = {
+        "channel_id": channel_id,
+        "message_id": str(message_id),
+        "author_id": state.get("author_id"),
+        "bot": state.get("bot"),
+        "format": f"{card_type}-card",
+    }
+    base_players = _state_players(state)
+    label = {"song_title": song_title, "players": players_in}
+    if card_type == "medley":
+        index = medley_index
+        image_names = state.get("image_names") or []
+        if index is None and image_name in image_names:
+            index = image_names.index(image_name)
+        if not isinstance(index, int) or not (0 <= index < len(base_players)):
+            return "failed: メドレーの対象曲を特定できません"
+        rows = _label_players(label, [base_players[index]], "medley")
+        if not rows:
+            return "failed: 差し替える曲データがありません"
+        players = list(base_players)
+        players[index] = rows[0]
+    else:
+        players = _label_players(label, base_players, card_type)
+        if not players:
+            return "failed: プレイヤーデータがありません"
+    payload = {"type": card_type, "players": players}
+    ok, status, _used = _sync_payload_card(
+        discord_info, payload, tokens=_resolve_tokens(discord_info))
+    return "ok" if ok else f"failed: {status}"
+
+
+def get_message_content(channel_id, message_id, token=None, tokens=None):
     """メッセージ本文を取得する。(成功か, 理由, 本文) を返す。
 
     掃除スクリプトが、本文（メドレーのメンション等）を保ったまま
     カードを差し替えたり、メッセージ削除済み（404）を判定したりする用。
+    トークン未指定時は本体→mini の順に試す（片方のbotが参加していない
+    チャンネルでは 403/404 になるため、全候補で失敗して初めて失敗）。
     """
-    if not (token or TOKEN):
+    candidates = _candidate_tokens(token, tokens)
+    if not candidates:
         return False, "skipped", ""
-    status, resp = _api_request(
-        "GET", f"/channels/{channel_id}/messages/{message_id}", token=token)
-    if status == 200 and isinstance(resp, dict):
-        return True, "ok", resp.get("content") or ""
-    return False, (f"HTTP {status}: {resp}" if status else str(resp)), ""
+    last = "skipped"
+    for candidate in candidates:
+        status, resp = _api_request(
+            "GET", f"/channels/{channel_id}/messages/{message_id}",
+            token=candidate)
+        if status == 200 and isinstance(resp, dict):
+            return True, "ok", resp.get("content") or ""
+        last = f"HTTP {status}: {resp}" if status else str(resp)
+        if status not in (403, 404):
+            break
+    return False, last, ""
 
 
-def remove_message_components(channel_id, message_id):
+def remove_message_components(channel_id, message_id, token=None,
+                              tokens=None):
     """ボタンを除去する（本文・添付には触らない）。
 
     成功で (True, 'ok')、それ以外は (False, 理由)。
+    bot-mini 投稿でも効くよう、トークン未指定時は候補を順に試す。
     """
-    if not TOKEN:
+    candidates = _candidate_tokens(token, tokens)
+    if not candidates:
         return False, "skipped"
-    status, resp = _api_request(
-        "PATCH",
-        f"/channels/{channel_id}/messages/{message_id}",
-        {"components": []},
-    )
-    if status == 200:
-        return True, "ok"
-    return False, f"HTTP {status}: {resp}" if status else str(resp)
+    last = "skipped"
+    for candidate in candidates:
+        status, resp = _api_request(
+            "PATCH",
+            f"/channels/{channel_id}/messages/{message_id}",
+            {"components": []},
+            token=candidate,
+        )
+        if status == 200:
+            return True, "ok"
+        last = f"HTTP {status}: {resp}" if status else str(resp)
+        if status != 403:
+            break
+    return False, last
+
 
 def parse_emoji(value):
     """絵文字指定を REST API の "name:id" 形式に正規化する。
@@ -547,21 +1117,35 @@ def desired_reactions(prediction, label, discord_info):
     return score_emojis(score) if score is not None else None
 
 
-def sync_reactions(channel_id, message_id, desired):
+def sync_reactions(channel_id, message_id, desired, token=None,
+                   tokens=None):
     """元の投稿の bot リアクションを desired の並びに合わせる。
 
     現在付いている bot のリアクションのうち、bot が付け得る絵文字
     （ocr_score / ocr_error_api / 数字絵文字）だけを外してから付け直す。
     ユーザーが付けたリアクションや無関係な絵文字には触らない。
     成功で (True, 'ok')、それ以外は (False, 理由)。
+    リアクションは付けたbot名義でしか外せないため、投稿したbotの
+    トークン（token / tokens の先頭候補）を使う。
     """
-    if not TOKEN:
+    candidates = _candidate_tokens(token, tokens)
+    if not candidates:
         return False, "skipped"
-    status, resp = _api_request(
-        "GET", f"/channels/{channel_id}/messages/{message_id}"
-    )
-    if status != 200 or not isinstance(resp, dict):
-        return False, f"HTTP {status}: {resp}" if status else str(resp)
+    chosen = None
+    resp = None
+    last = "skipped"
+    for candidate in candidates:
+        status, body = _api_request(
+            "GET", f"/channels/{channel_id}/messages/{message_id}",
+            token=candidate)
+        if status == 200 and isinstance(body, dict):
+            chosen, resp = candidate, body
+            break
+        last = f"HTTP {status}: {body}" if status else str(body)
+        if status not in (403, 404):
+            break
+    if chosen is None:
+        return False, last
 
     known_ids = _known_emoji_ids()
     current = []
@@ -586,6 +1170,7 @@ def sync_reactions(channel_id, message_id, desired):
             method,
             f"/channels/{channel_id}/messages/{message_id}"
             f"/reactions/{encoded}/@me",
+            token=chosen,
         )
         # DELETE は既に外れている場合も含め 204、PUT も 204 が正常
         if status not in (200, 204):
@@ -593,95 +1178,156 @@ def sync_reactions(channel_id, message_id, desired):
     return True, "ok"
 
 
-def sync_message(prediction, label):
+
+SYNC_FORMATS = (
+    "single", "single-embed", "single-card", "failed",
+    "team-card", "team-embed", "medley-card", "medley-embed",
+)
+
+
+def _embed_content(discord_info, fmt, player_count):
+    """Embed メッセージの本文（bot の投稿時と同じ）。"""
+    if fmt == "medley-embed":
+        mention = _card_content(discord_info, "medley", player_count)
+        if mention:
+            return f"{mention}\n{RESULT_FORMULA_CONTENT}"
+    return RESULT_FORMULA_CONTENT
+
+
+def sync_message(prediction, label, image_name=None):
     """label があればその内容で、無ければ元の予測の表示でメッセージを編集する。
 
-    original_message_id があれば元の投稿のリアクションも同期する。
-    リアクション同期の失敗で本文編集の成功を失敗扱いにはしない。
-    戻り値: "ok" / "skipped" / "failed: ..."（リアクション側の結果は
-    "; reactions ..." として付け足す場合がある）
+    image_name はメドレーで対象曲を特定するのに使う（labeling-app が
+    編集対象の画像名を渡す）。original_message_id があれば元の投稿の
+    リアクションも同期する（1人・failed のみ。team/medley は現行範囲
+    として触らない）。リアクション同期の失敗で本文編集の成功を失敗
+    扱いにはしない。
+    戻り値: "ok" / "skipped"（理由付きは "skipped: ..."）/
+    "failed: ..."（リアクション側の結果は "; reactions ..." として
+    付け足す場合がある）
     """
     if not isinstance(prediction, dict):
-        return "skipped"
+        return "skipped: 予測データがありません"
     d = prediction.get("discord")
-    if not isinstance(d, dict) or d.get("format") not in (
-        "single",
-        "single-embed",
-        "single-card",
-        "failed",
-    ):
-        return "skipped"
+    if not isinstance(d, dict) or not d.get("format"):
+        return "skipped: Discordメッセージ情報が記録されていません"
     fmt = d.get("format")
-    if label is not None:
-        # 旧形式ラベルも読めるよう正規化する（複数人は判定合計から
-        # 逆引き、できなければ null。level は捨てる）
-        normalized = label_format.normalize_label(
-            label, label_format.default_total_notes_map())
-        rows = normalized.get("players") or []
-        if not rows:
-            return "skipped"
-        row0 = rows[0]
-        if fmt in ("single-card", "failed"):
-            # 画像カードをラベル内容で再生成して差し替える
-            # （failed 形式はこのとき初めてカード化される）
-            ok, status = sync_card_message(
-                d, row0, normalized.get("song_title"),
-                row0.get("difficulty"),
-            )
-        else:
-            ok, status = edit_message(
-                d.get("channel_id"),
-                d.get("message_id"),
-                RESULT_FORMULA_CONTENT,
-                [render_single_embed(
-                    row0,
-                    normalized.get("song_title"),
-                    row0.get("difficulty"),
-                )],
-            )
-    elif fmt == "failed":
+    if fmt == "released":
+        # 掃除スクリプトでメッセージIDを手放し済み
+        return "skipped"
+    if fmt not in SYNC_FORMATS:
+        return f"skipped: 未対応の形式です（{fmt}）"
+    if not d.get("channel_id") or not d.get("message_id"):
+        return "skipped: DiscordメッセージIDが記録されていません"
+    if not _tokens():
+        return "skipped: DISCORD_TOKEN が未設定です"
+
+    tokens = _resolve_tokens(d)
+    state = load_card_state(d.get("message_id")) or {}
+    state_players = _state_players(state) if state.get("players") else []
+    prediction_players = _prediction_players(prediction)
+    # 名前・切り抜き・切断フラグの引き継ぎ元は card-state を優先し、
+    # 欠けている項目は予測で補う
+    base_players = []
+    for i in range(max(len(state_players), len(prediction_players))):
+        merged = {}
+        if i < len(prediction_players):
+            merged.update(prediction_players[i])
+        if i < len(state_players):
+            for key, value in state_players[i].items():
+                if value is not None:
+                    merged[key] = value
+        base_players.append(merged)
+
+    ok, status, used_token = False, "skipped", None
+    if fmt == "failed" and label is None:
         # ラベルを消したら、失敗メッセージの元の文面に戻す
         # （カード化されていた場合も含め、添付・Embed・ボタンを外す）
-        ok, status = edit_message(
+        ok, status, used_token = _edit_message(
             d.get("channel_id"),
             d.get("message_id"),
             d.get("original_content") or "OCR処理に失敗しました。",
             embeds=[],
             components=[],
             attachments=[],
+            tokens=tokens,
         )
-    elif fmt == "single-card":
-        rows = prediction.get("results") or []
-        if not rows:
-            return "skipped"
-        r0 = rows[0]
-        ok, status = sync_card_message(
-            d, r0, r0.get("song_title"), r0.get("song_difficulty"),
-        )
+    elif fmt.startswith("medley"):
+        players, error = _medley_players(d, prediction, label, image_name)
+        if players is None:
+            return f"failed: {error}"
+        if fmt == "medley-card":
+            ok, status, used_token = _sync_payload_card(
+                d, {"type": "medley", "players": players}, tokens=tokens)
+        else:
+            content = _embed_content(d, fmt, len(players))
+            if not d.get("author_id"):
+                got, _st, fetched = get_message_content(
+                    d.get("channel_id"), d.get("message_id"),
+                    tokens=tokens)
+                if got and fetched:
+                    content = fetched
+            ok, status, used_token = _edit_message(
+                d.get("channel_id"), d.get("message_id"), content,
+                embeds=[render_medley_embed(players)], tokens=tokens)
+    elif fmt.startswith("team"):
+        if label is not None:
+            players = _label_players(label, base_players, "team")
+        else:
+            players = prediction_players
+        if not players:
+            return "failed: プレイヤーデータがありません"
+        if fmt == "team-card":
+            ok, status, used_token = _sync_payload_card(
+                d, {"type": "team", "players": players}, tokens=tokens)
+        else:
+            ok, status, used_token = _edit_message(
+                d.get("channel_id"), d.get("message_id"),
+                RESULT_FORMULA_CONTENT,
+                embeds=[render_team_embed(players)], tokens=tokens)
     else:
-        rows = prediction.get("results") or []
-        if not rows:
-            return "skipped"
-        r0 = rows[0]
-        ok, status = edit_message(
-            d.get("channel_id"),
-            d.get("message_id"),
-            RESULT_FORMULA_CONTENT,
-            [render_single_embed(
-                r0,
-                r0.get("song_title"),
-                r0.get("song_difficulty"),
-            )],
-        )
+        # single / single-embed / single-card / failed（ラベルあり）
+        if label is not None:
+            players = _label_players(label, base_players, "team")
+        else:
+            players = prediction_players
+        if not players:
+            return "failed: プレイヤーデータがありません"
+        if fmt in ("single-card", "failed"):
+            card_type = "team" if len(players) > 1 else "single"
+            if card_type == "single":
+                players = [
+                    {k: v for k, v in players[0].items()
+                     if k not in ("name", "name_image_base64")}]
+            ok, status, used_token = _sync_payload_card(
+                d, {"type": card_type, "players": players}, tokens=tokens)
+        elif len(players) > 1:
+            ok, status, used_token = _edit_message(
+                d.get("channel_id"), d.get("message_id"),
+                RESULT_FORMULA_CONTENT,
+                embeds=[render_team_embed(players)], tokens=tokens)
+        else:
+            row0 = players[0]
+            ok, status, used_token = _edit_message(
+                d.get("channel_id"), d.get("message_id"),
+                RESULT_FORMULA_CONTENT,
+                embeds=[render_single_embed(
+                    row0, row0.get("song_title"),
+                    row0.get("song_difficulty"))],
+                tokens=tokens)
     result = "ok" if ok else f"failed: {status}"
 
+    # リアクション同期は1人・failed のみ（team/medley は現行範囲）
     original_id = d.get("original_message_id")
-    if original_id:
+    if original_id and fmt in ("single", "single-embed", "single-card",
+                               "failed"):
         desired = desired_reactions(prediction, label, d)
         if desired is not None:
+            reaction_tokens = (
+                [used_token] if used_token else tokens)
             r_ok, r_status = sync_reactions(
-                d.get("channel_id"), original_id, desired
-            )
+                d.get("channel_id"), original_id, desired,
+                tokens=reaction_tokens)
             if not r_ok:
                 result += f"; reactions failed: {r_status}"
     return result
