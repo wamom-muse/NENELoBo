@@ -22,6 +22,7 @@ import {
   buildCardPayload,
   fetchResultCard,
   handleRateToggleInteraction,
+  ocrApiKeyHeaders,
   resultComponents,
   saveCardState,
   sekaiSendButtonRow,
@@ -381,7 +382,11 @@ async function processImageAttachment({
       method: 'POST',
       body: form,
       // 優先キュー用。bot 本体（高優先）より後回しにされる
-      headers: { ...form.getHeaders(), 'X-Nenelobo-Source': 'bot-mini' },
+      headers: {
+        ...form.getHeaders(),
+        'X-Nenelobo-Source': 'bot-mini',
+        ...ocrApiKeyHeaders(),
+      },
       signal: ocrAc.signal,
     });
     clearTimeout(ocrTimeout);
@@ -610,7 +615,10 @@ async function handlePing(interaction) {
   await interaction.deferReply();
   const healthzUrl = OCR_API_URL.replace(/\/ocr\/?$/, '/healthz');
   const backends = await Promise.all([
-    checkBackend('リザルト計算（OCR）', healthzUrl, { fetchImpl: fetch }),
+    checkBackend('リザルト計算（OCR）', healthzUrl, {
+      fetchImpl: fetch,
+      headers: ocrApiKeyHeaders(),
+    }),
     checkBackend('ダッシュボード', `${dashboardInternalUrl()}/healthz`, { fetchImpl: fetch }),
   ]);
   const lines = formatPingLines({ gatewayMs: client.ws.ping, backends });
