@@ -11,23 +11,28 @@ import re
 import cv2
 
 
-def name_crop_rect(perfect_pos, miss_pos):
+def name_crop_rect(perfect_pos, miss_pos, image_size=(1800, 1080)):
     """名前切り抜き矩形 (x1, y1, x2, y2) を返す。
 
-    1800x1080 正規化画像で実測（5人マルチ）:
-    PERFECT ラベル上端 y≈575、MISS 下端 y≈835（base≈260）に対して
-    名前は y≈465-495。スコア（y≈405-450）と難易度バッジ（y≈515-550）を
-    避け、名前だけが入る帯を base 比例で切り取る。x は判定ラベル領域
-    （x_perfect - 0.1*base から幅 1.3*base）と揃えるとカード幅にほぼ一致する。
+    1800x1080 正規化画像で実測（5人マルチ、iPad 2388x1668 実例2件）:
+    名前 y≈465-495、難易度バッジ y≈512-548、スコア下端 y≈448。
+    PERFECT テキスト上端は tesseract の bbox 次第で y≈575-588 と
+    揺れるため、帯は PERFECT 上端から画像高さ比例のオフセット
+    （-0.115H 〜 -0.072H）で決める。以前の base_length
+    （PERFECT上端〜MISS下端）比例は、bbox がテキスト実寸になると
+    base が約260→約224に縮んで帯全体が下へずれ、名前上部が切れて
+    バッジが入っていた（ペンタトニック実例）。
+    x はカード幅（画像幅の約0.172倍）を PERFECT ラベル左端基準で取る。
     """
     x_perfect, y_perfect = perfect_pos[0], perfect_pos[1]
     base_length = (miss_pos[1] + miss_pos[3]) - y_perfect
     if base_length <= 0:
         return None
-    x1 = max(0, x_perfect - int(base_length * 0.1))
-    x2 = x1 + int(base_length * 1.3)
-    y1 = max(0, y_perfect - int(base_length * 0.48))
-    y2 = max(y1 + 1, y_perfect - int(base_length * 0.26))
+    width, height = image_size
+    x1 = max(0, x_perfect - int(width * 0.012))
+    x2 = x1 + int(width * 0.172)
+    y1 = max(0, y_perfect - int(height * 0.115))
+    y2 = max(y1 + 1, y_perfect - int(height * 0.072))
     return x1, y1, x2, y2
 
 
@@ -61,7 +66,9 @@ def extract_player_name(img, perfect_pos, miss_pos, reader):
     reader は EasyOCR Reader か、それを返す callable。
     失敗しても例外を投げず None を返す（判定認識を壊さないため）。
     """
-    rect = name_crop_rect(perfect_pos, miss_pos)
+    rect = name_crop_rect(
+        perfect_pos, miss_pos,
+        image_size=(img.shape[1], img.shape[0]))
     if rect is None:
         return None, None
     x1, y1, x2, y2 = rect
