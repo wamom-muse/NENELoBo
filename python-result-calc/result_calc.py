@@ -31,10 +31,13 @@ from count_correction import (
 from difficulty_resolve import load_total_notes_map, resolve_difficulties
 from api_guard import (
     API_VERSION,
+    RateLimitExceeded,
+    authenticate,
     debug_allowed,
+    default_registry,
     image_too_large,
-    is_authorized,
     max_upload_bytes,
+    priority_for,
 )
 from jacket_crop import detect_jacket_crop
 from name_extract import extract_player_name
@@ -97,16 +100,19 @@ OCR_GATE = PriorityGate(
 )
 
 
-def _ocr_priority():
-    """呼び出し元ヘッダから優先度を決める。bot 由来だけ高優先。
-
-    ヘッダは自己申告なので、認証なしで /ocr を外部公開すると誰でも
-    bot を名乗れてしまう。公開URL（nenelobo-calc）経由でも使われる
-    ため、OCR_API_KEY を設定して認証を有効化するのが前提
-    （docs/api.md）。キー保有者同士では依然として自己申告。
-    """
-    source = request.headers.get("X-Nenelobo-Source", "").strip().lower()
-    return "high" if source == "bot" else "low"
+def _rate_limited_response(exc):
+    """ユーザーキーのレート制限超過（429）。"""
+    resp = jsonify({
+        "error": "rate_limited",
+        "code": exc.code,
+        "api_version": API_VERSION,
+        "message": "レート制限に達しました。しばらくしてから"
+                   "再度お試しください。",
+        "retry_after": exc.retry_after,
+    })
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(exc.retry_after)
+    return resp
 
 for _ in range(3):
     try:
@@ -1010,7 +1016,8 @@ def healthz():
 
 @app.route("/ocr", methods=["POST"])
 def ocr_endpoint():
-    if not is_authorized(request.headers):
+    auth = authenticate(request.headers)
+    if not auth.authorized:
         return _error("API key required or invalid", 401, "unauthorized")
 
     if "image" not in request.files:
@@ -1062,11 +1069,19 @@ def ocr_endpoint():
     # 満たさない場合は無視して通常レスポンスを返す。
     debug_param = request.args.get("debug", request.form.get("debug", "0"))
     debug = str(debug_param).lower() in ("1") and debug_allowed(
-        request.headers)
+        request.headers, auth=auth)
     # ここから先が重い処理。優先キューを通して同時実行数を絞る。
     # 検証（認証・MIME・サイズ・デコード）はキューに入る前に済ませてある。
+    # ユーザーキーはキー別レート制限（同時1・最小間隔・1日上限）を
+    # ここで予約し、優先度は常に低（ヘッダー詐称で上げられない）。
+    reservation = None
+    if auth.is_user:
+        try:
+            reservation = default_registry().reserve(auth.key_id)
+        except RateLimitExceeded as exc:
+            return _rate_limited_response(exc)
     try:
-        with OCR_GATE.acquire(_ocr_priority()):
+        with OCR_GATE.acquire(priority_for(auth, request.headers)):
             return _ocr_process(img, debug)
     except QueueFull:
         resp = jsonify({
@@ -1078,6 +1093,8 @@ def ocr_endpoint():
         })
         resp.status_code = 429
         resp.headers["Retry-After"] = "30"
+        if reservation is not None:
+            reservation.rollback()
         return resp
     except QueueTimeout:
         resp = jsonify({
@@ -1089,7 +1106,12 @@ def ocr_endpoint():
         })
         resp.status_code = 503
         resp.headers["Retry-After"] = "30"
+        if reservation is not None:
+            reservation.rollback()
         return resp
+    finally:
+        if reservation is not None:
+            reservation.release()
 
 
 def _ocr_process(img, debug):
@@ -1591,9 +1613,11 @@ def render_card_endpoint():
     """リザルト認識結果の画像カードを描画して PNG を返す。
 
     bot / bot-mini が表示用に叩く。payload 形式は card_render.py 参照。
-    不正な payload は 400。認証は /ocr と同じ（OCR_API_KEY 設定時のみ）。
+    不正な payload は 400。認証は /ocr と同じ（運用者キー／ユーザーキー）。
+    レート制限は重い /ocr のみに掛け、描画は認証だけ通す
+    （単体 bot-mini が OCR 直後に描画を呼ぶため）。
     """
-    if not is_authorized(request.headers):
+    if not authenticate(request.headers).authorized:
         return _error("API key required or invalid", 401, "unauthorized")
 
     from card_render import render_card
