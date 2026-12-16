@@ -41,8 +41,11 @@ GHCR にはコミット sha タグのイメージも残っている。戻した�
 
 - labeling-app（:53750）は認証なし。LAN の外へ公開しないこと。
 - dashboard（:53751）は Discord ログイン必須の公開用サービス。
-  compose では localhost バインドのみにしてあり、公開は Cloudflare Tunnel
-  （nenelobo.wamom.f5.si → http://localhost:53751）経由だけにする。
+  compose では既定で localhost バインドのみにしてあり、公開は Cloudflare
+  Tunnel 経由だけにする。cloudflared がコンテナで動く環境では Tunnel
+  コンテナから localhost に届かないため、`.env` の `DASHBOARD_BIND` に
+  ホストの LAN IP を設定し、Tunnel の宛先も `http://<LAN IP>:53751` に
+  する。その場合は LAN に開くので、ufw で LAN 内からのみ許可すること。
 
 ## ダッシュボード（リザルト確認・SEKAI rec連携）の初回設定
 
@@ -51,8 +54,20 @@ GHCR にはコミット sha タグのイメージも残っている。戻した�
 2. サーバーの `.env` に追記する（テンプレートは `[.env].txt` の末尾）:
    `DASHBOARD_DISCORD_CLIENT_SECRET`、`DASHBOARD_SESSION_SECRET`（ランダムな長い文字列）、
    `DASHBOARD_TOKEN_ENCRYPTION_KEY`（Fernet 鍵。未設定だと連携トークン登録が無効になる）。
-3. Cloudflare Tunnel に公開ホスト名 `nenelobo.wamom.f5.si` →
-   `http://localhost:53751` を追加する。
+   鍵は venv 無しで openssl だけで生成できる
+   （Fernet 鍵は32バイト乱数の URL-safe Base64）:
+
+   ```bash
+   printf 'DASHBOARD_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
+   printf 'DASHBOARD_TOKEN_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_')" >> .env
+   ```
+
+   cloudflared がコンテナで動く環境では、あわせて `DASHBOARD_BIND` に
+   ホストの LAN IP を設定する（未設定なら 127.0.0.1 バインド）。
+   LAN に開くので ufw で LAN 内からのみ許可すること。
+3. Cloudflare Tunnel に公開ホスト名 `nenelobo.wamom.f5.si` を追加する。
+   宛先は `DASHBOARD_BIND` 未設定なら `http://localhost:53751`、
+   LAN IP を設定した場合は `http://<LAN IP>:53751`。
 4. CI のビルド完了を待ってから反映する:
 
 ```bash
