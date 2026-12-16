@@ -10,8 +10,11 @@
 
 このスクリプトは、カード状態を分類し、候補チャンネルの履歴を遡って
 状態のメッセージIDと一致する投稿（確定マッチ）を特定する。状態に無い
-自bot投稿でカードらしいものは「候補（推定）」として一覧表示するだけで、
-自動編集はしない。--execute でも編集するのは確定マッチ分だけ。
+自bot投稿でカードらしいものは「候補」として、返信参照先の元投稿と
+教師データ（.ocr.json の recognized_at）から厳密一致で復元できるかを
+判定する。--execute は確定マッチ分、--execute-candidates は厳密一致で
+復元できた候補分だけを再描画する（両方指定も可）。曖昧な候補は
+「復元不可」として理由を表示し、編集対象にしない。
 
 候補チャンネルは .ocr.json の discord.channel_id 集合、--channel 指定、
 環境変数 OLD_CARD_CHANNEL_IDS（カンマ区切り）の和集合。トークンは
@@ -22,8 +25,10 @@ mini のトークンで編集する）。
 既定は dry-run（調査と一覧のみ。ファイル変更も編集もしない）。
 
 使い方（labeling-app コンテナ内）:
-    python scan_old_cards.py            # dry-run（履歴スキャン＋一覧）
+    python scan_old_cards.py            # dry-run（履歴スキャン＋復元判定）
     python scan_old_cards.py --execute  # 確定マッチ分だけ再描画
+    python scan_old_cards.py --execute-candidates
+                                        # 復元できた候補分だけ再描画
 """
 import argparse
 import json
@@ -271,6 +276,255 @@ def classify(states, history_messages, bot_user_ids):
     return confirmed, candidates, converted, unmatched
 
 
+def _parse_datetime(value):
+    """ISO8601 文字列を aware datetime にする。読めなければ None。"""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def load_training_records(images_dir):
+    """教師データ（.ocr.json＋任意のラベル）を recognized_at 付きで読む。
+
+    recognized_at が読めないものは時刻窓で照合できないため除く。
+    """
+    records = []
+    images_dir = Path(images_dir)
+    if not images_dir.is_dir():
+        return records
+    for ocr_path in sorted(images_dir.glob("*.ocr.json")):
+        name = ocr_path.name[: -len(".ocr.json")]
+        try:
+            prediction = _load_json(ocr_path)
+        except Exception:
+            continue
+        if not isinstance(prediction, dict):
+            continue
+        recognized_at = _parse_datetime(prediction.get("recognized_at"))
+        if recognized_at is None:
+            continue
+        label = None
+        label_path = images_dir / (name + ".json")
+        if label_path.exists():
+            try:
+                loaded = _load_json(label_path)
+                label = loaded if isinstance(loaded, dict) else None
+            except Exception:
+                label = None
+        records.append({
+            "name": name,
+            "prediction": prediction,
+            "label": label,
+            "recognized_at": recognized_at,
+        })
+    records.sort(key=lambda r: (r["recognized_at"], r["name"]))
+    return records
+
+
+_PLAYER_FIELDS = (
+    "name", "song_title", "song_difficulty", "song_level",
+    "perfect", "great", "good", "bad", "miss", "score",
+)
+
+
+def _effective_players(record):
+    """レコードから描画用プレイヤー dict のリストを作る。
+
+    ラベルがあればラベル優先。使えるデータが無ければ None。
+    返り値: (players, source) / None
+    """
+    label = record.get("label")
+    if label is not None:
+        rows = label.get("players")
+        if not isinstance(rows, list) or not rows \
+                or not all(isinstance(r, dict) for r in rows):
+            return None
+        players = []
+        for row in rows:
+            player = {
+                "song_title": label.get("song_title"),
+                "song_difficulty": label.get("difficulty"),
+                "song_level": label.get("level"),
+            }
+            for key in ("perfect", "great", "good", "bad", "miss"):
+                player[key] = discord_edit._count(row, key)
+            score = discord_edit.score_from_counts(player)
+            if score is not None:
+                player["score"] = score
+            players.append(player)
+        return players, "label"
+    rows = record["prediction"].get("results")
+    if not isinstance(rows, list) or not rows \
+            or not all(isinstance(r, dict) for r in rows):
+        return None
+    players = []
+    for row in rows:
+        if row.get("error"):
+            continue
+        players.append({k: row[k] for k in _PLAYER_FIELDS if k in row})
+    if not players:
+        return None
+    return players, "prediction"
+
+
+def reconstruct_candidate(message, original, records):
+    """候補メッセージを教師データから厳密一致で復元する。
+
+    original: 返信参照先の元投稿 dict（取得できなければ None）。
+    records: load_training_records の結果。
+    返り値: (復元dict or None, 復元不可の理由 or None)
+    復元dict: kind / payload / records（一致した教師データ）/ sources
+    """
+    if not isinstance(original, dict):
+        return None, "元投稿を取得できない"
+    attachment_count = len(_image_attachments(original))
+    if attachment_count == 0:
+        return None, "元投稿に画像添付が無い"
+    start = _parse_datetime(original.get("timestamp"))
+    end_base = _parse_datetime(message.get("timestamp"))
+    if start is None or end_base is None:
+        return None, "投稿時刻を読めない"
+    end = end_base + timedelta(seconds=60)
+    matches = [r for r in records if start <= r["recognized_at"] <= end]
+
+    if attachment_count == 1:
+        if len(matches) != 1:
+            return None, (f"時刻窓内の教師データが{len(matches)}件"
+                          "（チーム復元にはちょうど1件必要）")
+        effective = _effective_players(matches[0])
+        if effective is None:
+            return None, "一致した教師データに使える判定データが無い"
+        players, source = effective
+        if len(players) < 2:
+            return None, (f"プレイヤーが{len(players)}人"
+                          "（チーム復元には2人以上必要）")
+        kind = "team"
+        sources = [source]
+    else:
+        if len(matches) != attachment_count:
+            return None, (f"時刻窓内の教師データが{len(matches)}件"
+                          f"（メドレー復元には添付{attachment_count}枚と"
+                          "同数必要）")
+        players = []
+        sources = []
+        for record in matches:
+            effective = _effective_players(record)
+            if effective is None:
+                return None, (f"{record['name']} に使える判定データが無い")
+            rows, source = effective
+            if len(rows) != 1:
+                return None, (f"{record['name']} のプレイヤーが"
+                              f"{len(rows)}人（メドレー復元には各1人必要）")
+            players.append(rows[0])
+            sources.append(source)
+        kind = "medley"
+
+    if kind == "team":
+        for i, player in enumerate(players):
+            if not player.get("name"):
+                player["name"] = f"Player_{i + 1}"
+    payload = {"type": kind, "rate_mode": "100", "players": players}
+    return {
+        "kind": kind,
+        "payload": payload,
+        "records": matches,
+        "sources": sources,
+    }, None
+
+
+def _ordered_tokens(message, tokens_by_user_id):
+    """投稿者botのトークンを優先した並びを返す。"""
+    author_id = str((message.get("author") or {}).get("id") or "")
+    ordered = []
+    if author_id in tokens_by_user_id:
+        ordered.append(tokens_by_user_id[author_id])
+    for token in tokens_by_user_id.values():
+        if token not in ordered:
+            ordered.append(token)
+    return ordered
+
+
+def fetch_original_message(message, history_by_id, tokens_by_user_id):
+    """候補の返信参照先（元投稿）を取得する。失敗時は None。"""
+    reference = message.get("message_reference") or {}
+    reference_id = reference.get("message_id")
+    if not reference_id:
+        return None
+    if str(reference_id) in history_by_id:
+        return history_by_id[str(reference_id)]
+    channel_id = reference.get("channel_id") or message.get("channel_id")
+    if not channel_id:
+        return None
+    for token in _ordered_tokens(message, tokens_by_user_id):
+        status, resp = discord_edit._api_request(
+            "GET", f"/channels/{channel_id}/messages/{reference_id}",
+            token=token)
+        if status == 200 and isinstance(resp, dict):
+            resp.setdefault("channel_id", channel_id)
+            return resp
+    return None
+
+
+def _player_summary(player):
+    counts = " - ".join(
+        str(discord_edit._count(player, key))
+        for key in ("perfect", "great", "good", "bad", "miss"))
+    title = player.get("song_title") or "曲名不明"
+    difficulty = player.get("song_difficulty") or "難易度不明"
+    level = player.get("song_level")
+    level_text = f" Lv.{level}" if level not in (None, "") else ""
+    return f"{title} {difficulty}{level_text} [{counts}]"
+
+
+def _save_state_file(state_dir, message_id, payload, channel_id,
+                     created_at=None):
+    """カード状態ファイルを新規保存する（候補復元用）。"""
+    state = dict(payload)
+    state["channel_id"] = str(channel_id)
+    state["created_at"] = created_at or datetime.now(JST).isoformat(
+        timespec="seconds")
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with open(state_dir / f"{message_id}.json", "w",
+              encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False, indent=2)
+
+
+def _redraw_candidate(message, reconstruction, state_dir,
+                      tokens_by_user_id):
+    """復元できた候補1件を再描画して差し替え、状態を保存する。"""
+    channel_id = message.get("channel_id")
+    message_id = str(message.get("id"))
+    ordered_tokens = _ordered_tokens(message, tokens_by_user_id)
+    if not ordered_tokens:
+        return False, "トークンが無い"
+    payload = reconstruction["payload"]
+    png = discord_edit.render_card_png(payload)
+    if not png:
+        return False, "card render failed"
+    last_status = "編集できなかった"
+    for token in ordered_tokens:
+        ok, status = discord_edit.edit_message_card(
+            channel_id, message_id, png, "100",
+            content=message.get("content") or "", token=token)
+        if ok:
+            try:
+                _save_state_file(
+                    state_dir, message_id, payload, channel_id,
+                    created_at=message.get("timestamp"))
+            except Exception as e:
+                return False, f"状態保存失敗: {e}"
+            return True, "ok"
+        last_status = status
+    return False, last_status
+
+
 def _write_back_channel(entry):
     """特定できた channel_id を状態ファイルへ書き戻す。"""
     state = dict(entry["state"])
@@ -325,17 +579,23 @@ def _redraw(entry, tokens_by_user_id):
     return False, last_status
 
 
-def run(images_dir, state_dir=None, execute=False, extra_channels=(),
+def run(images_dir, state_dir=None, execute=False,
+        execute_candidates=False, extra_channels=(),
         max_pages=3, limit=None, interval=1.0, env=None,
         sleep=time.sleep, out=print):
-    """調査（＋--execute で確定マッチの再描画）を実行し集計を返す。"""
+    """調査と再描画を実行し集計を返す。
+
+    execute: 確定マッチ分を再描画。execute_candidates: 厳密一致で
+    復元できた候補分を再描画。どちらも無ければ dry-run。
+    limit は確定マッチ／候補それぞれへの上限。
+    """
     env = os.environ if env is None else env
     if state_dir is None:
         state_dir = discord_edit.CARD_STATE_DIR
     states, unreadable = load_states(state_dir)
     channels = collect_candidate_channels(images_dir, extra_channels, env)
 
-    mode = "実行" if execute else "dry-run"
+    mode = "実行" if (execute or execute_candidates) else "dry-run"
     out(f"== 過去カード遡り調査（{mode}） ==")
     kind_counts = Counter(s["kind"] for s in states)
     with_channel = sum(1 for s in states if s["channel_id"])
@@ -400,8 +660,28 @@ def run(images_dir, state_dir=None, execute=False, extra_channels=(),
     for entry in unmatched:
         out(f"  {entry['message_id']}  kind={entry['kind']}  "
             f"作成={entry['created_at']}")
-    out(f"候補（推定・自動編集しない）: {len(candidates)} 件")
-    for message in candidates:
+    # 候補は元投稿と教師データから厳密一致で復元できるか判定する
+    records = load_training_records(images_dir)
+    history_by_id = {
+        str(m["id"]): m for m in history
+        if isinstance(m, dict) and m.get("id")
+    }
+    candidate_results = []  # (message, reconstruction or None, reason)
+    for i, message in enumerate(candidates):
+        if i and interval > 0:
+            sleep(interval)
+        try:
+            original = fetch_original_message(
+                message, history_by_id, tokens_by_user_id)
+            reconstruction, reason = reconstruct_candidate(
+                message, original, records)
+        except Exception as e:  # 1件の失敗で全体を止めない
+            reconstruction, reason = None, f"{type(e).__name__}: {e}"
+        candidate_results.append((message, reconstruction, reason))
+    reconstructable = [r for r in candidate_results if r[1] is not None]
+    out(f"候補（状態に無い旧カード）: {len(candidates)} 件"
+        f"（うち厳密一致で復元可能: {len(reconstructable)} 件）")
+    for message, reconstruction, reason in candidate_results:
         atts = _image_attachments(message)
         dims = ", ".join(
             f"{a.get('width')}x{a.get('height')}" for a in atts) or "添付なし"
@@ -411,12 +691,26 @@ def run(images_dir, state_dir=None, execute=False, extra_channels=(),
             f"日時={message.get('timestamp')}  添付={dims}  "
             f"embed={len(message.get('embeds') or [])}  "
             f"参照先={reference}")
+        if reconstruction is None:
+            out(f"    復元不可: {reason}")
+        else:
+            names = ", ".join(r["name"] for r in reconstruction["records"])
+            sources = "/".join(
+                "ラベル" if s == "label" else "予測"
+                for s in reconstruction["sources"])
+            out(f"    復元: kind={reconstruction['kind']}  "
+                f"教師データ={names}（{sources}）")
+            for player in reconstruction["payload"]["players"]:
+                out(f"      {_player_summary(player)}")
 
     stats = {
         "states": len(states),
         "confirmed": len(confirmed),
         "channel_recovered": recovered,
         "candidates": len(candidates),
+        "candidates_reconstructed": len(reconstructable),
+        "candidates_unreconstructable":
+            len(candidates) - len(reconstructable),
         "converted": converted,
         "unmatched": len(unmatched),
         "channel_errors": channel_errors,
@@ -424,56 +718,92 @@ def run(images_dir, state_dir=None, execute=False, extra_channels=(),
         "succeeded": 0,
         "failed": 0,
         "failures": [],
+        "candidate_attempted": 0,
+        "candidate_succeeded": 0,
+        "candidate_failed": 0,
+        "candidate_failures": [],
     }
-    if not execute:
+    if not execute and not execute_candidates:
         out("dry-run のため編集もファイル変更もしていません。"
-            "確定マッチ分を再描画するには --execute を付けてください。")
+            "確定マッチ分は --execute、復元できた候補分は "
+            "--execute-candidates を付けてください。")
         return stats
 
-    targets = confirmed[:limit] if limit is not None else confirmed
-    if limit is not None and len(targets) < len(confirmed):
-        out(f"--limit で {len(targets)} 件に制限して実行します")
-    for i, entry in enumerate(targets):
-        if i and interval > 0:
-            sleep(interval)
-        stats["attempted"] += 1
-        try:
-            ok, status = _redraw(entry, tokens_by_user_id)
-        except Exception as e:  # 1件の失敗で全体を止めない
-            ok, status = False, f"{type(e).__name__}: {e}"
-        # channel_id が特定できた事実自体は、編集成否によらず記録する
-        # （次回以降の掃除・再描画で使えるため）。
-        try:
-            _write_back_channel(entry)
-        except Exception as e:
-            out(f"警告: {entry['message_id']}: "
-                f"channel_id書き戻し失敗: {e}")
-        if not ok:
-            stats["failed"] += 1
-            stats["failures"].append((entry["message_id"], status))
-            out(f"失敗: {entry['message_id']}: {status}")
-            continue
-        stats["succeeded"] += 1
-        out(f"再描画完了: {entry['message_id']}  kind={entry['kind']}")
-    out(f"結果: 成功 {stats['succeeded']} 件 / 失敗 {stats['failed']} 件"
-        f"（候補 {len(candidates)} 件は編集していません）")
+    if execute:
+        targets = confirmed[:limit] if limit is not None else confirmed
+        if limit is not None and len(targets) < len(confirmed):
+            out(f"--limit で確定マッチを {len(targets)} 件に制限します")
+        for i, entry in enumerate(targets):
+            if i and interval > 0:
+                sleep(interval)
+            stats["attempted"] += 1
+            try:
+                ok, status = _redraw(entry, tokens_by_user_id)
+            except Exception as e:  # 1件の失敗で全体を止めない
+                ok, status = False, f"{type(e).__name__}: {e}"
+            # channel_id が特定できた事実自体は、編集成否によらず記録する
+            # （次回以降の掃除・再描画で使えるため）。
+            try:
+                _write_back_channel(entry)
+            except Exception as e:
+                out(f"警告: {entry['message_id']}: "
+                    f"channel_id書き戻し失敗: {e}")
+            if not ok:
+                stats["failed"] += 1
+                stats["failures"].append((entry["message_id"], status))
+                out(f"失敗: {entry['message_id']}: {status}")
+                continue
+            stats["succeeded"] += 1
+            out(f"再描画完了: {entry['message_id']}  kind={entry['kind']}")
+        out(f"確定マッチ結果: 成功 {stats['succeeded']} 件 / "
+            f"失敗 {stats['failed']} 件")
+
+    if execute_candidates:
+        targets = reconstructable[:limit] \
+            if limit is not None else reconstructable
+        if limit is not None and len(targets) < len(reconstructable):
+            out(f"--limit で候補を {len(targets)} 件に制限します")
+        for i, (message, reconstruction, _reason) in enumerate(targets):
+            if i and interval > 0:
+                sleep(interval)
+            stats["candidate_attempted"] += 1
+            try:
+                ok, status = _redraw_candidate(
+                    message, reconstruction, state_dir, tokens_by_user_id)
+            except Exception as e:  # 1件の失敗で全体を止めない
+                ok, status = False, f"{type(e).__name__}: {e}"
+            if not ok:
+                stats["candidate_failed"] += 1
+                stats["candidate_failures"].append(
+                    (str(message.get("id")), status))
+                out(f"候補の再描画失敗: {message.get('id')}: {status}")
+                continue
+            stats["candidate_succeeded"] += 1
+            out(f"候補の再描画完了: {message.get('id')}  "
+                f"kind={reconstruction['kind']}")
+        out(f"候補結果: 成功 {stats['candidate_succeeded']} 件 / "
+            f"失敗 {stats['candidate_failed']} 件"
+            f"（復元不可 {stats['candidates_unreconstructable']} 件は"
+            "編集していません）")
     return stats
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="過去カードメッセージを遡って調査し、確定マッチ分だけ"
-                    "再描画する（既定は dry-run）")
+        description="過去カードメッセージを遡って調査し、確定マッチ分と"
+                    "厳密一致で復元できた候補分を再描画する"
+                    "（既定は dry-run）")
     parser.add_argument("--execute", action="store_true",
-                        help="確定マッチ分を実際に再描画する"
-                             "（付けないと dry-run）")
+                        help="確定マッチ分を実際に再描画する")
+    parser.add_argument("--execute-candidates", action="store_true",
+                        help="厳密一致で復元できた候補分を実際に再描画する")
     parser.add_argument("--channel", action="append", default=[],
                         help="候補チャンネルID（複数指定可）")
     parser.add_argument("--max-pages", type=int, default=3,
                         help="チャンネルごとの履歴取得ページ数"
                              "（1ページ100件、既定3）")
     parser.add_argument("--limit", type=int, default=None,
-                        help="--execute で再描画する上限件数")
+                        help="再描画する上限件数（確定マッチ／候補それぞれ）")
     parser.add_argument("--interval", type=float, default=1.0,
                         help="API呼び出し間隔（秒、既定1）")
     parser.add_argument("--dir", default=str(DEFAULT_DIR),
@@ -485,12 +815,13 @@ def main(argv=None):
         args.dir,
         state_dir=args.state_dir,
         execute=args.execute,
+        execute_candidates=args.execute_candidates,
         extra_channels=args.channel,
         max_pages=args.max_pages,
         limit=args.limit,
         interval=args.interval,
     )
-    return 1 if stats["failed"] else 0
+    return 1 if stats["failed"] or stats["candidate_failed"] else 0
 
 
 if __name__ == "__main__":

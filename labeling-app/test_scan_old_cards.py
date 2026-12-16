@@ -123,6 +123,66 @@ class ScanOldCardsTest(unittest.TestCase):
                         encoding="utf-8")
         return path
 
+    def write_ocr(self, name, recognized_at, results, label=None):
+        (self.dir / f"{name}.ocr.json").write_text(json.dumps({
+            "recognized_at": recognized_at,
+            "results": results,
+        }, ensure_ascii=False), encoding="utf-8")
+        if label is not None:
+            (self.dir / f"{name}.json").write_text(
+                json.dumps(label, ensure_ascii=False), encoding="utf-8")
+
+    @staticmethod
+    def player(perfect=1000, title="曲A", difficulty="MASTER", level=30):
+        return {
+            "song_title": title,
+            "song_difficulty": difficulty,
+            "song_level": level,
+            "perfect": perfect, "great": 10, "good": 2,
+            "bad": 1, "miss": 3,
+            "score": perfect * 3 + 22,
+        }
+
+    def setup_team_candidate(self, label=None):
+        # 元投稿（1枚）→ チーム候補カード。教師データは窓内に1件・2人
+        original = message(
+            "orig-team", author="someone", reference=None,
+            attachments=[{"filename": "result.jpg",
+                          "content_type": "image/jpeg",
+                          "width": 1179, "height": 2556}])
+        original["timestamp"] = "2026-12-16T00:01:00+09:00"
+        candidate = message(
+            "old-team", reference="orig-team",
+            attachments=card_attachment(920, 880))
+        candidate["timestamp"] = "2026-12-16T00:01:50+09:00"
+        self.history["ch1"] = [candidate, original]
+        self.write_ocr(
+            "team.webp", "2026-12-16T00:01:30+09:00",
+            [self.player(1000), self.player(900)], label=label)
+
+    def setup_medley_candidate(self):
+        # 元投稿（2枚）→ メドレー候補カード。教師データは窓内に2件・各1人
+        original = message(
+            "orig-medley", author="someone", reference=None,
+            attachments=[
+                {"filename": "a.jpg", "content_type": "image/jpeg",
+                 "width": 1179, "height": 2556},
+                {"filename": "b.jpg", "content_type": "image/jpeg",
+                 "width": 1179, "height": 2556},
+            ])
+        original["timestamp"] = "2026-12-16T00:03:00+09:00"
+        candidate = message(
+            "old-medley", reference="orig-medley",
+            attachments=card_attachment(920, 708),
+            content="<@123> の 2曲メドレースコア")
+        candidate["timestamp"] = "2026-12-16T00:03:50+09:00"
+        self.history["ch1"] = [candidate, original]
+        # recognized_at 順（ファイル名順とは逆）に並ぶことを確認する
+        self.write_ocr("z-first.webp", "2026-12-16T00:03:20+09:00",
+                       [self.player(1000, title="1曲目")])
+        self.write_ocr("a-second.webp", "2026-12-16T00:03:40+09:00",
+                       [self.player(800, title="2曲目")])
+
     def run_scan(self, **kwargs):
         kwargs.setdefault("env", self.env)
         kwargs.setdefault("interval", 0)
@@ -217,6 +277,89 @@ class ScanOldCardsTest(unittest.TestCase):
             self.dir, extra_channels=["ch9"],
             env={"OLD_CARD_CHANNEL_IDS": "ch7, ch8"})
         self.assertEqual(channels, {"ch1", "ch7", "ch8", "ch9"})
+
+    def test_dry_run_reconstructs_team_candidate(self):
+        self.setup_team_candidate()
+        stats = self.run_scan()
+        self.assertEqual(stats["candidates"], 1)
+        self.assertEqual(stats["candidates_reconstructed"], 1)
+        self.assertEqual(stats["candidates_unreconstructable"], 0)
+        # dry-run では編集も描画も状態保存もしない
+        self.assertEqual(self.edit_calls, [])
+        self.assertEqual(self.render_calls, [])
+        self.assertFalse((self.state_dir / "old-team.json").exists())
+        output = "\n".join(self.lines)
+        self.assertIn("復元: kind=team", output)
+        self.assertIn("team.webp", output)
+        self.assertIn("曲A MASTER Lv.30", output)
+
+    def test_dry_run_reconstructs_medley_candidate(self):
+        self.setup_medley_candidate()
+        stats = self.run_scan()
+        self.assertEqual(stats["candidates_reconstructed"], 1)
+        output = "\n".join(self.lines)
+        self.assertIn("復元: kind=medley", output)
+        # recognized_at 順に並ぶ（z-first が先）
+        self.assertLess(output.index("1曲目"), output.index("2曲目"))
+
+    def test_label_takes_priority_over_prediction(self):
+        label = {
+            "song_title": "ラベル曲",
+            "difficulty": "APPEND",
+            "level": "31",
+            "players": [
+                {"perfect": 1111, "great": 1, "good": 0,
+                 "bad": 0, "miss": 0},
+                {"perfect": 999, "great": 2, "good": 1,
+                 "bad": 0, "miss": 1},
+            ],
+        }
+        self.setup_team_candidate(label=label)
+        stats = self.run_scan(execute_candidates=True)
+        self.assertEqual(stats["candidate_succeeded"], 1)
+        payload = self.render_calls[0]
+        self.assertEqual(payload["type"], "team")
+        self.assertEqual(payload["players"][0]["song_title"], "ラベル曲")
+        self.assertEqual(payload["players"][0]["perfect"], 1111)
+        self.assertEqual(payload["players"][0]["name"], "Player_1")
+
+    def test_ambiguous_candidate_is_unreconstructable(self):
+        self.setup_team_candidate()
+        # 窓内にもう1件あると、どちらか決められないので復元不可
+        self.write_ocr("other.webp", "2026-12-16T00:01:40+09:00",
+                       [self.player(500), self.player(400)])
+        stats = self.run_scan(execute_candidates=True)
+        self.assertEqual(stats["candidates_reconstructed"], 0)
+        self.assertEqual(stats["candidates_unreconstructable"], 1)
+        self.assertEqual(stats["candidate_attempted"], 0)
+        self.assertEqual(self.edit_calls, [])
+        self.assertIn("復元不可", "\n".join(self.lines))
+
+    def test_execute_candidates_redraws_and_saves_state(self):
+        self.setup_medley_candidate()
+        # 確定マッチも置き、--execute-candidates では触らないことを見る
+        self.write_state("medley1", type="medley", channel_id="ch2")
+        stats = self.run_scan(execute_candidates=True)
+        self.assertEqual(stats["candidate_succeeded"], 1)
+        self.assertEqual(stats["candidate_failed"], 0)
+        self.assertEqual([c["message_id"] for c in self.edit_calls],
+                         ["old-medley"])
+        self.assertEqual(self.edit_calls[0]["rate_mode"], "100")
+        self.assertEqual(self.edit_calls[0]["content"],
+                         "<@123> の 2曲メドレースコア")
+        payload = self.render_calls[0]
+        self.assertEqual(payload["type"], "medley")
+        self.assertEqual(
+            [p["song_title"] for p in payload["players"]],
+            ["1曲目", "2曲目"])
+        state = json.loads(
+            (self.state_dir / "old-medley.json").read_text(
+                encoding="utf-8"))
+        self.assertEqual(state["type"], "medley")
+        self.assertEqual(state["channel_id"], "ch1")
+        self.assertEqual(state["rate_mode"], "100")
+        self.assertEqual(state["created_at"],
+                         "2026-12-16T00:03:50+09:00")
 
     def test_no_token_still_classifies_states(self):
         self.write_state("medley1", type="medley", channel_id="ch2")
