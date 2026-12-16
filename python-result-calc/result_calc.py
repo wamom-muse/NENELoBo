@@ -23,6 +23,11 @@ from rapidfuzz.distance import Levenshtein
 from difficulty_resolve import (
     derive_difficulty_by_total_notes as _derive_difficulty_by_total_notes,
 )
+from count_correction import (
+    choose_counts,
+    merge_label_positions,
+    pair_label_positions,
+)
 from difficulty_resolve import load_total_notes_map, resolve_difficulties
 from jacket_crop import detect_jacket_crop
 from name_extract import extract_player_name
@@ -483,6 +488,33 @@ def blackout_positions(image, positions):
     return image
 
 
+def detect_label_positions_easyocr(image):
+    """EasyOCR で PERFECT / MISS ラベル位置を検出する補完用。
+
+    切断プレイヤーのラベルは薄表示で tesseract が落とすことがある。
+    マルチで領域が5人分に満たないときだけ呼び、欠けた列を補う。
+    上部の ALL PERFECT / FULL COMBO バナーを拾わないよう、
+    ラベル帯（y が高さの45〜85%）だけを切り出して対象にする。
+    戻り値: (perfect_positions, miss_positions)
+    """
+    perfect_positions = []
+    miss_positions = []
+    # ラベル帯だけ切り出して読む（全画面 OCR は重いため）
+    y0 = int(image.shape[0] * 0.45)
+    y1 = int(image.shape[0] * 0.85)
+    for bbox, text, _conf in reader.readtext(image[y0:y1]):
+        up = text.upper().strip()
+        xs = [p[0] for p in bbox]
+        ys = [p[1] + y0 for p in bbox]
+        x, y = int(min(xs)), int(min(ys))
+        pos = (x, y, int(max(xs)) - x, int(max(ys)) - y)
+        if up == "PERFECT":
+            perfect_positions.append(pos)
+        elif up == "MISS":
+            miss_positions.append(pos)
+    return perfect_positions, miss_positions
+
+
 def extract_score_with_easyocr(image):
     results = reader.readtext(image, detail=0)
     numbers = [re.sub(r"\D", "", text) for text in results]
@@ -546,6 +578,13 @@ def extract_counts_candidates(right_half):
         (cv2.cvtColor(_unsharp(right_half), cv2.COLOR_BGR2GRAY), 5),
         (_wiener_deblur(gray), 5),  # ぼけ補正
     ]
+    # 判定数字は薄いゼロ＋明るい実数字の4桁表示。二値化の閾値を振ると
+    # 薄いゼロが落ちて実数字だけ読める候補（0021->21）と、ゼロまで
+    # 残る候補（0021）の両方が得られる。総ノーツ数一致で選別する前提。
+    for threshold in (150, 190, 220):
+        _, binary = cv2.threshold(
+            gray, threshold, 255, cv2.THRESH_BINARY_INV)
+        recipes.append((binary, 3))
     candidates = {}
     for image, median_ksize in recipes:
         try:
@@ -596,7 +635,19 @@ def extract_counts_lenient(right_half, title=None):
     選別する。読めなければ None を返す。
     """
     try:
-        selected = select_counts(extract_counts_candidates(right_half), title)
+        candidates = extract_counts_candidates(right_half)
+        if title:
+            totals = set(load_total_notes_map().get(title, {}).values())
+            chosen = choose_counts(
+                [(values, confidence, "lenient", None)
+                 for values, confidence in candidates],
+                totals,
+            )
+            if chosen is not None:
+                values, description = chosen
+                logging.info(f"[lenient] 判定カウント選別: {description} {values}")
+                return values
+        selected = select_counts(candidates, title)
         return selected[0] if selected else None
     except Exception as e:
         logging.warning(f"[lenient] フォールバック読み取りで例外: {e}")
@@ -1033,9 +1084,31 @@ def ocr_endpoint():
             break
         processed_img = blackout_positions(processed_img, perfect_positions)
         processed_img = blackout_positions(processed_img, miss_positions)
+    # マルチなのに5人分に満たない場合、切断プレイヤーの薄いラベルを
+    # tesseract が落とした可能性があるため EasyOCR で補完する
+    # （切断者がカードから消えるのを防ぐ）
+    label_pairs = pair_label_positions(
+        all_perfect_positions, all_miss_positions)
+    if 2 <= len(label_pairs) < 5:
+        try:
+            extra_perfect, extra_miss = detect_label_positions_easyocr(img)
+            merged_perfect = merge_label_positions(
+                all_perfect_positions, extra_perfect)
+            merged_miss = merge_label_positions(
+                all_miss_positions, extra_miss)
+            supplemented = pair_label_positions(merged_perfect, merged_miss)
+            if len(supplemented) > len(label_pairs):
+                logging.info(
+                    f"ラベル領域を EasyOCR で補完: "
+                    f"{len(label_pairs)} -> {len(supplemented)}")
+                all_perfect_positions = merged_perfect
+                all_miss_positions = merged_miss
+                label_pairs = supplemented
+        except Exception as e:
+            logging.warning(f"ラベル領域の補完に失敗: {e}")
     # 名前切り抜きに PERFECT/MISS の位置が要るので、領域と対で保持する
     region_entries = []
-    for perfect_pos, miss_pos in zip(all_perfect_positions, all_miss_positions):
+    for perfect_pos, miss_pos in label_pairs:
         x_perfect, y_perfect, _, _ = perfect_pos
         _, y_miss, _, h_miss = miss_pos
         base_length = (y_miss + h_miss) - y_perfect
@@ -1091,6 +1164,17 @@ def ocr_endpoint():
         debug_pre_b64 = None
         # ループ外で ocr_text_list を初期化して未定義参照を防ぐ
         ocr_text_list = []
+        # 曲名が特定できていれば総ノーツ数集合で候補を選別できる。
+        # 最初の候補の合計が一致しない場合は、誤読（0021->911 等）の
+        # 可能性があるため前処理を変えて候補を集め続ける。
+        totals = set()
+        if song_title:
+            totals = set(
+                load_total_notes_map().get(song_title, {}).values())
+        candidates = []
+        saw_all_zero = False
+        zero_token_count = 0
+        nonzero_token_seen = False
 
         for attempt, chosen in enumerate(saved_params):
             threshold = chosen["threshold"]
@@ -1111,71 +1195,112 @@ def ocr_endpoint():
             )
             ocr_text_list = extract_score_with_easyocr(preprocessed_right)
 
+            # 切断判定用: 最後の試行だけでなく全試行の数字を見る
+            # （最後の前処理で数字が消えると切断行が落ちていた）
+            numbers = []
+            for text in ocr_text_list:
+                digits = re.sub(r"\D", "", str(text))
+                if digits:
+                    numbers.append(int(digits))
+            if len(numbers) >= 5 and all(v == 0 for v in numbers[:5]):
+                saw_all_zero = True
+            zero_token_count += sum(1 for v in numbers if v == 0)
+            if any(v != 0 for v in numbers):
+                nonzero_token_seen = True
+
             if len(ocr_text_list) >= 5:
                 try:
-                    perfect_val = int(ocr_text_list[0])
-                    great_val = int(ocr_text_list[1])
-                    good_val = int(ocr_text_list[2])
-                    bad_val = int(ocr_text_list[3])
-                    miss_val = int(ocr_text_list[4])
-
-                    if perfect_val == 0 or (
-                        perfect_val > 0 and great_val >= perfect_val * 1.5
-                    ):
-                        continue
-
-                    score_raw = (
-                        perfect_val * 3
-                        + great_val * 2
-                        + good_val * 1
-                        + bad_val * 0
-                        + miss_val * 0
-                    )
-                    score = math.floor(score_raw)
-                    ocr_success = True
-
-                    if debug:
-                        _, crop_buf = cv2.imencode(".png", right_half)
-                        debug_crop_b64 = base64.b64encode(crop_buf.tobytes()).decode(
-                            "utf-8"
-                        )
-                        _, pre_buf = cv2.imencode(".png", preprocessed_right)
-                        debug_pre_b64 = base64.b64encode(pre_buf.tobytes()).decode(
-                            "utf-8"
-                        )
-                        debug_params = {
-                            "threshold": threshold,
-                            "blur_ksize": blur_ksize,
-                            "contrast": round(contrast, 3),
-                            "resize_ratio": round(resize_ratio, 3),
-                            "gaussian_blur": gaussian_blur_ksize,
-                            "use_clahe": use_clahe,
-                        }
-
-                    all_player_scores.append(
-                        {
-                            # 難易度は読み取り後にプレイヤーごとに確定
-                            "song_difficulty": None,
-                            "song_title": song_title,
-                            "player": player_number,
-                            "perfect": perfect_val,
-                            "great": great_val,
-                            "good": good_val,
-                            "bad": bad_val,
-                            "miss": miss_val,
-                            "score": score,
-                            **name_fields,
-                        }
-                    )
-                    summary_lines.append(
-                        f"Player_{player_number}: 状態=正常 \n-# PERFECT={perfect_val}, GREAT={great_val}, GOOD={good_val}, BAD={bad_val}, MISS={miss_val}, スコア={score}"
-                    )
-                    break
-                except Exception as e:
+                    values = [int(ocr_text_list[i]) for i in range(5)]
+                except (TypeError, ValueError) as e:
                     logging.warning(
                         f"[Player_{player_number}] OCR試行中に例外が発生（attempt={attempt}）: {e}"
                     )
                     continue
+                if values[0] == 0 or values[1] >= values[0] * 1.5:
+                    continue
+                candidates.append((
+                    values,
+                    0.5 - attempt * 0.01,
+                    f"fixed[{attempt}]",
+                    list(ocr_text_list[:5]),
+                ))
+                if debug and debug_crop_b64 is None:
+                    _, crop_buf = cv2.imencode(".png", right_half)
+                    debug_crop_b64 = base64.b64encode(
+                        crop_buf.tobytes()).decode("utf-8")
+                    _, pre_buf = cv2.imencode(".png", preprocessed_right)
+                    debug_pre_b64 = base64.b64encode(
+                        pre_buf.tobytes()).decode("utf-8")
+                    debug_params = {
+                        "threshold": threshold,
+                        "blur_ksize": blur_ksize,
+                        "contrast": round(contrast, 3),
+                        "resize_ratio": round(resize_ratio, 3),
+                        "gaussian_blur": gaussian_blur_ksize,
+                        "use_clahe": use_clahe,
+                    }
+                if not totals or sum(values) in totals:
+                    # 曲名不明なら従来通り最初の候補、一致すれば確定
+                    break
+                if len({tuple(c[0]) for c in candidates}) >= 3:
+                    # 候補が3種集まったら lenient 候補との選別に進む
+                    # （全前処理を回すと OCR 時間が膨らむため）
+                    break
+
+        chosen_values = None
+        chosen_description = None
+        counts_corrected = False
+        if candidates and totals and sum(candidates[0][0]) not in totals:
+            # 合計が総ノーツ数に合わない: 候補読み取り（lenient）も
+            # 集めて、一致候補・残差補正で選別する
+            try:
+                for values, confidence in extract_counts_candidates(
+                        right_half):
+                    candidates.append(
+                        (values, confidence, "lenient", None))
+            except Exception as e:
+                logging.warning(
+                    f"[Player_{player_number}] 候補読み取りで例外: {e}")
+            chosen = choose_counts(candidates, totals)
+            if chosen is not None:
+                chosen_values, chosen_description = chosen
+                counts_corrected = chosen_description.startswith("残差補正")
+                logging.info(
+                    f"Player_{player_number}: 判定カウント選別 "
+                    f"{chosen_description} {chosen_values} "
+                    f"(候補: {[(c[0], c[2]) for c in candidates]})"
+                )
+        if chosen_values is None and candidates:
+            # 一致も補正もできなければ従来通り最初の候補を採用する
+            # （難易度不明のまま残し、ラベル修正に委ねる）
+            chosen_values = candidates[0][0]
+            chosen_description = f"最初の候補 ({candidates[0][2]})"
+
+        if chosen_values is not None:
+            perfect_val, great_val, good_val, bad_val, miss_val = \
+                chosen_values
+            score = math.floor(
+                perfect_val * 3 + great_val * 2 + good_val * 1)
+            ocr_success = True
+            entry = {
+                # 難易度は読み取り後にプレイヤーごとに確定
+                "song_difficulty": None,
+                "song_title": song_title,
+                "player": player_number,
+                "perfect": perfect_val,
+                "great": great_val,
+                "good": good_val,
+                "bad": bad_val,
+                "miss": miss_val,
+                "score": score,
+                **name_fields,
+            }
+            if counts_corrected:
+                entry["counts_corrected"] = True
+            all_player_scores.append(entry)
+            summary_lines.append(
+                f"Player_{player_number}: 状態=正常 \n-# PERFECT={perfect_val}, GREAT={great_val}, GOOD={good_val}, BAD={bad_val}, MISS={miss_val}, スコア={score}"
+            )
 
         if not ocr_success:
             # 最終フォールバック（低画質・ぼけ向け: 候補読み取り＋総ノーツ数選別）
@@ -1210,14 +1335,15 @@ def ocr_endpoint():
 
         if not ocr_success and is_multi:
             # 切断プレイヤーは判定が全て0で表示される。PERFECT=0 は通常経路で
-            # 棄却されるため、数字が5つ読めて全て0なら切断行として残す
-            # （名前・切り抜きも付くので行特定に使える。送信は総ノーツ数
-            # 検証で弾かれる）。
-            zero_counts = []
-            for text in ocr_text_list[:5]:
-                digits = re.sub(r"\D", "", str(text))
-                zero_counts.append(int(digits) if digits else None)
-            if len(zero_counts) == 5 and all(v == 0 for v in zero_counts):
+            # 棄却されるため、全試行のどこかで数字5つ全て0が読めた場合と、
+            # 非ゼロの数字が一切読めずゼロだけが複数読めた場合に切断行と
+            # して残す（最後の試行だけ見ると前処理次第で数字が消えて
+            # 切断者がカードから消えていた）。
+            # 名前・切り抜きも付くので行特定に使える。送信は総ノーツ数
+            # 検証で弾かれる。
+            if saw_all_zero or (
+                not nonzero_token_seen and zero_token_count >= 5
+            ):
                 ocr_success = True
                 all_player_scores.append(
                     {
