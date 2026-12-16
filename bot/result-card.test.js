@@ -157,3 +157,13 @@ test('カード状態の送信ボタン情報は再保存でも引き継がれ�
   assert.equal(loaded.sekai_sent, true);
   assert.equal(loaded.author_id, '55555');
 });
+
+test('buildCardPayload は名前と切り抜きを保持する', () => {
+  const payload = buildCardPayload('team', [
+    { ...player, name: 'わもむ?', name_image_base64: 'aGVsbG8=' },
+    { ...player, disconnected: true },
+  ]);
+  assert.equal(payload.players[0].name, 'わもむ?');
+  assert.equal(payload.players[0].name_image_base64, 'aGVsbG8=');
+  assert.equal(payload.players[1].disconnected, true);
+});
