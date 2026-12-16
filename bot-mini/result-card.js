@@ -123,6 +123,42 @@ export function rateToggleButton(rateMode = '100') {
   );
 }
 
+/** 「プロセカレートへ送信」ボタンの custom_id（sekai-send.js が処理する）。 */
+export const SEKAI_SEND_CUSTOM_ID = 'sekai-send';
+
+/**
+ * プロセカレートへ送信ボタン。投稿者が SEKAI rec トークン登録済みの
+ * ときだけ付ける。送信済み（saved:true）後は無効化して「送信済み」にする。
+ */
+export function sekaiSendButton(sent = false) {
+  return new ButtonBuilder()
+    .setCustomId(SEKAI_SEND_CUSTOM_ID)
+    .setLabel(sent ? '送信済み' : 'プロセカレートへ送信')
+    .setStyle(sent ? ButtonStyle.Secondary : ButtonStyle.Primary)
+    .setDisabled(Boolean(sent));
+}
+
+/** 送信ボタンだけの行（Embed フォールバック表示用）。 */
+export function sekaiSendButtonRow(sent = false) {
+  return [new ActionRowBuilder().addComponents(sekaiSendButton(sent))];
+}
+
+/**
+ * リザルトメッセージのボタン行（101%切替＋任意で送信ボタン）。
+ * options: { sendButton: 送信ボタンを付けるか, sent: 送信済みか }
+ */
+export function resultComponents(rateMode = '100', options = {}) {
+  const next = rateMode === '101' ? '100' : '101';
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`result-card-rate:${next}`)
+      .setLabel(`最大${next}%で見る`)
+      .setStyle(ButtonStyle.Secondary),
+  );
+  if (options.sendButton) row.addComponents(sekaiSendButton(options.sent));
+  return [row];
+}
+
 /** custom_id から切替先 rate_mode を取り出す。対象外なら null。 */
 export function parseRateToggleCustomId(customId) {
   const m = /^result-card-rate:(100|101)$/.exec(String(customId || ''));
@@ -139,12 +175,16 @@ export function cardStateDir() {
 
 // ダッシュボードが投稿者帰属・一覧表示に使う付帯情報。
 // 切替ボタンでの再保存でも消えないよう引き継ぐ。
+// sekai_send_button / sekai_sent は送信ボタンの付け直し用
+// （labeling-app のカード再生成でも引き継ぐ）。
 const CARD_STATE_META_FIELDS = [
   'author_id',
   'posted_at',
   'original_message_id',
   'guild_id',
   'image_names',
+  'sekai_send_button',
+  'sekai_sent',
 ];
 
 export async function saveCardState(messageId, payload, channelId = null, meta = null) {
@@ -211,7 +251,10 @@ export async function handleRateToggleInteraction(interaction, ocrApiUrl) {
     files: [card],
     attachments: [],
     embeds: [],
-    components: [rateToggleButton(nextMode)],
+    components: resultComponents(nextMode, {
+      sendButton: Boolean(payload.sekai_send_button),
+      sent: Boolean(payload.sekai_sent),
+    }),
   });
   await saveCardState(interaction.message.id, nextPayload);
   return true;
