@@ -11,6 +11,34 @@
 両方にあるもの（.ocr.json の discord.message_id がカード状態と一致）は
 画像側を正として1件にまとめ、カード状態だけのものはカードから展開する。
 メドレーは曲単位のエントリに展開する。
+
+難易度はプレイヤーごと（マルチでは人によって違う）。曲名は共通。
+レベルは認識・保存せず、曲名×難易度からマスターデータ
+（musics.json / musicDifficulties.json）で引いて表示用に付けるだけ。
+引けない場合は level=None（レベル無し表示・楽曲Lv行なし送信）。
+
+エントリモデル:
+  {song_title, players: [{name, difficulty|None, level（マスター由来・
+   表示/API用のみ）, perfect...miss, name_image_base64, disconnected}], ...}
+エントリ直下の difficulty / level は持たない。メドレーは曲ごとの
+エントリで players[0].difficulty を持つ。
+
+旧形式の互換読み取り:
+- 旧ラベル {song_title, difficulty, level, players:[判定数のみ]}:
+  1人ならトップ難易度をそのプレイヤーへ。複数人なら配らず、
+  判定合計が総ノーツ数と一意に一致する人だけ逆引きで埋め、残りは None。
+- 旧予測（results[] に song_level が入る。マルチでは難易度が全員に
+  コピーされている）: 判定合計から個別に逆引きを試み、一意に決まれば
+  それを採用する。決まらない場合（総ノーツ数に一致なし／複数難易度で
+  同数／マスターに曲が無い）は予測値を残す。コピー値が投稿者本人の
+  難易度である可能性があり、合計が合わない行は送信時の総ノーツ数
+  検証で止まるため、None にして全員に手入力を強いるより安全側に倒せる。
+  ただし切断・全0の行は None。
+- 旧card-state（players[] に song_level が入る）: song_level は捨て、
+  team は旧予測と同じく個別逆引きを試みる。single / medley は
+  その行の song_difficulty をそのまま使う。
+- 新形式（song_level が無い予測／card-state、difficulty キーを持つ
+  ラベル行）は値をそのまま信頼する（None は None のまま）。
 """
 import json
 from datetime import datetime, timedelta, timezone
@@ -18,6 +46,7 @@ from pathlib import Path
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 COUNT_KEYS = ("perfect", "great", "good", "bad", "miss")
+DIFFICULTIES = ("EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND")
 EXPIRY_DAYS = 30
 
 
@@ -41,9 +70,22 @@ def _int_or_none(v):
         return None
 
 
+def normalize_difficulty(value):
+    """難易度文字列を正規化する。不明・不正値は None。"""
+    if not isinstance(value, str):
+        return None
+    difficulty = value.strip().upper()
+    return difficulty if difficulty in DIFFICULTIES else None
+
+
 def normalize_player(raw, default_name=None):
     raw = raw if isinstance(raw, dict) else {}
     player = {"name": raw.get("name") or default_name}
+    # 新ラベル形式の行は difficulty キーを持つ。予測／card-state の
+    # song_difficulty は呼び出し側で旧形式互換を判断してから入れる。
+    player["difficulty"] = normalize_difficulty(raw.get("difficulty"))
+    # level はマスター由来の表示用。attach_levels で後から付ける。
+    player["level"] = None
     for key in COUNT_KEYS:
         player[key] = _int_or_none(raw.get(key))
     # マルチの名前切り抜き（PNG base64）。記号名はOCRが崩れるため
@@ -52,6 +94,103 @@ def normalize_player(raw, default_name=None):
     player["name_image_base64"] = image if isinstance(image, str) and image else None
     player["disconnected"] = bool(raw.get("disconnected"))
     return player
+
+
+def player_total(player):
+    """判定合計。全判定が整数でなければ None。"""
+    values = [player.get(key) for key in COUNT_KEYS]
+    if not all(isinstance(v, int) for v in values):
+        return None
+    return sum(values)
+
+
+def infer_difficulty(song_title, player, song_table):
+    """判定合計＝総ノーツ数で難易度を一意に逆引きする。
+
+    一意に決まらなければ None（一致なし・複数難易度で総ノーツ数同数・
+    マスターに曲が無い・切断・全0・判定欠け）。
+    """
+    if not song_title or not song_table or player.get("disconnected"):
+        return None
+    total = player_total(player)
+    if not total:
+        return None
+    candidates = [
+        difficulty for difficulty in DIFFICULTIES
+        if (song_table.get((song_title, difficulty)) or {}).get(
+            "total_notes") == total
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def attach_levels(entry, song_table):
+    """players[] にマスター由来の level を付ける（表示/API用のみ）。
+
+    曲名×難易度で引けなければ None。保存はしない。
+    """
+    song_table = song_table or {}
+    for player in entry.get("players") or []:
+        info = song_table.get(
+            (entry.get("song_title"), player.get("difficulty"))) or {}
+        player["level"] = info.get("level")
+    return entry
+
+
+def _resolve_legacy_multi_difficulties(song_title, players, predicted,
+                                       song_table):
+    """旧予測／旧card-state（team）の難易度をプレイヤーごとに決める。
+
+    旧形式は1つの難易度が全員にコピーされているため鵜呑みにせず、
+    判定合計から個別逆引きを試みる。一意に決まらなければ予測値を残す
+    （理由はモジュール docstring 参照）。切断・全0は None。
+    """
+    for player, predicted_difficulty in zip(players, predicted):
+        if player.get("disconnected") or player_total(player) == 0:
+            player["difficulty"] = None
+            continue
+        player["difficulty"] = (
+            infer_difficulty(song_title, player, song_table)
+            or predicted_difficulty
+        )
+
+
+def apply_corrected(entry, corrected, song_table=None):
+    """dashboard の修正済み状態（corrected）をエントリへ適用する。
+
+    新形式 {song_title, players: [{difficulty|None, 判定...}]} と
+    旧形式 {song_title, difficulty, level, players: [判定のみ]} の
+    両方を読む。旧形式は旧ラベルと同じ扱い（1人はトップ難易度を
+    そのプレイヤーへ、複数人は逆引きできた人だけ、level は捨てる）。
+    名前切り抜き・切断フラグは元のエントリから引き継ぐ。
+    """
+    if not isinstance(corrected, dict):
+        return entry
+    entry["song_title"] = corrected.get("song_title")
+    rows = corrected.get("players") or []
+    if rows:
+        legacy_top_difficulty = normalize_difficulty(
+            corrected.get("difficulty"))
+        originals = entry.get("players") or []
+        players = []
+        for i, row in enumerate(rows):
+            player = normalize_player(row)
+            if i < len(originals):
+                original = originals[i]
+                player["name"] = player["name"] or original.get("name")
+                if not player["name_image_base64"]:
+                    player["name_image_base64"] = original.get(
+                        "name_image_base64")
+                player["disconnected"] = bool(original.get("disconnected"))
+            if isinstance(row, dict) and "difficulty" in row:
+                pass
+            elif len(rows) == 1:
+                player["difficulty"] = legacy_top_difficulty
+            else:
+                player["difficulty"] = infer_difficulty(
+                    entry["song_title"], player, song_table)
+            players.append(player)
+        entry["players"] = players
+    return attach_levels(entry, song_table)
 
 
 def _load_json(path):
@@ -74,7 +213,7 @@ def _filename_datetime(name):
         return None
 
 
-def _entry_from_image(image_path, prediction, label):
+def _entry_from_image(image_path, prediction, label, song_table=None):
     name = image_path.name
     discord = (prediction or {}).get("discord") or {}
     results = (prediction or {}).get("results") or []
@@ -83,10 +222,11 @@ def _entry_from_image(image_path, prediction, label):
 
     if label:
         song_title = label.get("song_title") or None
-        difficulty = (label.get("difficulty") or "").upper() or None
-        level = label.get("level")
+        rows = label.get("players") or []
+        # 旧ラベルはトップに difficulty / level を持つ（level は捨てる）
+        legacy_top_difficulty = normalize_difficulty(label.get("difficulty"))
         players = []
-        for i, row in enumerate(label.get("players") or []):
+        for i, row in enumerate(rows):
             player = normalize_player(row)
             if i < len(ok_results):
                 player["name"] = ok_results[i].get("name") or player["name"]
@@ -96,14 +236,34 @@ def _entry_from_image(image_path, prediction, label):
                         player["name_image_base64"] = image
                 player["disconnected"] = bool(
                     ok_results[i].get("disconnected"))
+            if isinstance(row, dict) and "difficulty" in row:
+                pass  # 新形式: 行の難易度（None 可）をそのまま使う
+            elif len(rows) == 1:
+                # 旧ラベル1人: トップ難易度をそのプレイヤーへ
+                player["difficulty"] = legacy_top_difficulty
+            else:
+                # 旧ラベル複数人: トップ難易度は配らず、逆引きできた
+                # 人だけ埋めて残りは None（確定値なので予測値の
+                # フォールバックはしない）
+                player["difficulty"] = infer_difficulty(
+                    song_title, player, song_table)
             players.append(player)
         label_source = label.get("source")
     else:
         first = ok_results[0] if ok_results else {}
         song_title = first.get("song_title")
-        difficulty = (first.get("song_difficulty") or "").upper() or None
-        level = first.get("song_level")
         players = [normalize_player(r) for r in ok_results]
+        predicted = [normalize_difficulty(r.get("song_difficulty"))
+                     for r in ok_results]
+        # 旧予測は song_level を持つ（マルチでは難易度が全員コピー）
+        legacy = any("song_level" in r for r in ok_results)
+        if legacy and len(players) > 1:
+            _resolve_legacy_multi_difficulties(
+                song_title, players, predicted, song_table)
+        else:
+            for player, difficulty in zip(players, predicted):
+                player["difficulty"] = (
+                    None if player.get("disconnected") else difficulty)
         label_source = None
 
     if fmt.startswith("medley"):
@@ -123,13 +283,11 @@ def _entry_from_image(image_path, prediction, label):
         or _filename_datetime(name)
         or datetime.fromtimestamp(image_path.stat().st_mtime, tz=timezone.utc)
     )
-    return {
+    return attach_levels({
         "key": f"img:{name}",
         "kind": kind,
         "image_name": name,
         "song_title": song_title,
-        "difficulty": difficulty,
-        "level": level,
         "players": players,
         "author_id": str(discord["author_id"]) if discord.get("author_id") else None,
         "posted_at": posted_at,
@@ -143,10 +301,10 @@ def _entry_from_image(image_path, prediction, label):
         "format": fmt or None,
         "label_source": label_source,
         "has_label": label is not None,
-    }
+    }, song_table)
 
 
-def _entries_from_card_state(message_id, state):
+def _entries_from_card_state(message_id, state, song_table=None):
     players_raw = state.get("players") or []
     if not players_raw:
         return []
@@ -167,35 +325,57 @@ def _entries_from_card_state(message_id, state):
         "label_source": None,
         "has_label": False,
     }
+    def card_player(raw):
+        player = normalize_player(raw)
+        if isinstance(raw, dict) and "song_difficulty" in raw:
+            player["difficulty"] = normalize_difficulty(
+                raw.get("song_difficulty"))
+        if player.get("disconnected"):
+            player["difficulty"] = None
+        return player
+
     if card_type == "medley":
+        # メドレーは曲ごとのエントリ。players[0].difficulty がその曲の
+        # 難易度。旧形式の song_level は捨て、level はマスターから引く
         entries = []
         for i, raw in enumerate(players_raw):
-            entries.append({
+            entries.append(attach_levels({
                 **base,
                 "key": f"card:{message_id}:{i}",
                 "kind": "medley",
                 "image_name": image_names[i] if i < len(image_names) else None,
                 "song_title": raw.get("song_title"),
-                "difficulty": (raw.get("song_difficulty") or "").upper() or None,
-                "level": raw.get("song_level"),
-                "players": [normalize_player(raw)],
-            })
+                "players": [card_player(raw)],
+            }, song_table))
         return entries
     first = players_raw[0]
-    return [{
+    song_title = first.get("song_title")
+    players = [card_player(r) for r in players_raw]
+    # 旧card-state（song_level 入り）の team は難易度が全員コピーされて
+    # いるため、旧予測と同じく個別逆引きを試みる
+    legacy = any(isinstance(r, dict) and "song_level" in r
+                 for r in players_raw)
+    if legacy and len(players) > 1:
+        _resolve_legacy_multi_difficulties(
+            song_title, players,
+            [p["difficulty"] for p in players], song_table)
+    return [attach_levels({
         **base,
         "key": f"card:{message_id}",
         "kind": "multi" if card_type == "team" or len(players_raw) > 1 else "solo",
         "image_name": image_names[0] if image_names else None,
-        "song_title": first.get("song_title"),
-        "difficulty": (first.get("song_difficulty") or "").upper() or None,
-        "level": first.get("song_level"),
-        "players": [normalize_player(r) for r in players_raw],
-    }]
+        "song_title": song_title,
+        "players": players,
+    }, song_table)]
 
 
-def load_entries(images_dir, card_state_dir):
-    """全エントリを読み込む（投稿者フィルタ・期限フィルタは呼び出し側）。"""
+def load_entries(images_dir, card_state_dir, song_table=None):
+    """全エントリを読み込む（投稿者フィルタ・期限フィルタは呼び出し側）。
+
+    song_table は load_song_data の表 {(曲名, 難易度): {level,
+    total_notes}}。旧形式の難易度逆引きと level 付与に使う。
+    無ければ逆引き・level 付与なしで読む。
+    """
     images_dir = Path(images_dir)
     card_state_dir = Path(card_state_dir)
     entries = []
@@ -210,7 +390,8 @@ def load_entries(images_dir, card_state_dir):
             if prediction is None:
                 continue
             label = _load_json(images_dir / (image_path.name + ".json"))
-            entry = _entry_from_image(image_path, prediction, label)
+            entry = _entry_from_image(
+                image_path, prediction, label, song_table)
             entries.append(entry)
             if entry["message_id"]:
                 covered_message_ids.add(entry["message_id"])
@@ -223,7 +404,8 @@ def load_entries(images_dir, card_state_dir):
             state = _load_json(state_path)
             if state is None:
                 continue
-            entries.extend(_entries_from_card_state(message_id, state))
+            entries.extend(
+                _entries_from_card_state(message_id, state, song_table))
 
     entries.sort(key=lambda e: e["posted_at"] or datetime.min.replace(
         tzinfo=timezone.utc), reverse=True)
