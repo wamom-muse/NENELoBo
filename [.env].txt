@@ -131,9 +131,16 @@ DASHBOARD_PUBLIC_URL=https://nenelobo.wamom.f5.si
 DASHBOARD_DISCORD_CLIENT_ID=
 DASHBOARD_DISCORD_CLIENT_SECRET=
 # セッション署名鍵（ランダムな長い文字列。未設定だと再起動でログインが切れる）
+# 生成: openssl rand -hex 32
 DASHBOARD_SESSION_SECRET=
 # SEKAI rec 連携トークンの暗号化鍵（Fernet 鍵。未設定だとトークン登録が無効になる）
-# 生成: python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# Fernet 鍵は32バイト乱数の URL-safe Base64 なので venv 無しで作れる:
+# 生成: openssl rand -base64 32 | tr '+/' '-_'
 DASHBOARD_TOKEN_ENCRYPTION_KEY=
+# dashboard のバインド先 IP（未設定なら 127.0.0.1）
+# cloudflared がコンテナで動く環境では Tunnel コンテナから localhost に
+# 届かないため、ホストの LAN IP を設定し、Tunnel の宛先も
+# http://<LAN IP>:53751 にする。LAN に開くので ufw で LAN 内のみ許可すること
+DASHBOARD_BIND=
 # /dashboard コマンドが返すURL（未設定なら DASHBOARD_PUBLIC_URL と同じ想定の既定値）
 DASHBOARD_URL=https://nenelobo.wamom.f5.si
