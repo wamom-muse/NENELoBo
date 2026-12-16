@@ -23,6 +23,12 @@
   実例があるため、合成は最小形に固定している（`sekai_rec.py` 参照）。
 - `saved: true`（自己ベスト更新で保存）後は修正・再送をブロックする。
   `saved: false`（更新なし）は正常で、修正後の再送ができる。
+- Discord のリザルトメッセージには、投稿者がトークン登録済みの場合のみ
+  「プロセカレートへ送信」ボタンが付く。押すと本人だけに見える確認画面
+  （マルチは行選択、メドレーは曲選択）が出て、そのまま送信できる。
+  送信済み（`saved: true`）になるとボタンは「送信済み」で無効化される。
+  bot / bot-mini は dashboard の内部API（`/internal/*`）を呼ぶだけで、
+  送信ロジックとトークン復号は dashboard 側に集約している。
 
 ## セキュリティ
 
@@ -35,6 +41,12 @@
 - SEKAI rec 連携トークンは暗号化して保存し、画面に再表示しない。
   暗号化鍵 `DASHBOARD_TOKEN_ENCRYPTION_KEY` が無いと登録を受け付けない。
 - セッション cookie は Secure / HttpOnly / SameSite=Lax、状態変更は CSRF 対策付き。
+- 内部API（`/internal/*`）は共有シークレット（`X-Internal-Secret`）必須で、
+  Tunnel 経由の外部からは叩けない。シークレットは
+  `DASHBOARD_INTERNAL_SECRET` があればそれを、無ければ
+  `DASHBOARD_SESSION_SECRET` から HMAC で導出する（全コンテナが同じ
+  `.env` を読むため追加設定は不要。どちらも無いと内部APIは無効になり、
+  送信ボタンも付かない）。
 - リザルト画像はログイン必須で本人の投稿分だけ配信する。
 
 ## 環境変数
@@ -47,6 +59,8 @@
 | `DASHBOARD_SESSION_SECRET` | セッション署名鍵（未設定だと再起動でログインが切れる） |
 | `DASHBOARD_TOKEN_ENCRYPTION_KEY` | トークン暗号化鍵（Fernet 鍵。未設定だと登録無効） |
 | `DASHBOARD_BIND` | バインド先 IP（既定 `127.0.0.1`。cloudflared がコンテナなら LAN IP） |
+| `DASHBOARD_INTERNAL_SECRET` | 内部APIの共有シークレット（任意。未設定なら `DASHBOARD_SESSION_SECRET` から導出） |
+| `DASHBOARD_INTERNAL_URL` | bot / bot-mini が内部APIを叩く先（既定 `http://dashboard:53751`） |
 | `DISCORD_TOKEN` / `MINI_DISCORD_TOKEN` | 過去投稿の投稿者特定に使う bot トークン |
 | `LABELING_APP_URL` | ラベル反映先（既定 `http://labeling-app:53750`） |
 | `DASHBOARD_DEV_LOGIN` | `1` で開発用ログイン有効（本番では付けない） |

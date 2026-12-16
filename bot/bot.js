@@ -3,7 +3,7 @@ import { setupBumpNoticeHandler, setupNextBumpOnStartup } from './BumpNotice.js'
 import { token } from './config.js';
 import { registerCommands, handleInteraction } from './commands.js';
 import { startAnnouncementScheduler } from './announcements.js';
-import { registerMentionOCRHandler, registerOCRAlwaysHandler, registerRateToggleHandler } from './ocr.js';
+import { registerMentionOCRHandler, registerOCRAlwaysHandler, registerRateToggleHandler, registerSekaiSendHandler } from './ocr.js';
 
 // クライアントの作成
 const client = new Client({
@@ -37,6 +37,7 @@ client.on('interactionCreate', async interaction => {
 registerMentionOCRHandler(client);
 registerOCRAlwaysHandler(client);
 registerRateToggleHandler(client);
+registerSekaiSendHandler(client);
 
 // Botトークンでログイン
 client.login(token);

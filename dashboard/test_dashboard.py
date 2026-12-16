@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet
 
 import entries as entries_mod
 import sekai_rec
-from app import create_app
+from app import create_app, derive_internal_secret
 from store import Store, TokenCipher
 
 NOW = datetime.now(timezone.utc)
@@ -225,6 +225,7 @@ class DashboardFlowTest(unittest.TestCase):
             "db_path": root / "dashboard" / "db.sqlite3",
             "labeling_app_url": "",
             "dev_login": True,
+            "internal_secret": "test-internal-secret",
             "cipher": TokenCipher(Fernet.generate_key().decode()),
             "sekai_post": self.fake_post,
             "fetch_message_author": self.fake_fetch_author,
@@ -276,6 +277,12 @@ class DashboardFlowTest(unittest.TestCase):
 
     def register_token(self):
         self.post("/token", {"token": "sekai-token-123"})
+
+    def internal(self, method, path, body=None, secret="test-internal-secret"):
+        headers = {"X-Internal-Secret": secret} if secret else {}
+        if method == "GET":
+            return self.client.get(path, headers=headers)
+        return self.client.post(path, json=body or {}, headers=headers)
 
     def solo_entry(self, name="solo.png", author=USER, counts=(1614, 19, 0, 0, 0)):
         self.write_image(name, {
@@ -382,6 +389,137 @@ class DashboardFlowTest(unittest.TestCase):
         self.post(f"/entries/{key}/confirm-correct")
         self.post(f"/entries/{key}/send", {"player_index": "0"})
         self.assertEqual(len(self.sent), 0)
+
+    def test_internal_api_requires_secret(self):
+        self.solo_entry()
+        resp = self.internal("GET", f"/internal/registered?user_id={USER}",
+                             secret="")
+        self.assertEqual(resp.status_code, 403)
+        resp = self.internal("GET", f"/internal/registered?user_id={USER}",
+                             secret="wrong")
+        self.assertEqual(resp.status_code, 403)
+        resp = self.internal("POST", "/internal/send", {
+            "user_id": USER, "message_id": "20",
+            "entry_key": "img:solo.png", "player_index": 0}, secret="")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(len(self.sent), 0)
+
+    def test_internal_registered_and_entries_by_message(self):
+        self.solo_entry()
+        resp = self.internal("GET", f"/internal/registered?user_id={USER}")
+        self.assertEqual(resp.get_json(), {"registered": False})
+        self.login()
+        self.register_token()
+        resp = self.internal("GET", f"/internal/registered?user_id={USER}")
+        self.assertEqual(resp.get_json(), {"registered": True})
+        # 投稿者本人にはエントリが返る
+        resp = self.internal("POST", "/internal/entries/by-message", {
+            "user_id": USER, "message_id": "20"})
+        data = resp.get_json()
+        self.assertEqual(data["author_id"], USER)
+        self.assertTrue(data["has_token"])
+        self.assertEqual(len(data["entries"]), 1)
+        entry = data["entries"][0]
+        self.assertEqual(entry["key"], "img:solo.png")
+        self.assertEqual(entry["kind"], "solo")
+        self.assertEqual(entry["players"][0]["perfect"], 1614)
+        self.assertFalse(entry["locked"])
+        # 他人にはエントリ内容を返さない（author_id の照合用のみ）
+        resp = self.internal("POST", "/internal/entries/by-message", {
+            "user_id": OTHER, "message_id": "20"})
+        data = resp.get_json()
+        self.assertEqual(data["author_id"], USER)
+        self.assertEqual(data["entries"], [])
+
+    def test_internal_send_confirms_and_locks(self):
+        self.solo_entry()
+        self.login()
+        self.register_token()
+        # 未確定（pending）でも Discord 確認を確定扱いにして送れる
+        resp = self.internal("POST", "/internal/send", {
+            "user_id": USER, "message_id": "20",
+            "entry_key": "img:solo.png", "player_index": 0})
+        data = resp.get_json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["saved"])
+        self.assertTrue(data["locked"])
+        self.assertEqual(len(self.sent), 1)
+        # ラベルにも確定が反映されている
+        label = json.loads((self.images / "solo.png.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(label["source"], "ocr-confirmed")
+        # saved=true 後は再送できない
+        resp = self.internal("POST", "/internal/send", {
+            "user_id": USER, "message_id": "20",
+            "entry_key": "img:solo.png", "player_index": 0})
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertTrue(data["locked"])
+        self.assertEqual(data["error_code"], "already_sent")
+        self.assertEqual(len(self.sent), 1)
+        # by-message でも locked が見える
+        resp = self.internal("POST", "/internal/entries/by-message", {
+            "user_id": USER, "message_id": "20"})
+        self.assertTrue(resp.get_json()["entries"][0]["locked"])
+
+    def test_internal_send_rejects_other_user_and_missing_token(self):
+        self.solo_entry()
+        # トークン未登録
+        resp = self.internal("POST", "/internal/send", {
+            "user_id": USER, "message_id": "20",
+            "entry_key": "img:solo.png", "player_index": 0})
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error_code"], "token_missing")
+        # 他人は送れない
+        self.login()
+        self.register_token()
+        resp = self.internal("POST", "/internal/send", {
+            "user_id": OTHER, "message_id": "20",
+            "entry_key": "img:solo.png", "player_index": 0})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.get_json()["error_code"], "not_author")
+        self.assertEqual(len(self.sent), 0)
+
+    def test_internal_send_medley_entries_share_message(self):
+        # メドレーは曲ごとの画像エントリが同じ message_id を共有する
+        for name, title, level, counts in (
+                ("m1.png", "ジェヘナ", 31, (1614, 19, 0, 0, 0)),
+                ("m2.png", "テトリス", 29, (931, 7, 0, 0, 0))):
+            self.write_image(name, {
+                "recognized_at": iso(NOW),
+                "results": [player(title=title, level=level, counts=counts)],
+                "discord": {"channel_id": "10", "message_id": "50",
+                            "original_message_id": "49", "author_id": USER,
+                            "posted_at": iso(NOW), "format": "medley-card"},
+            })
+        self.login()
+        self.register_token()
+        resp = self.internal("POST", "/internal/entries/by-message", {
+            "user_id": USER, "message_id": "50"})
+        entries = resp.get_json()["entries"]
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(all(e["kind"] == "medley" for e in entries))
+        # 曲ごとに分けて送れる
+        for entry in entries:
+            resp = self.internal("POST", "/internal/send", {
+                "user_id": USER, "message_id": "50",
+                "entry_key": entry["key"], "player_index": 0})
+            self.assertTrue(resp.get_json()["ok"])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_derive_internal_secret(self):
+        self.assertIsNone(derive_internal_secret({}))
+        self.assertEqual(
+            derive_internal_secret({"DASHBOARD_INTERNAL_SECRET": "explicit"}),
+            "explicit")
+        derived = derive_internal_secret(
+            {"DASHBOARD_SESSION_SECRET": "session-secret"})
+        self.assertTrue(derived)
+        self.assertNotEqual(derived, "session-secret")
+        # 同じセッション鍵からは同じ値（bot 側の導出と一致させる前提）
+        self.assertEqual(derived, derive_internal_secret(
+            {"DASHBOARD_SESSION_SECRET": "session-secret"}))
 
     def test_csrf_and_image_auth(self):
         key = self.solo_entry()

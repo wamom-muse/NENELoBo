@@ -65,7 +65,8 @@ class MigrateCardsTest(unittest.TestCase):
         self.render_calls.append(payload)
         return b"\x89PNG-fake"
 
-    def fake_edit(self, channel_id, message_id, png, rate_mode, content=""):
+    def fake_edit(self, channel_id, message_id, png, rate_mode, content="",
+                  components=None, token=None):
         self.edit_calls.append((channel_id, message_id, rate_mode))
         if message_id in self.fail_messages:
             return False, "HTTP 404: Unknown Message"

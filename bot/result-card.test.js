@@ -118,3 +118,42 @@ test('カード状態の投稿者メタ情報は切替時の再保存でも引�
   assert.equal(loaded.guild_id, '66666');
   assert.deepEqual(loaded.image_names, ['2026-12-16T05-00-00-000Z.png']);
 });
+
+import { resultComponents, sekaiSendButtonRow } from './result-card.js';
+
+test('resultComponents は送信ボタンを付け足し、送信済みで無効化する', () => {
+  const plain = resultComponents('100')[0].toJSON().components;
+  assert.equal(plain.length, 1);
+  const withSend = resultComponents('100', { sendButton: true })[0]
+    .toJSON().components;
+  assert.equal(withSend.length, 2);
+  assert.equal(withSend[1].custom_id, 'sekai-send');
+  assert.equal(withSend[1].label, 'プロセカレートへ送信');
+  assert.equal(withSend[1].disabled, false);
+  const sent = resultComponents('101', { sendButton: true, sent: true })[0]
+    .toJSON().components;
+  assert.equal(sent[0].custom_id, 'result-card-rate:100');
+  assert.equal(sent[1].label, '送信済み');
+  assert.equal(sent[1].disabled, true);
+  const rowOnly = sekaiSendButtonRow()[0].toJSON().components;
+  assert.equal(rowOnly.length, 1);
+  assert.equal(rowOnly[0].custom_id, 'sekai-send');
+});
+
+test('カード状態の送信ボタン情報は再保存でも引き継がれる', async () => {
+  process.env.CARD_STATE_DIR = mkdtempSync(join(tmpdir(), 'card-states-'));
+  const payload = buildCardPayload('single', [player]);
+  await saveCardState('33333', payload, '44444', {
+    author_id: '55555',
+    sekai_send_button: true,
+  });
+  await saveCardState('33333', { ...payload, rate_mode: '101' });
+  let loaded = await loadCardState('33333');
+  assert.equal(loaded.sekai_send_button, true);
+  assert.equal(loaded.sekai_sent, undefined);
+  await saveCardState('33333', loaded, null, { sekai_sent: true });
+  loaded = await loadCardState('33333');
+  assert.equal(loaded.sekai_send_button, true);
+  assert.equal(loaded.sekai_sent, true);
+  assert.equal(loaded.author_id, '55555');
+});

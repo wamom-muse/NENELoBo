@@ -356,6 +356,50 @@ class DiscordEditTest(unittest.TestCase):
         self.assertEqual(body["components"], [])
         self.assertEqual(body["attachments"], [])
 
+    def test_result_components_send_button(self):
+        plain = discord_edit.result_components("100")[0]["components"]
+        self.assertEqual(len(plain), 1)
+        with_send = discord_edit.result_components(
+            "100", {"sekai_send_button": True})[0]["components"]
+        self.assertEqual(len(with_send), 2)
+        self.assertEqual(with_send[1]["custom_id"], "sekai-send")
+        self.assertEqual(with_send[1]["label"], "プロセカレートへ送信")
+        self.assertNotIn("disabled", with_send[1])
+        sent = discord_edit.result_components(
+            "101", {"sekai_send_button": True, "sekai_sent": True}
+        )[0]["components"]
+        self.assertEqual(sent[1]["label"], "送信済み")
+        self.assertTrue(sent[1]["disabled"])
+
+    def test_card_sync_keeps_send_button_and_meta(self):
+        # 送信ボタン付き状態でラベル同期してもボタンと付帯情報が残る
+        discord_edit.save_card_state("msg1", {
+            "type": "single", "rate_mode": "100", "players": [{}],
+            "author_id": "555", "sekai_send_button": True,
+            "image_names": ["a.png"],
+        })
+        label = {
+            "players": [{"perfect": 40, "great": 1, "good": 1,
+                         "bad": 0, "miss": 0}],
+            "song_title": "曲",
+            "difficulty": "MASTER",
+            "level": "32",
+        }
+        result = discord_edit.sync_message(
+            self.prediction(fmt="single-card", original_id=None), label
+        )
+        self.assertEqual(result, "ok")
+        raw = self.patch_raws[-1]
+        body = json.loads(
+            raw.split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0])
+        buttons = body["components"][0]["components"]
+        self.assertEqual(len(buttons), 2)
+        self.assertEqual(buttons[1]["custom_id"], "sekai-send")
+        state = discord_edit.load_card_state("msg1")
+        self.assertEqual(state["author_id"], "555")
+        self.assertTrue(state["sekai_send_button"])
+        self.assertEqual(state["image_names"], ["a.png"])
+
 
 if __name__ == "__main__":
     unittest.main()

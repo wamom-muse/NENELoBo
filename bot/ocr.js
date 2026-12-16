@@ -2,7 +2,7 @@ import fetch from 'node-fetch';
 import { promises as fs } from 'fs';
 import FormData from 'form-data';
 import sharp from 'sharp';
-import { OCR_API_URL, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
+import { OCR_API_URL, dashboardUrl, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
 import {
   RESULT_FORMULA_CONTENT,
   buildSingleResultEmbed,
@@ -13,9 +13,14 @@ import {
   buildCardPayload,
   fetchResultCard,
   handleRateToggleInteraction,
-  rateToggleButton,
+  resultComponents,
   saveCardState,
+  sekaiSendButtonRow,
 } from './result-card.js';
+import {
+  fetchSekaiRegistered,
+  handleSekaiSendInteraction,
+} from './sekai-send.js';
 
 /**
  * =============================================================
@@ -254,11 +259,17 @@ function aggregateOCRResults(ocrResults) {
  */
 async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null, attachmentUrl = null) {
   const card = await fetchResultCard(OCR_API_URL, 'single', [player]);
+  // SEKAI rec トークン登録済みの投稿者にだけ送信ボタンを付ける
+  const registered = await fetchSekaiRegistered(message.author.id);
   const replyMsg = card
-    ? await message.reply({ files: [card], components: [rateToggleButton()] })
+    ? await message.reply({
+        files: [card],
+        components: resultComponents('100', { sendButton: registered }),
+      })
     : await message.reply({
         content: RESULT_FORMULA_CONTENT,
         embeds: [buildSingleResultEmbed(player)],
+        components: registered ? sekaiSendButtonRow() : [],
       });
   const format = card ? 'single-card' : 'single-embed';
   if (card) {
@@ -266,7 +277,8 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
       replyMsg.id,
       buildCardPayload('single', [player]),
       replyMsg.channel.id,
-      discordMeta(message, savedImageNames([attachmentUrl])),
+      { ...discordMeta(message, savedImageNames([attachmentUrl])),
+        sekai_send_button: registered },
     );
   }
 
@@ -301,22 +313,25 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
  */
 async function sendMultiPlayerResponse(message, players, attachmentUrls = []) {
   const card = await fetchResultCard(OCR_API_URL, 'team', players);
+  const registered = await fetchSekaiRegistered(message.author.id);
   if (card) {
     const replyMsg = await message.reply({
       files: [card],
-      components: [rateToggleButton()],
+      components: resultComponents('100', { sendButton: registered }),
     });
     await saveCardState(
       replyMsg.id,
       buildCardPayload('team', players),
       replyMsg.channel.id,
-      discordMeta(message, savedImageNames(attachmentUrls)),
+      { ...discordMeta(message, savedImageNames(attachmentUrls)),
+        sekai_send_button: registered },
     );
     return { replyMsg, format: 'team-card' };
   }
   const replyMsg = await message.reply({
     content: RESULT_FORMULA_CONTENT,
     embeds: [buildTeamResultEmbed(players)],
+    components: registered ? sekaiSendButtonRow() : [],
   });
   return { replyMsg, format: 'team-embed' };
 }
@@ -381,23 +396,26 @@ async function handleMedleyCalculation(message, allPlayers, ocrResults, attachme
   }
 
   const card = await fetchResultCard(OCR_API_URL, 'medley', playersByImage);
+  const registered = await fetchSekaiRegistered(message.author.id);
   if (card) {
     const replyMsg = await message.reply({
       content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア`,
       files: [card],
-      components: [rateToggleButton()],
+      components: resultComponents('100', { sendButton: registered }),
     });
     await saveCardState(
       replyMsg.id,
       buildCardPayload('medley', playersByImage),
       replyMsg.channel.id,
-      discordMeta(message, savedImageNames(attachmentUrls)),
+      { ...discordMeta(message, savedImageNames(attachmentUrls)),
+        sekai_send_button: registered },
     );
     return { replyMsg, format: 'medley-card' };
   }
   const replyMsg = await message.reply({
     content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
     embeds: [buildMedleyResultEmbed(playersByImage)],
+    components: registered ? sekaiSendButtonRow() : [],
   });
   return { replyMsg, format: 'medley-embed' };
 }
@@ -567,6 +585,19 @@ export function registerRateToggleHandler(client) {
       await handleRateToggleInteraction(interaction, OCR_API_URL);
     } catch (e) {
       console.error('表示切替ボタンの処理に失敗:', e);
+    }
+  });
+}
+
+/**
+ * 「プロセカレートへ送信」ボタン処理。
+ */
+export function registerSekaiSendHandler(client) {
+  client.on('interactionCreate', async (interaction) => {
+    try {
+      await handleSekaiSendInteraction(interaction, { dashboardUrl });
+    } catch (e) {
+      console.error('送信ボタンの処理に失敗:', e);
     }
   });
 }
