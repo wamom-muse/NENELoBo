@@ -24,25 +24,63 @@
 | POST | `/ocr` | 条件付き | リザルト画像の認識 |
 | POST | `/render-card` | 条件付き | 認識結果の画像カード描画（PNG） |
 
-## 認証（任意・環境変数で有効化）
+## 認証（運用者キーとユーザーキー）
 
-環境変数 `OCR_API_KEY` が設定されている場合のみ、`POST /ocr` と
-`POST /render-card` に APIキーが必須になる。未設定なら従来通り
-認証なし（後方互換）。
+キーは2種類ある。どちらも `X-API-Key: <キー>` または
+`Authorization: Bearer <キー>` ヘッダーで提示する。
 
-- ヘッダー: `X-API-Key: <キー>` または `Authorization: Bearer <キー>`
+| 種類 | 取得方法 | レート制限 | 優先度 | debug |
+|---|---|---|---|---|
+| 運用者キー | サーバーの `.env` の `OCR_API_KEY` | なし | `X-Nenelobo-Source: bot` のとき高優先 | 可 |
+| ユーザーキー | ダッシュボードで発行（`nlo_` プレフィックス） | あり（下記） | 常に低優先 | 不可 |
+
+**認証が必須になる条件**: `OCR_API_KEY` が設定されている場合、または
+ユーザーキーが1つでも発行されている場合。どちらも無ければ従来通り
+認証なし（後方互換）。失効済み・存在しない `nlo_` キーは、認証なし
+運用でも `401` になる。
+
 - 不一致・未提示は `401 {"error": "...", "code": "unauthorized"}`
 - `GET /` と `GET /healthz` は認証なし（状態とキュー件数のみのため）
 
-有効化手順:
+### ユーザーキーの取得方法
 
-1. サーバーの `.env` に `OCR_API_KEY=<ランダムな長い文字列>` を追加
+1. ダッシュボード（https://nenelobo.wamom.f5.si ）に Discord でログイン
+2. 「公開APIキー」カードで名前ラベル（任意）を付けて発行する
+   （1ユーザーあたり3つまで）
+3. 平文キーは発行時に一度だけ表示される。コピーして保管すること
+   （サーバー側はハッシュのみ保存するため再表示できない）
+4. 失効は同じカードから。失効は即時に反映される
+
+### ユーザーキーのレート制限
+
+重い `POST /ocr` のみに掛かる（`POST /render-card` は認証だけ通る。
+単体 bot-mini が OCR 直後に描画を呼ぶため）。
+
+| 項目 | 既定値 | 環境変数 |
+|---|---|---|
+| 同時実行数 | 1 | （固定） |
+| 最小間隔 | 15秒 | `OCR_USER_KEY_MIN_INTERVAL_SECONDS` |
+| 1日上限 | 200回 | `OCR_USER_KEY_DAILY_LIMIT` |
+
+超過時は `429` で、本文に `code`
+（`rate_limited_concurrent` / `rate_limited_interval` /
+`rate_limited_daily`）と `retry_after`（秒）、`Retry-After` ヘッダーが
+付く。クライアントは `retry_after` 秒待ってから再試行すること。
+キュー満杯・待ち時間超過で実行されなかった分は回数に数えない。
+
+### 運用者キーの有効化手順（管理者向け）
+
+ユーザーキーの発行を始める前に、必ず運用者キーを設定すること。
+キーを1つでも発行した時点で認証必須になるため、運用者キーが無いと
+内部 bot / bot-mini / labeling-app が 401 で止まる。
+
+1. サーバーの `.env` に `OCR_API_KEY` を設定する
    （生成例: `openssl rand -hex 32`）。
-2. `bash ./update.sh bot bot-mini python-result-calc labeling-app`
-   で反映する。bot / bot-mini / labeling-app は同じ `.env` を読んで
-   自動で `X-API-Key` ヘッダーを付ける。
-3. 単体 bot-mini を公開URLで使う場合は、その `.env` にも同じ
-   `OCR_API_KEY` を入れる。
+2. `bash ./update.sh bot bot-mini python-result-calc labeling-app dashboard`
+   で一括反映する。内部クライアントは同じ `.env` を読んで自動で
+   `X-API-Key` ヘッダーを付ける。
+3. 単体 bot-mini を公開URLで使う場合は、その `.env` の `OCR_API_KEY`
+   に運用者キーか、ダッシュボードで発行した自分のユーザーキーを入れる。
 
 ## 制限
 
@@ -59,10 +97,11 @@
 - 待ち行列が満杯なら `429`（`code: "queue_full"`、Retry-After 付き）、
   待ち時間超過なら `503`（`code: "queue_timeout"`）。どちらも
   `{"error": "busy", "message": "...", "queue": {...}}` 形式。
-- 優先度: `X-Nenelobo-Source: bot` のリクエストを優先し、それ以外
-  （bot-mini / labeling-app / 公開API経由）は後回し。低優先も
-  昇格待ち秒数を過ぎれば同格になる。ヘッダーは自己申告なので、
-  認証を有効化しない限り誰でも `bot` を名乗れる点に注意。
+- 優先度: 運用者キーで認証され、かつ `X-Nenelobo-Source: bot` の
+  リクエストだけを優先し、それ以外（bot-mini / labeling-app /
+  ユーザーキー / 匿名）は後回し。ユーザーキーと匿名はヘッダーを
+  詐称しても優先度は上がらない。低優先も昇格待ち秒数を過ぎれば
+  同格になる。
 
 ## POST /ocr
 
@@ -134,11 +173,9 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 注釈画像）と `debug_summary`、失敗行に `crop_image_base64` /
 `preprocessed_image_base64` が追加される。
 
-本番露出を抑えるため、debug は次のどちらかの場合のみ有効で、
-それ以外では無視されて通常レスポンスが返る。
-
-- サーバー側で `OCR_ALLOW_DEBUG=1` が設定されている
-- APIキー認証が有効で、正しいキーが提示されている
+本番露出を抑えるため、debug は運用者キーのリクエストでのみ有効で、
+それ以外では無視されて通常レスポンスが返る。ユーザーキーでは常に
+無効。`OCR_ALLOW_DEBUG=1` の明示許可は認証なし運用（匿名）向け。
 
 ## POST /render-card
 
@@ -196,6 +233,7 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 | 405 | `method_not_allowed` | メソッド違い |
 | 413 | `file_too_large` / `image_too_large` / `payload_too_large` | サイズ・ピクセル数上限超過 |
 | 429 | `queue_full` | OCR 待ち行列が満杯（Retry-After 付き） |
+| 429 | `rate_limited_concurrent` / `rate_limited_interval` / `rate_limited_daily` | ユーザーキーのレート制限超過（Retry-After 付き） |
 | 500 | `internal_error` | 処理中の例外 |
 | 503 | `queue_timeout` | OCR キューの待ち時間超過（Retry-After 付き） |
 
@@ -204,6 +242,10 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 - 2026-12-17（api_version "1" として明文化）:
   - レスポンスに `api_version` を追加（追加のみ、互換あり）
   - 任意の APIキー認証（`OCR_API_KEY`）を追加
+  - ダッシュボード発行のユーザーキー（`nlo_`）を追加。キー別
+    レート制限（同時1・15秒間隔・1日200回）と低優先が付き、
+    発行済みキーが1つでもあると認証必須になる。debug は
+    運用者キーのみに制限
   - `GET /` を追加。エラー応答に `code` を追加し、404/405/413 も
     JSON 形式に統一
   - キュー満杯時のステータスを 503 → 429 に変更（`queue_full`）。
