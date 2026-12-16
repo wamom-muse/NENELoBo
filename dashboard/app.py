@@ -6,7 +6,14 @@ labeling-app（認証なし・内部向け）とは別サービスとして公�
 
 公開経路は Cloudflare Tunnel（https 終端）→ localhost バインドの
 このサービス。直接ポートを LAN に開けないこと。
+
+Discord のリザルトメッセージに付く「プロセカレートへ送信」ボタン用に、
+bot / bot-mini からの内部API（/internal/*）も持つ。送信ロジックと
+トークン復号を bot 側に複製しないためで、Tunnel 経由の外部からは
+叩けないよう共有シークレット（X-Internal-Secret）必須にする。
 """
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -42,6 +49,30 @@ def _env_bool(name, default=False):
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+# bot / bot-mini との内部API用シークレットの導出ラベル（bot/sekai-send.js と共通）
+INTERNAL_SECRET_LABEL = b"nenelobo-dashboard-internal-v1"
+
+
+def derive_internal_secret(env=None):
+    """内部APIの共有シークレットを返す。未設定なら None（内部API無効）。
+
+    DASHBOARD_INTERNAL_SECRET があればそれを使う。無ければ
+    DASHBOARD_SESSION_SECRET から HMAC で導出する（全コンテナが同じ
+    .env を読むため、追加の .env 項目なしで bot と一致させられる。
+    セッション署名鍵そのものは送らない）。
+    """
+    env = os.environ if env is None else env
+    explicit = (env.get("DASHBOARD_INTERNAL_SECRET") or "").strip()
+    if explicit:
+        return explicit
+    session_secret = (env.get("DASHBOARD_SESSION_SECRET") or "").strip()
+    if not session_secret:
+        return None
+    return hmac.new(
+        session_secret.encode("utf-8"), INTERNAL_SECRET_LABEL,
+        hashlib.sha256).hexdigest()
+
+
 def create_app(config=None):
     app = Flask(__name__)
     app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
@@ -70,6 +101,7 @@ def create_app(config=None):
             os.environ.get("MINI_DISCORD_TOKEN", ""),
         ],
         "dev_login": _env_bool("DASHBOARD_DEV_LOGIN"),
+        "internal_secret": derive_internal_secret(),
         "sekai_post": sekai_rec.post_result,
         "fetch_message_author": discord_api.fetch_message_author,
     }
@@ -237,15 +269,17 @@ def create_app(config=None):
                     store.set_author_cache(
                         channel_id, message_id, None, None, None, False)
 
-    def load_user_entries(user_id):
+    def load_fresh_entries():
         now = datetime.now(timezone.utc)
         all_entries = entries_mod.load_entries(
             cfg["images_dir"], cfg["card_state_dir"])
         fresh = [e for e in all_entries if entries_mod.is_within_expiry(e, now)]
         resolve_authors(fresh)
-        mine = [e for e in fresh if e["author_id"] == str(user_id)]
-        states = store.get_entry_states([e["key"] for e in mine])
-        for entry in mine:
+        return fresh, now
+
+    def decorate_entries(entry_list, now):
+        states = store.get_entry_states([e["key"] for e in entry_list])
+        for entry in entry_list:
             state = states.get(entry["key"])
             entry["state"] = state
             entry["days_left"] = entries_mod.days_left(entry, now)
@@ -260,7 +294,25 @@ def create_app(config=None):
                 entry["posted_at"].astimezone(JST).strftime("%Y/%m/%d %H:%M")
                 if entry.get("posted_at") else "")
             entry["discord_url"] = _discord_url(entry)
-        return mine
+        return entry_list
+
+    def load_user_entries(user_id):
+        fresh, now = load_fresh_entries()
+        mine = [e for e in fresh if e["author_id"] == str(user_id)]
+        return decorate_entries(mine, now)
+
+    def find_message_entries(message_id):
+        """返信メッセージIDに紐付くエントリと投稿者IDを返す（内部API用）。
+
+        メドレーは曲ごとのエントリが同じ message_id を共有する。
+        投稿者が特定できない場合は author_id=None。
+        """
+        fresh, now = load_fresh_entries()
+        matched = [e for e in fresh
+                   if e.get("message_id") == str(message_id)]
+        author_id = next(
+            (e["author_id"] for e in matched if e.get("author_id")), None)
+        return author_id, decorate_entries(matched, now)
 
     def find_user_entry(user_id, key):
         for entry in load_user_entries(user_id):
@@ -478,29 +530,55 @@ def create_app(config=None):
             entry=entry, has_token=store.has_token(user["id"]),
             count_keys=COUNT_KEYS)
 
-    @app.route("/entries/<path:key>/send", methods=["POST"])
-    def send(key):
-        user = current_user() or abort(401)
-        check_csrf()
-        entry = find_user_entry(user["id"], key) or abort(404)
+    def perform_send(user_id, entry, player_index, require_confirmed=True):
+        """SEKAI rec へ1件送信する共通処理（Web画面／内部API共用）。
+
+        require_confirmed=False のときは Discord の確認画面での確定を
+        「正しく認識できています」と同等として扱い、未確定なら確定してから送る。
+        戻り値 dict: ok（受理されたか）/ saved / locked / error_code /
+        message（利用者向け文面）/ problems（parsed 不一致の説明）。
+        """
+        key = entry["key"]
         state = entry.get("state") or {}
+
+        def failure(message, error_code="invalid", locked_flag=False):
+            return {"ok": False, "saved": False, "locked": locked_flag,
+                    "error_code": error_code, "message": message,
+                    "problems": []}
+
         if locked(entry):
-            flash("送信済み（記録更新）のため再送できません。", "error")
-            return redirect(url_for("index"))
-        if state.get("status") not in ("confirmed", "send_error", "sent"):
-            flash("先に「正しく認識できています」か修正で確定してください。", "error")
-            return redirect(url_for("index"))
-        token = store.get_token(user["id"])
+            return failure("送信済み（記録更新）のため再送できません。",
+                           "already_sent", locked_flag=True)
+        if state.get("status") == "not_result":
+            return failure("リザルトではないものとして外されています。",
+                           "not_result")
+        if require_confirmed and state.get("status") not in (
+                "confirmed", "send_error", "sent"):
+            return failure(
+                "先に「正しく認識できています」か修正で確定してください。",
+                "not_confirmed")
+        token = store.get_token(user_id)
         if not token:
-            flash("SEKAI rec 連携トークンが未登録です。先に登録してください。", "error")
-            return redirect(url_for("index"))
-        try:
-            player_index = int(request.form.get("player_index", "0"))
-        except ValueError:
-            player_index = 0
+            return failure(
+                "SEKAI rec 連携トークンが未登録です。先に登録してください。",
+                "token_missing")
         if not (0 <= player_index < len(entry["players"])):
-            flash("プレイヤーの選択が不正です。", "error")
-            return redirect(url_for("confirm_page", key=key))
+            result = failure("プレイヤーの選択が不正です。",
+                             "invalid_player")
+            result["redirect_confirm"] = True
+            return result
+        if not _values_complete(entry):
+            return failure(
+                "認識結果に不足があるため、そのままでは送信できません。"
+                "ダッシュボードで修正してください。", "incomplete")
+        if not require_confirmed and state.get("status") in (None, "pending"):
+            # Discord の確認画面で確定した扱い。ラベルにも反映する
+            if entry.get("image_name") and not entry.get("has_label"):
+                write_label(entry, entry["song_title"], entry["difficulty"],
+                            entry.get("level"), entry["players"],
+                            "ocr-confirmed")
+            store.upsert_entry_state(key, user_id, status="confirmed",
+                                     last_error=None)
         player = entry["players"][player_index]
         counts = {k: player.get(k) for k in COUNT_KEYS}
         _titles, table = song_data()
@@ -511,53 +589,173 @@ def create_app(config=None):
         total_notes = song_info.get("total_notes")
         if total_notes and all(isinstance(v, int) for v in counts.values()):
             if sum(counts.values()) != int(total_notes):
-                flash(f"判定合計（{sum(counts.values())}）が総ノーツ数"
-                      f"（{total_notes}）と合いません。修正してください。", "error")
-                return redirect(url_for("index"))
+                return failure(
+                    f"判定合計（{sum(counts.values())}）が総ノーツ数"
+                    f"（{total_notes}）と合いません。修正してください。",
+                    "total_notes_mismatch")
         try:
             full_text = sekai_rec.build_full_text(
                 entry["song_title"], entry["difficulty"], level, counts)
         except ValueError as e:
-            flash(f"送信できません: {e}", "error")
-            return redirect(url_for("index"))
+            return failure(f"送信できません: {e}", "invalid_values")
         taken_at = entry["posted_at"].astimezone(timezone.utc).isoformat(
             timespec="seconds")
         digest = content_hash(entry["song_title"], entry["difficulty"],
                               counts, taken_at)
         duplicate = store.find_sent_by_content_hash(
-            user["id"], digest, exclude_entry_key=key)
+            user_id, digest, exclude_entry_key=key)
         if duplicate:
-            flash("同じ内容の記録が既に送信済み（記録更新）のため、"
-                  "二重送信を止めました。", "error")
-            return redirect(url_for("index"))
+            return failure(
+                "同じ内容の記録が既に送信済み（記録更新）のため、"
+                "二重送信を止めました。", "duplicate", locked_flag=True)
 
         result = cfg["sekai_post"](token, full_text, taken_at)
         if not result.ok:
             store.upsert_entry_state(
-                key, user["id"], status="send_error",
+                key, user_id, status="send_error",
                 selected_player=player_index, content_hash=digest,
                 last_error=result.error_code,
                 sent_parsed_json=json.dumps(result.parsed, ensure_ascii=False))
-            flash(f"SEKAI rec への送信に失敗しました（{result.error_code}）。"
-                  "内容を確認して修正・再送してください。", "error")
-            return redirect(url_for("index"))
+            return failure(
+                f"SEKAI rec への送信に失敗しました（{result.error_code}）。"
+                "内容を確認して修正・再送してください。",
+                result.error_code or "send_failed")
         problems = result.verify_against(
             entry["song_title"], entry["difficulty"], counts)
         store.upsert_entry_state(
-            key, user["id"], status="sent", selected_player=player_index,
+            key, user_id, status="sent", selected_player=player_index,
             content_hash=digest, sent_saved=1 if result.saved else 0,
             sent_parsed_json=json.dumps(result.parsed, ensure_ascii=False),
             sent_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             last_error="; ".join(problems) if problems else None)
         if problems:
-            flash("送信は受理されましたが、parsed が送信値と一致しません: "
-                  + "; ".join(problems), "error")
+            message = ("送信は受理されましたが、parsed が送信値と一致しません: "
+                       + "; ".join(problems))
         elif result.saved:
-            flash("SEKAI rec に送信しました。自己ベスト更新として保存されました。")
+            message = "SEKAI rec に送信しました。自己ベスト更新として保存されました。"
         else:
-            flash("SEKAI rec に送信しました。自己ベスト更新ではなかったため"
-                  "保存はされていません（正常です）。")
+            message = ("SEKAI rec に送信しました。自己ベスト更新ではなかったため"
+                       "保存はされていません（正常です）。")
+        return {"ok": True, "saved": bool(result.saved),
+                "locked": bool(result.saved), "error_code": None,
+                "message": message, "problems": problems}
+
+    @app.route("/entries/<path:key>/send", methods=["POST"])
+    def send(key):
+        user = current_user() or abort(401)
+        check_csrf()
+        entry = find_user_entry(user["id"], key) or abort(404)
+        try:
+            player_index = int(request.form.get("player_index", "0"))
+        except ValueError:
+            player_index = 0
+        result = perform_send(user["id"], entry, player_index)
+        flash(result["message"],
+              "error" if not result["ok"] or result["problems"] else "info")
+        if result.get("redirect_confirm"):
+            return redirect(url_for("confirm_page", key=key))
         return redirect(url_for("index"))
+
+    # ---- 内部API（bot / bot-mini の送信ボタン用） ----
+    def internal_authorized():
+        """共有シークレットが一致すれば True。未設定なら None（無効）。"""
+        secret = cfg.get("internal_secret")
+        if not secret:
+            return None
+        sent = request.headers.get("X-Internal-Secret", "")
+        return bool(sent) and secrets.compare_digest(sent, secret)
+
+    def internal_guard():
+        authorized = internal_authorized()
+        if authorized is None:
+            return {"error": "internal_disabled"}, 503
+        if not authorized:
+            return {"error": "forbidden"}, 403
+        return None
+
+    def serialize_entry(entry):
+        state = entry.get("state") or {}
+        return {
+            "key": entry["key"],
+            "kind": entry["kind"],
+            "song_title": entry.get("song_title"),
+            "difficulty": entry.get("difficulty"),
+            "level": entry.get("level"),
+            "players": [
+                {"name": p.get("name"),
+                 **{k: p.get(k) for k in COUNT_KEYS}}
+                for p in entry["players"]
+            ],
+            "status": entry.get("status", "pending"),
+            "sent_saved": bool(state.get("sent_saved")),
+            "locked": locked(entry),
+            "complete": _values_complete(entry),
+            "selected_player": state.get("selected_player"),
+        }
+
+    @app.route("/internal/registered")
+    def internal_registered():
+        guard = internal_guard()
+        if guard:
+            return guard
+        user_id = request.args.get("user_id", "")
+        if not user_id:
+            return {"error": "user_id_required"}, 400
+        return {"registered": store.has_token(user_id)}
+
+    @app.route("/internal/entries/by-message", methods=["POST"])
+    def internal_entries_by_message():
+        guard = internal_guard()
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        user_id = str(body.get("user_id") or "")
+        message_id = str(body.get("message_id") or "")
+        if not user_id or not message_id:
+            return {"error": "user_id_and_message_id_required"}, 400
+        author_id, matched = find_message_entries(message_id)
+        # エントリ内容は投稿者本人にだけ返す。author_id は bot が
+        # 「投稿者本人のみ」の案内を出すための照合用
+        entries = ([serialize_entry(e) for e in matched]
+                   if author_id == user_id else [])
+        return {
+            "author_id": author_id,
+            "has_token": store.has_token(user_id),
+            "entries": entries,
+        }
+
+    @app.route("/internal/send", methods=["POST"])
+    def internal_send():
+        guard = internal_guard()
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        user_id = str(body.get("user_id") or "")
+        message_id = str(body.get("message_id") or "")
+        entry_key = str(body.get("entry_key") or "")
+        try:
+            player_index = int(body.get("player_index", 0))
+        except (TypeError, ValueError):
+            player_index = -1
+        if not user_id or not message_id or not entry_key:
+            return {"error": "missing_fields"}, 400
+        author_id, matched = find_message_entries(message_id)
+        if author_id != user_id:
+            return {"ok": False, "saved": False, "locked": False,
+                    "error_code": "not_author",
+                    "message": "投稿者本人のみ送信できます。",
+                    "problems": []}, 403
+        entry = next((e for e in matched if e["key"] == entry_key), None)
+        if entry is None:
+            return {"ok": False, "saved": False, "locked": False,
+                    "error_code": "entry_not_found",
+                    "message": "このリザルトが見つかりません。"
+                               "投稿から30日を過ぎている可能性があります。",
+                    "problems": []}, 404
+        result = perform_send(user_id, entry, player_index,
+                              require_confirmed=False)
+        result.pop("redirect_confirm", None)
+        return result
 
     return app
 
