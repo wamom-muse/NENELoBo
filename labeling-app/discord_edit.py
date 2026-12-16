@@ -619,7 +619,12 @@ def render_card_png(payload):
     req = urllib.request.Request(
         RENDER_CARD_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            # OCR APIキー（設定時のみ。docs/api.md）
+            **({"X-API-Key": os.environ["OCR_API_KEY"]}
+               if os.environ.get("OCR_API_KEY") else {}),
+        },
         method="POST",
     )
     try:
