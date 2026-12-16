@@ -168,7 +168,8 @@ def render_single_embed(counts, song_title, difficulty, level=None):
     }
 
 
-def _api_request(method, path, body=None, raw_data=None, content_type=None):
+def _api_request(method, path, body=None, raw_data=None, content_type=None,
+                 token=None):
     """Discord API を叩き、(HTTPステータス, JSON or テキスト) を返す。
 
     ネットワークエラー等では (None, 理由) を返す。429 のときは
@@ -181,7 +182,7 @@ def _api_request(method, path, body=None, raw_data=None, content_type=None):
             if raw_data is not None
             else (json.dumps(body).encode("utf-8") if body is not None else None),
             headers={
-                "Authorization": f"Bot {TOKEN}",
+                "Authorization": f"Bot {token or TOKEN}",
                 "Content-Type": content_type or "application/json",
                 # User-Agent が無い（urllib のデフォルト）だと discord.com の
                 # Cloudflare に 403 (error code 1010) で弾かれるため、明示する
@@ -320,14 +321,15 @@ def render_card_png(payload):
 
 
 def edit_message_card(channel_id, message_id, png, rate_mode, content="",
-                      components=None):
+                      components=None, token=None):
     """添付画像を新しいカード PNG に差し替える（multipart PATCH）。
 
     attachments に新ファイルだけを指定することで旧添付が置き換わる。
     components を渡すとそれで差し替える（[] でボタン除去。掃除用）。
     成功で (True, 'ok')、それ以外は (False, 理由)。
+    token を渡すとその bot 名義で編集する（bot-mini 投稿の差し替え用）。
     """
-    if not TOKEN:
+    if not (token or TOKEN):
         return False, "skipped"
     payload = {
         "content": content,
@@ -354,6 +356,7 @@ def edit_message_card(channel_id, message_id, png, rate_mode, content="",
         f"/channels/{channel_id}/messages/{message_id}",
         raw_data=body,
         content_type=f"multipart/form-data; boundary={boundary}",
+        token=token,
     )
     if status == 200:
         return True, "ok"
@@ -378,16 +381,16 @@ def sync_card_message(discord_info, counts, song_title, difficulty, level):
     return ok, status
 
 
-def get_message_content(channel_id, message_id):
+def get_message_content(channel_id, message_id, token=None):
     """メッセージ本文を取得する。(成功か, 理由, 本文) を返す。
 
     掃除スクリプトが、本文（メドレーのメンション等）を保ったまま
     カードを差し替えたり、メッセージ削除済み（404）を判定したりする用。
     """
-    if not TOKEN:
+    if not (token or TOKEN):
         return False, "skipped", ""
     status, resp = _api_request(
-        "GET", f"/channels/{channel_id}/messages/{message_id}")
+        "GET", f"/channels/{channel_id}/messages/{message_id}", token=token)
     if status == 200 and isinstance(resp, dict):
         return True, "ok", resp.get("content") or ""
     return False, (f"HTTP {status}: {resp}" if status else str(resp)), ""
