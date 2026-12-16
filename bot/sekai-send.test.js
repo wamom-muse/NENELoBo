@@ -17,13 +17,15 @@ const USER = '111111111111111111';
 const OTHER = '222222222222222222';
 const ENV = { DASHBOARD_SESSION_SECRET: 'session-secret-for-test' };
 
+// 難易度はプレイヤーごと。level は dashboard がマスターから引いた表示用値
 const soloEntry = {
   key: 'img:solo.png',
   kind: 'solo',
   song_title: 'ジェヘナ',
-  difficulty: 'APPEND',
-  level: 31,
-  players: [{ name: 'Player_1', perfect: 1614, great: 19, good: 0, bad: 0, miss: 0 }],
+  players: [{
+    name: 'Player_1', difficulty: 'APPEND', level: 31,
+    perfect: 1614, great: 19, good: 0, bad: 0, miss: 0,
+  }],
   status: 'pending',
   sent_saved: false,
   locked: false,
@@ -112,6 +114,7 @@ test('確認画面に曲・判定・ダッシュボード案内が入る', () =>
   const msg = buildConfirmMessage(soloEntry, 0, '20', 'https://example.com');
   assert.match(msg.content, /この内容でプロセカレートへ送信しますか？/);
   assert.match(msg.content, /ジェヘナ/);
+  assert.match(msg.content, /\*\*ジェヘナ\*\* APPEND Lv\.31/);
   assert.match(msg.content, /PERFECT 1614/);
   assert.match(msg.content, /違う場合はダッシュボードで修正してください: https:\/\/example\.com/);
   const buttons = msg.components[0].toJSON().components;
@@ -184,8 +187,8 @@ test('マルチは行選択、メドレーは曲選択を出す', async () => {
     key: 'card:30',
     kind: 'multi',
     players: [
-      { name: 'Alice', perfect: 1614, great: 19, good: 0, bad: 0, miss: 0 },
-      { name: 'Bob', perfect: 1600, great: 30, good: 3, bad: 0, miss: 0 },
+      { name: 'Alice', difficulty: 'APPEND', level: 31, perfect: 1614, great: 19, good: 0, bad: 0, miss: 0 },
+      { name: 'Bob', difficulty: 'MASTER', level: 30, perfect: 1600, great: 30, good: 3, bad: 0, miss: 0 },
     ],
   };
   const { fetchImpl } = fakeFetch([
@@ -200,6 +203,12 @@ test('マルチは行選択、メドレーは曲選択を出す', async () => {
   const menu = selectScreen.components[0].toJSON().components[0];
   assert.equal(menu.custom_id, 'sekai-send-player:30:card%3A30');
   assert.equal(menu.options.length, 2);
+  // 行選択の説明に各自の難易度・レベルが出る
+  assert.match(menu.options[0].description, /^APPEND Lv\.31 ・ PERFECT 1614/);
+  assert.match(menu.options[1].description, /^MASTER Lv\.30 ・ PERFECT 1600/);
+  // 見出しは曲名のみ（難易度は各自）
+  assert.match(selectScreen.content, /\*\*ジェヘナ\*\*/);
+  assert.doesNotMatch(selectScreen.content, /APPEND|MASTER/);
 
   const medleyEntries = [
     { ...soloEntry, kind: 'medley' },
@@ -217,6 +226,7 @@ test('マルチは行選択、メドレーは曲選択を出す', async () => {
   const menu2 = entrySelect.components[0].toJSON().components[0];
   assert.equal(menu2.custom_id, 'sekai-send-entry:50');
   assert.equal(menu2.options.length, 2);
+  assert.match(menu2.options[0].label, /ジェヘナ APPEND/);
   assert.match(menu2.options[1].label, /テトリス/);
 });
 
@@ -264,4 +274,54 @@ test('マルチ行選択は名前ラベルと名前切り抜き添付を持つ',
     ['1人目 ねこまんま（切断）', '2人目 A(*≧ω≦)', '3人目']);
   assert.equal(screen.files.length, 2);
   assert.deepEqual(screen.files.map(f => f.name), ['name-1.png', 'name-2.png']);
+});
+
+test('マルチ難易度混在（Calc.）: 行選択と確認画面に各自の難易度・レベルが出る', async () => {
+  const calc = {
+    key: 'card:40',
+    kind: 'multi',
+    song_title: 'Calc.',
+    players: [
+      { name: 'Alice', difficulty: 'MASTER', level: 32, perfect: 1000, great: 10, good: 0, bad: 0, miss: 0 },
+      { name: 'Bob', difficulty: 'EXPERT', level: 28, perfect: 900, great: 20, good: 0, bad: 0, miss: 0 },
+      { name: 'Carol', difficulty: null, level: null, disconnected: true, perfect: 0, great: 0, good: 0, bad: 0, miss: 0 },
+    ],
+    status: 'pending',
+    sent_saved: false,
+    locked: false,
+    complete: true,
+  };
+  const { fetchImpl } = fakeFetch([
+    ['/internal/entries/by-message',
+      { author_id: USER, has_token: true, entries: [calc] }],
+  ]);
+  const deps = { fetchImpl, env: ENV, dashboardUrl: 'https://example.com' };
+
+  const open = fakeInteraction({ customId: 'sekai-send', messageId: '40' });
+  await handleSekaiSendInteraction(open, deps);
+  const selectScreen = open.replies.at(-1);
+  assert.match(selectScreen.content, /\*\*Calc\.\*\*/);
+  const menu = selectScreen.components[0].toJSON().components[0];
+  assert.match(menu.options[0].description, /^MASTER Lv\.32 ・ PERFECT 1000/);
+  assert.match(menu.options[1].description, /^EXPERT Lv\.28 ・ PERFECT 900/);
+  // 切断・null は難易度表示なし
+  assert.match(menu.options[2].label, /Carol（切断）/);
+  assert.match(menu.options[2].description, /^PERFECT 0/);
+  assert.doesNotMatch(menu.options[2].description, /Lv\.|難易度/);
+
+  // MASTER の行を選ぶと確認画面も MASTER Lv.32
+  const pickMaster = fakeInteraction({
+    customId: 'sekai-send-player:40:card%3A40', values: ['0'], messageId: '40',
+  });
+  await handleSekaiSendInteraction(pickMaster, deps);
+  assert.match(pickMaster.replies.at(-1).content, /あなたの行: 1人目 Alice/);
+  assert.match(pickMaster.replies.at(-1).content, /\*\*Calc\.\*\* MASTER Lv\.32/);
+
+  // EXPERT の行を選ぶと確認画面も EXPERT Lv.28
+  const pickExpert = fakeInteraction({
+    customId: 'sekai-send-player:40:card%3A40', values: ['1'], messageId: '40',
+  });
+  await handleSekaiSendInteraction(pickExpert, deps);
+  assert.match(pickExpert.replies.at(-1).content, /あなたの行: 2人目 Bob/);
+  assert.match(pickExpert.replies.at(-1).content, /\*\*Calc\.\*\* EXPERT Lv\.28/);
 });
