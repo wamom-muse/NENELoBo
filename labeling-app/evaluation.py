@@ -3,6 +3,21 @@
 labeling-app の /api/evaluate と、CLI の evaluate.py の両方から使う。
 ペアの形: {"image": str, "label": dict, "prediction": dict | None}
 prediction は bot が保存した OCR 結果（{"results": [...]} 形式）。
+
+難易度はプレイヤー単位で正誤を数える。定義:
+- 真値（ラベル）difficulty が null のプレイヤーは分母から外し、
+  unknown_truth として別に数える。真値が判明している割合を
+  coverage（カバー率）として併記する。
+- 予測 difficulty が null（行自体が無い場合含む）は、真値が判明して
+  いれば不正解として数え、null_predictions にも数える。
+- 画像単位の完全一致は、曲名一致・判定数一致に加え、真値が判明して
+  いる全プレイヤーの難易度が一致していることを条件とする
+  （真値不明のプレイヤーは完全一致を妨げない）。
+
+旧形式ラベル・旧予測も読める。load_pairs に総ノーツ数表を渡すと
+旧形式を新形式へ正規化してから評価する（複数人ラベルの難易度逆引き、
+旧予測の難易度コピーの個別逆引き）。渡さない場合、旧形式複数人
+ラベルの真値難易度は不明として扱う。
 """
 import json
 import unicodedata
@@ -10,6 +25,8 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+
+import label_format
 
 COUNT_KEYS = ("perfect", "great", "good", "bad", "miss")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -50,18 +67,22 @@ def evaluate_pairs(pairs):
     evaluated = [p for p in pairs if p.get("prediction") is not None]
 
     title_match = title_total = title_null = 0
-    diff_match = diff_total = diff_null = 0
+    # 難易度はプレイヤー単位。真値不明は分母から外しカバー率を別表示
+    diff_match = diff_total = diff_null = diff_unknown_truth = 0
+    diff_truth_rows = 0
     count_stat = {k: {"match": 0, "total": 0} for k in COUNT_KEYS}
     rows_match = rows_total = 0
     images_full = 0
     details = []
 
     for pair in evaluated:
-        label = pair["label"]
+        # 旧形式ラベルでも読めるよう新形式へ寄せる（マスター無しの
+        # 正規化では旧形式複数人の真値難易度は不明になる）
+        label = label_format.normalize_label(pair["label"])
         pred_rows = _pred_players(pair["prediction"])
         first = pred_rows[0] if pred_rows else {}
 
-        # 曲名・難易度は先頭プレイヤーの予測と比較する
+        # 曲名は共通なので先頭プレイヤーの予測と比較する
         t_pred, t_truth = _norm_title(first.get("song_title")), _norm_title(label.get("song_title"))
         title_total += 1
         if t_pred is None:
@@ -70,17 +91,11 @@ def evaluate_pairs(pairs):
         if title_ok:
             title_match += 1
 
-        d_pred, d_truth = _norm_diff(first.get("song_difficulty")), _norm_diff(label.get("difficulty"))
-        diff_total += 1
-        if d_pred is None:
-            diff_null += 1
-        diff_ok = d_pred is not None and d_pred == d_truth
-        if diff_ok:
-            diff_match += 1
-
-        # 判定数（プレイヤー行ごと）
+        # 判定数と難易度（プレイヤー行ごと）
         truth_rows = label.get("players") or []
         player_diffs = []
+        difficulty_players = []
+        diff_ok = True
         rows_ok = len(pred_rows) == len(truth_rows)
         for i, trow in enumerate(truth_rows):
             prow = pred_rows[i] if i < len(pred_rows) else {}
@@ -99,6 +114,27 @@ def evaluate_pairs(pairs):
             else:
                 rows_match += 1
 
+            d_pred = _norm_diff(prow.get("song_difficulty"))
+            d_truth = _norm_diff(trow.get("difficulty"))
+            diff_truth_rows += 1
+            if d_truth is None:
+                diff_unknown_truth += 1
+                difficulty_players.append(
+                    {"player": i + 1, "pred": d_pred, "truth": None,
+                     "ok": None})
+                continue
+            diff_total += 1
+            if d_pred is None:
+                diff_null += 1
+            ok = d_pred is not None and d_pred == d_truth
+            if ok:
+                diff_match += 1
+            else:
+                diff_ok = False
+            difficulty_players.append(
+                {"player": i + 1, "pred": d_pred, "truth": d_truth,
+                 "ok": ok})
+
         full = bool(title_ok and diff_ok and rows_ok)
         if full:
             images_full += 1
@@ -107,7 +143,7 @@ def evaluate_pairs(pairs):
                 "image": pair["image"],
                 "full_match": full,
                 "title": {"pred": t_pred, "truth": t_truth, "ok": title_ok},
-                "difficulty": {"pred": d_pred, "truth": d_truth, "ok": diff_ok},
+                "difficulty": {"ok": diff_ok, "players": difficulty_players},
                 "player_diffs": player_diffs,
                 "extra_pred_players": max(0, len(pred_rows) - len(truth_rows)),
             }
@@ -129,6 +165,13 @@ def evaluate_pairs(pairs):
             "total": diff_total,
             "rate": _rate(diff_match, diff_total),
             "null_predictions": diff_null,
+            "unknown_truth": diff_unknown_truth,
+            # 真値難易度が判明しているプレイヤーの割合
+            "coverage": {
+                "match": diff_total,
+                "total": diff_truth_rows,
+                "rate": _rate(diff_total, diff_truth_rows),
+            },
         },
         "counts": {
             k: {"match": v["match"], "total": v["total"], "rate": _rate(v["match"], v["total"])}
@@ -140,11 +183,13 @@ def evaluate_pairs(pairs):
     }
 
 
-def load_pairs(images_dir):
+def load_pairs(images_dir, total_notes_map=None):
     """データディレクトリから (label, prediction) のペアを読み込む。
 
     ラベルは <画像名>.json、予測はラベル内の prediction か、
-    無ければ <画像名>.ocr.json を使う。
+    無ければ <画像名>.ocr.json を使う。total_notes_map（曲名 ->
+    {難易度: 総ノーツ数}）を渡すと、旧形式ラベル・旧予測を新形式へ
+    正規化してから返す。
     """
     images_dir = Path(images_dir)
     pairs = []
@@ -159,7 +204,7 @@ def load_pairs(images_dir):
                 label = json.load(f)
         except Exception:
             continue
-        prediction = label.get("prediction")
+        prediction = label.get("prediction") if isinstance(label, dict) else None
         if prediction is None:
             ocr_file = images_dir / (img.name + ".ocr.json")
             if ocr_file.exists():
@@ -168,6 +213,11 @@ def load_pairs(images_dir):
                         prediction = json.load(f)
                 except Exception:
                     prediction = None
+        if total_notes_map is not None:
+            label = label_format.normalize_label(label, total_notes_map)
+            if prediction is not None:
+                prediction = label_format.normalize_prediction(
+                    prediction, total_notes_map)
         pairs.append({"image": img.name, "label": label, "prediction": prediction})
     return pairs
 
