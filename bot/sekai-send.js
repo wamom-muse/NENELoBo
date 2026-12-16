@@ -13,6 +13,7 @@
 import { createHmac } from 'crypto';
 import {
   ActionRowBuilder,
+  AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
   StringSelectMenuBuilder,
@@ -156,6 +157,40 @@ export function entrySummary(entry, playerIndex = 0) {
   return `**${title}** ${entry.difficulty || '難易度不明'}${level}\n${counts}`;
 }
 
+/**
+ * 行の表示名。名前OCRは記号名で崩れることがあるため、
+ * 「n人目」を必ず併記して行を特定できるようにする。
+ */
+export function playerLabel(player, index) {
+  const base = `${index + 1}人目` + (player?.name ? ` ${player.name}` : '');
+  return base + (player?.disconnected ? '（切断）' : '');
+}
+
+/**
+ * 名前切り抜き画像の添付（1人目から順）。
+ * 記号名はOCRテキストより切り抜きの目視が確実なため添付する。
+ * 切り抜きが無い行は飛ばす（ファイル名の番号で対応が分かる）。
+ */
+export function nameCropAttachments(entry) {
+  const files = [];
+  (entry.players || []).forEach((player, i) => {
+    const encoded = player?.name_image_base64;
+    if (!encoded) return;
+    try {
+      const buffer = Buffer.from(encoded, 'base64');
+      if (buffer.length) {
+        files.push(new AttachmentBuilder(buffer, {
+          name: `name-${i + 1}.png`,
+          description: `${i + 1}人目の名前`,
+        }));
+      }
+    } catch {
+      // 壊れた切り抜きは添付しないだけ（行選択自体は続ける）
+    }
+  });
+  return files;
+}
+
 function cancelRow() {
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
@@ -169,8 +204,8 @@ function cancelRow() {
 export function buildConfirmMessage(entry, playerIndex, messageId, dashboardUrl) {
   const player = entry.players?.[playerIndex] || {};
   const lines = ['この内容でプロセカレートへ送信しますか？'];
-  if (entry.players.length > 1 && player.name) {
-    lines.push(`あなたの行: ${player.name}`);
+  if (entry.players.length > 1) {
+    lines.push(`あなたの行: ${playerLabel(player, playerIndex)}`);
   }
   lines.push(entrySummary(entry, playerIndex));
   lines.push(`違う場合はダッシュボードで修正してください: ${dashboardUrl}`);
@@ -186,7 +221,7 @@ export function buildConfirmMessage(entry, playerIndex, messageId, dashboardUrl)
       .setLabel('やめる')
       .setStyle(ButtonStyle.Secondary),
   );
-  return { content: lines.join('\n'), components: [row] };
+  return { content: lines.join('\n'), components: [row], attachments: [] };
 }
 
 function buildEntrySelectMessage(entries, messageId) {
@@ -223,13 +258,18 @@ function buildPlayerSelectMessage(entry, messageId) {
         .map(([key, label]) => `${label} ${player[key] ?? '?'}`)
         .join(' ');
       return new StringSelectMenuOptionBuilder()
-        .setLabel((player.name || `Player_${i + 1}`).slice(0, 100))
+        .setLabel(playerLabel(player, i).slice(0, 100))
         .setValue(String(i))
         .setDescription(counts.slice(0, 100));
     }));
+  const files = nameCropAttachments(entry);
   return {
-    content: `あなたはどれですか？\n${entrySummary(entry, 0).split('\n')[0]}`,
+    content: `あなたはどれですか？\n${entrySummary(entry, 0).split('\n')[0]}` +
+      (files.length
+        ? '\n名前の切り抜き画像を添付しました（ファイル名の番号＝何人目か）。'
+        : ''),
     components: [new ActionRowBuilder().addComponents(menu), cancelRow()],
+    ...(files.length ? { files } : {}),
   };
 }
 
@@ -294,7 +334,8 @@ export async function handleSekaiSendInteraction(interaction, options = {}) {
   const userId = String(interaction.user.id);
 
   if (parsed.action === 'cancel') {
-    await interaction.update({ content: 'やめました。', components: [] });
+    await interaction.update(
+      { content: 'やめました。', components: [], attachments: [] });
     return true;
   }
 
