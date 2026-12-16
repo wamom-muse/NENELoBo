@@ -572,7 +572,9 @@ def _redraw(entry, tokens_by_user_id):
             content = fetched
         ok, status = discord_edit.edit_message_card(
             channel_id, message_id, png, entry["rate_mode"],
-            content=content or "", token=token)
+            content=content or "", token=token,
+            components=discord_edit.result_components(
+                entry["rate_mode"], entry.get("state")))
         if ok:
             return True, "ok"
         last_status = status
