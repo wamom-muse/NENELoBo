@@ -124,3 +124,16 @@ EMOJI_9_2=
 EMOJI_9_3=
 EMOJI_9_4=
 EMOJI_9_5=
+# --- ダッシュボード（リザルト確認・SEKAI rec連携） ---
+# 公開URL（Discord OAuth の redirect URI は <公開URL>/auth/callback）
+DASHBOARD_PUBLIC_URL=https://nenelobo.wamom.f5.si
+# Discord OAuth2 の Client ID / Secret（未設定の Client ID は CLIENT_ID を流用）
+DASHBOARD_DISCORD_CLIENT_ID=
+DASHBOARD_DISCORD_CLIENT_SECRET=
+# セッション署名鍵（ランダムな長い文字列。未設定だと再起動でログインが切れる）
+DASHBOARD_SESSION_SECRET=
+# SEKAI rec 連携トークンの暗号化鍵（Fernet 鍵。未設定だとトークン登録が無効になる）
+# 生成: python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+DASHBOARD_TOKEN_ENCRYPTION_KEY=
+# /dashboard コマンドが返すURL（未設定なら DASHBOARD_PUBLIC_URL と同じ想定の既定値）
+DASHBOARD_URL=https://nenelobo.wamom.f5.si

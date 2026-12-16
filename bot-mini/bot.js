@@ -43,6 +43,10 @@ const commands = [
     .setDescription('Botのpingを返します。')
     .toJSON(),
   new SlashCommandBuilder()
+    .setName('dashboard')
+    .setDescription('リザルト確認・SEKAI rec連携ダッシュボードのリンクを返します。')
+    .toJSON(),
+  new SlashCommandBuilder()
     .setName('help')
     .setDescription('このBotの使い方')
     .toJSON(),
@@ -119,7 +123,12 @@ client.on('interactionCreate', async interaction => {
     if (await handleRateToggleInteraction(interaction, OCR_API_URL)) return;
     console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
     if (interaction.isChatInputCommand()) {
-      if (interaction.commandName === 'ping') {
+      if (interaction.commandName === 'dashboard') {
+        await interaction.reply({
+          content: `リザルトの確認・修正とSEKAI recへの送信はこちらからどうぞ。\n${process.env.DASHBOARD_URL || 'https://nenelobo.wamom.f5.si'}`,
+          ephemeral: true,
+        });
+      } else if (interaction.commandName === 'ping') {
     const ping = client.ws.ping;
 
     // 外部テキストファイルを読み込む
@@ -152,6 +161,69 @@ client.on('interactionCreate', async interaction => {
   }
 });
 
+const LABELING_DIR = process.env.LABELING_DIR || '/app/data/labeling/images';
+
+async function saveLabelingImage(buffer, contentType) {
+  try {
+    await fs.mkdir(LABELING_DIR, { recursive: true });
+    const ext = contentType === 'image/jpeg' ? 'jpg'
+      : contentType === 'image/webp' ? 'webp' : 'png';
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const name = `${ts}.${ext}`;
+    await fs.writeFile(`${LABELING_DIR}/${name}`, buffer);
+    return name;
+  } catch (e) {
+    console.error('教師データ用画像の保存に失敗:', e);
+    return null;
+  }
+}
+
+async function savePrediction(imageName, result) {
+  if (!imageName) return;
+  try {
+    const record = { recognized_at: new Date().toISOString(), ...result };
+    await fs.writeFile(
+      `${LABELING_DIR}/${imageName}.ocr.json`,
+      JSON.stringify(record, null, 2),
+    );
+  } catch (e) {
+    console.error('認識結果の保存に失敗:', e);
+  }
+}
+
+async function recordDiscordReply(imageName, replyMsg, originalMessage, format) {
+  if (!imageName || !replyMsg) return;
+  try {
+    const recordPath = `${LABELING_DIR}/${imageName}.ocr.json`;
+    let record = {};
+    try {
+      record = JSON.parse(await fs.readFile(recordPath, 'utf8'));
+    } catch (e) { /* 認識結果ファイルが無い場合は新規に作る */ }
+    record.discord = {
+      channel_id: replyMsg.channel.id,
+      message_id: replyMsg.id,
+      original_message_id: originalMessage ? originalMessage.id : null,
+      author_id: originalMessage?.author?.id ? String(originalMessage.author.id) : null,
+      posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
+      guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
+      format,
+    };
+    await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
+  } catch (e) {
+    console.error('Discordメッセージ情報の記録に失敗:', e);
+  }
+}
+
+function discordMeta(originalMessage, imageName) {
+  const meta = {};
+  if (originalMessage?.author?.id) meta.author_id = String(originalMessage.author.id);
+  if (originalMessage?.createdAt) meta.posted_at = originalMessage.createdAt.toISOString();
+  if (originalMessage?.id) meta.original_message_id = String(originalMessage.id);
+  if (originalMessage?.guildId) meta.guild_id = String(originalMessage.guildId);
+  if (imageName) meta.image_names = [imageName];
+  return meta;
+}
+
 // メンション＋画像添付メッセージを検知し、画像をPython OCR APIに送信
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
@@ -168,6 +240,7 @@ client.on('messageCreate', async (message) => {
           if (!response || !response.ok) throw new Error(`attachment download failed status=${response ? response.status : 'no response'}`);
           const arrayBuffer = await response.arrayBuffer();
           const buffer = Buffer.from(arrayBuffer);
+          const savedImageName = await saveLabelingImage(buffer, attachment.contentType);
 
           const form = new FormData();
           form.append('image', buffer, { filename: 'image.png', contentType: 'image/png' });
@@ -198,6 +271,7 @@ client.on('messageCreate', async (message) => {
             continue;
           }
 
+          await savePrediction(savedImageName, result);
           if (result && result.results && result.results.length > 0) {
             const okPlayers = result.results.filter(player => !player.error);
             if (okPlayers.length >= 2) {
@@ -209,12 +283,14 @@ client.on('messageCreate', async (message) => {
                   files: [card],
                   components: [rateToggleButton()],
                 });
-                await saveCardState(replyMsg.id, buildCardPayload('team', okPlayers), replyMsg.channel.id);
+                await saveCardState(replyMsg.id, buildCardPayload('team', okPlayers), replyMsg.channel.id, discordMeta(message, savedImageName));
+                await recordDiscordReply(savedImageName, replyMsg, message, 'team-card');
               } else {
-                await message.reply({
+                const replyMsg = await message.reply({
                   content: RESULT_FORMULA_CONTENT,
                   embeds: [buildTeamResultEmbed(okPlayers)],
                 });
+                await recordDiscordReply(savedImageName, replyMsg, message, 'team-embed');
               }
             } else if (okPlayers.length === 1) {
               // 1人だけならスコア・達成率の画像カード（bot本体と同じ書式）
@@ -224,18 +300,21 @@ client.on('messageCreate', async (message) => {
                   files: [card],
                   components: [rateToggleButton()],
                 });
-                await saveCardState(replyMsg.id, buildCardPayload('single', okPlayers), replyMsg.channel.id);
+                await saveCardState(replyMsg.id, buildCardPayload('single', okPlayers), replyMsg.channel.id, discordMeta(message, savedImageName));
+                await recordDiscordReply(savedImageName, replyMsg, message, 'single-card');
               } else {
-                await message.reply({
+                const replyMsg = await message.reply({
                   content: RESULT_FORMULA_CONTENT,
                   embeds: [buildSingleResultEmbed(okPlayers[0])],
                 });
+                await recordDiscordReply(savedImageName, replyMsg, message, 'single-embed');
               }
             } else {
               const reply = result.results.map(player =>
                 `Player_${player.player}: 認識失敗 (${player.error})  [エラー報告](https://docs.google.com/forms/d/e/1FAIpQLScqHbtMLhsVUS69ckg5QSXRTAhTJ4hJsKKyjmpGLLEnL7jxXw/viewform?usp=header)をお願いします。`
               ).join('\n\n');
-              await message.reply(reply);
+              const replyMsg = await message.reply(reply);
+              await recordDiscordReply(savedImageName, replyMsg, message, 'failed');
             }
           } else {
             const errMsg = 'APIレスポンスにエラーが発生しました。resultsが無い、または空配列でした。';

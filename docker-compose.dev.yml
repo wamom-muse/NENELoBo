@@ -64,5 +64,17 @@ services:
       restart_policy:
         condition: on-failure
 
+  dashboard:
+    build: dashboard/.
+    volumes:
+      - ./data:/app/data
+      - ./assets:/app/assets
+    ports:
+      - "127.0.0.1:53751:53751"
+    env_file: .env
+    networks:
+      - botnet-dev
+    restart: always
+
 networks:
   botnet-dev:

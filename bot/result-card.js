@@ -137,7 +137,17 @@ export function cardStateDir() {
   return process.env.CARD_STATE_DIR || '/app/data/card-states';
 }
 
-export async function saveCardState(messageId, payload, channelId = null) {
+// ダッシュボードが投稿者帰属・一覧表示に使う付帯情報。
+// 切替ボタンでの再保存でも消えないよう引き継ぐ。
+const CARD_STATE_META_FIELDS = [
+  'author_id',
+  'posted_at',
+  'original_message_id',
+  'guild_id',
+  'image_names',
+];
+
+export async function saveCardState(messageId, payload, channelId = null, meta = null) {
   try {
     const dir = cardStateDir();
     await fs.mkdir(dir, { recursive: true });
@@ -147,6 +157,10 @@ export async function saveCardState(messageId, payload, channelId = null) {
     const state = { ...payload };
     const channel = channelId || existing.channel_id || state.channel_id;
     if (channel) state.channel_id = String(channel);
+    for (const field of CARD_STATE_META_FIELDS) {
+      const value = meta?.[field] ?? existing[field] ?? state[field];
+      if (value !== undefined && value !== null) state[field] = value;
+    }
     state.created_at =
       existing.created_at || state.created_at || new Date().toISOString();
     await fs.writeFile(

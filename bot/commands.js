@@ -2,13 +2,17 @@ import { REST, Routes, SlashCommandBuilder, EmbedBuilder, PermissionsBitField } 
 import { promises as fs } from 'fs';
 import { performSimpleGachaDraw, performGacha100, performGacha10, calculateCombinationProbability } from './gacha.js';
 import { resetSpoilerRoleAndChannel, setMysekaiChannel } from './events.js';
-import { token, clientId, guildIds } from './config.js';
+import { token, clientId, guildIds, dashboardUrl } from './config.js';
 
 // スラッシュコマンドの定義
 export const commands = [
   new SlashCommandBuilder()
     .setName('nenelobo')
     .setDescription('Botの情報を返します。')
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('dashboard')
+    .setDescription('リザルト確認・SEKAI rec連携ダッシュボードのリンクを返します。')
     .toJSON(),
   new SlashCommandBuilder()
     .setName('gacha')
@@ -70,7 +74,12 @@ export async function registerCommands() {
 // コマンド実行時の処理
 export async function handleInteraction(client, interaction) {  console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
   if (interaction.isChatInputCommand()) {
-  if (interaction.commandName === 'nenelobo') {
+  if (interaction.commandName === 'dashboard') {
+    await interaction.reply({
+      content: `リザルトの確認・修正とSEKAI recへの送信はこちらからどうぞ。\n${dashboardUrl}`,
+      ephemeral: true,
+    });
+  } else if (interaction.commandName === 'nenelobo') {
       await interaction.deferReply({ ephemeral: true });
     const ping = client.ws.ping;
 

@@ -1,0 +1,1134 @@
+"""NENELoBo ダッシュボード。
+
+投稿者本人が自分のリザルトを確認・修正し、確定したものだけを
+本人の SEKAI rec 連携トークンで送信するための Web サービス。
+labeling-app（認証なし・内部向け）とは別サービスとして公開する。
+
+公開経路は Cloudflare Tunnel（https 終端）→ localhost バインドの
+このサービス。直接ポートを LAN に開けないこと。
+"""
+import json
+import os
+import secrets
+import shutil
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from flask import (
+    Flask, abort, redirect, render_template_string, request, send_file,
+    session, url_for,
+)
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+import discord_api
+import entries as entries_mod
+import sekai_rec
+from store import Store, TokenCipher, content_hash
+
+JST = timezone(timedelta(hours=9))
+COUNT_KEYS = sekai_rec.JUDGEMENT_KEYS
+# 1回のリクエストで Discord API へ問い合わせる投稿者特定の上限（キャッシュで収束する）
+AUTHOR_LOOKUP_LIMIT = 100
+
+
+def _env_bool(name, default=False):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def create_app(config=None):
+    app = Flask(__name__)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+
+    data_dir = Path(os.environ.get("DATA_DIR", "/app/data"))
+    cfg = {
+        "images_dir": Path(os.environ.get(
+            "LABELING_IMAGES_DIR", data_dir / "labeling" / "images")),
+        "discarded_dir": Path(os.environ.get(
+            "LABELING_DISCARDED_DIR", data_dir / "labeling" / "discarded")),
+        "card_state_dir": Path(os.environ.get(
+            "CARD_STATE_DIR", data_dir / "card-states")),
+        "assets_dir": Path(os.environ.get("ASSETS_DIR", "/app/assets")),
+        "db_path": Path(os.environ.get(
+            "DASHBOARD_DB_PATH", data_dir / "dashboard" / "dashboard.sqlite3")),
+        "labeling_app_url": os.environ.get(
+            "LABELING_APP_URL", "http://labeling-app:53750"),
+        "public_url": os.environ.get(
+            "DASHBOARD_PUBLIC_URL", "https://nenelobo.wamom.f5.si").rstrip("/"),
+        "discord_client_id": os.environ.get("DASHBOARD_DISCORD_CLIENT_ID")
+        or os.environ.get("CLIENT_ID", ""),
+        "discord_client_secret": os.environ.get(
+            "DASHBOARD_DISCORD_CLIENT_SECRET", ""),
+        "bot_tokens": [
+            os.environ.get("DISCORD_TOKEN", ""),
+            os.environ.get("MINI_DISCORD_TOKEN", ""),
+        ],
+        "dev_login": _env_bool("DASHBOARD_DEV_LOGIN"),
+        "sekai_post": sekai_rec.post_result,
+        "fetch_message_author": discord_api.fetch_message_author,
+    }
+    if config:
+        cfg.update(config)
+    app.config["DASH"] = cfg
+
+    secret = os.environ.get("DASHBOARD_SESSION_SECRET", "")
+    if not secret:
+        secret = secrets.token_hex(32)
+        app.logger.warning(
+            "DASHBOARD_SESSION_SECRET 未設定のため一時鍵を使います"
+            "（再起動でログインが切れます）")
+    app.secret_key = secret
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=cfg["public_url"].startswith("https://"),
+        PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+    )
+
+    store = Store(cfg["db_path"], cipher=cfg.get("cipher") or TokenCipher())
+    app.config["STORE"] = store
+    if not store.cipher.available:
+        app.logger.warning(
+            "DASHBOARD_TOKEN_ENCRYPTION_KEY 未設定/不正のため、"
+            "SEKAI rec トークン登録は無効です")
+
+    song_cache = {"mtime": None, "titles": [], "table": {}}
+
+    def song_data():
+        assets = cfg["assets_dir"]
+        try:
+            mtime = max(
+                (assets / "musics.json").stat().st_mtime,
+                (assets / "musicDifficulties.json").stat().st_mtime,
+            )
+        except OSError:
+            return [], {}
+        if song_cache["mtime"] != mtime:
+            titles, table = entries_mod.load_song_data(assets)
+            song_cache.update(mtime=mtime, titles=titles, table=table)
+        return song_cache["titles"], song_cache["table"]
+
+    # ---- 認証まわり ----
+    def current_user():
+        user = session.get("user")
+        return user if isinstance(user, dict) and user.get("id") else None
+
+    def csrf_token():
+        if "csrf" not in session:
+            session["csrf"] = secrets.token_urlsafe(32)
+        return session["csrf"]
+
+    def check_csrf():
+        sent = request.form.get("csrf_token", "")
+        if not sent or not secrets.compare_digest(sent, session.get("csrf", "")):
+            abort(400, "CSRFトークンが不正です")
+
+    def flash(message, kind="info"):
+        session.setdefault("flashes", []).append({"kind": kind, "message": message})
+
+    def pop_flashes():
+        return session.pop("flashes", [])
+
+    def redirect_uri():
+        return os.environ.get("DASHBOARD_REDIRECT_URI") or (
+            cfg["public_url"] + "/auth/callback")
+
+    @app.route("/login")
+    def login():
+        if current_user():
+            return redirect(url_for("index"))
+        if not cfg["discord_client_id"] or not cfg["discord_client_secret"]:
+            return render_template_string(
+                LOGIN_HTML, flashes=pop_flashes(), oauth_ready=False,
+                dev_login=cfg["dev_login"], csrf=csrf_token())
+        state = secrets.token_urlsafe(32)
+        session["oauth_state"] = state
+        return redirect(discord_api.authorize_url(
+            cfg["discord_client_id"], redirect_uri(), state))
+
+    @app.route("/auth/callback")
+    def auth_callback():
+        state = request.args.get("state", "")
+        if not state or not secrets.compare_digest(
+                state, session.pop("oauth_state", "")):
+            flash("ログインの状態確認に失敗しました。もう一度お試しください。", "error")
+            return redirect(url_for("index"))
+        code = request.args.get("code", "")
+        access_token = discord_api.exchange_code(
+            cfg["discord_client_id"], cfg["discord_client_secret"],
+            code, redirect_uri()) if code else None
+        user = discord_api.fetch_current_user(access_token) if access_token else None
+        if not user:
+            flash("Discordログインに失敗しました。", "error")
+            return redirect(url_for("index"))
+        session.permanent = True
+        session["user"] = {
+            "id": str(user["id"]),
+            "username": user.get("global_name") or user.get("username") or "",
+        }
+        session["csrf"] = secrets.token_urlsafe(32)
+        return redirect(url_for("index"))
+
+    @app.route("/dev-login")
+    def dev_login():
+        # ローカル確認専用。DASHBOARD_DEV_LOGIN=1 のときだけ有効（本番では絶対に付けない）
+        if not cfg["dev_login"]:
+            abort(404)
+        user_id = request.args.get("user_id", "100000000000000001")
+        session.permanent = True
+        session["user"] = {"id": str(user_id), "username": "dev-user"}
+        session["csrf"] = secrets.token_urlsafe(32)
+        return redirect(url_for("index"))
+
+    @app.route("/logout", methods=["POST"])
+    def logout():
+        check_csrf()
+        session.clear()
+        return redirect(url_for("index"))
+
+    # ---- エントリ解決 ----
+    def resolve_authors(entry_list):
+        """author_id 不明のエントリをキャッシュ／Discord APIで特定する。"""
+        pending = []
+        for entry in entry_list:
+            if entry["author_id"]:
+                continue
+            channel_id = entry.get("channel_id")
+            message_id = entry.get("original_message_id") or entry.get("message_id")
+            if not channel_id or not message_id:
+                continue
+            cached = store.get_author_cache(channel_id, message_id)
+            if cached:
+                if cached["found"] and cached["author_id"]:
+                    entry["author_id"] = cached["author_id"]
+                    if not entry.get("guild_id"):
+                        entry["guild_id"] = cached.get("guild_id")
+                    continue
+                fetched_at = entries_mod.parse_datetime(cached["fetched_at"])
+                if fetched_at and fetched_at > datetime.now(timezone.utc) - timedelta(days=1):
+                    continue  # 見つからなかった分は1日置いて再試行
+            pending.append((entry, channel_id, message_id))
+        pending = pending[:AUTHOR_LOOKUP_LIMIT]
+        if not pending:
+            return
+
+        def lookup(item):
+            entry, channel_id, message_id = item
+            result = cfg["fetch_message_author"](
+                channel_id, message_id, cfg["bot_tokens"])
+            return entry, channel_id, message_id, result
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for entry, channel_id, message_id, result in pool.map(lookup, pending):
+                if result and result.get("author_id"):
+                    entry["author_id"] = result["author_id"]
+                    if not entry.get("guild_id"):
+                        entry["guild_id"] = result.get("guild_id")
+                    store.set_author_cache(
+                        channel_id, message_id, result["author_id"],
+                        result.get("posted_at"), result.get("guild_id"), True)
+                else:
+                    store.set_author_cache(
+                        channel_id, message_id, None, None, None, False)
+
+    def load_user_entries(user_id):
+        now = datetime.now(timezone.utc)
+        all_entries = entries_mod.load_entries(
+            cfg["images_dir"], cfg["card_state_dir"])
+        fresh = [e for e in all_entries if entries_mod.is_within_expiry(e, now)]
+        resolve_authors(fresh)
+        mine = [e for e in fresh if e["author_id"] == str(user_id)]
+        states = store.get_entry_states([e["key"] for e in mine])
+        for entry in mine:
+            state = states.get(entry["key"])
+            entry["state"] = state
+            entry["days_left"] = entries_mod.days_left(entry, now)
+            if state and state.get("corrected"):
+                corrected = state["corrected"]
+                entry["song_title"] = corrected.get("song_title")
+                entry["difficulty"] = corrected.get("difficulty")
+                entry["level"] = corrected.get("level")
+                entry["players"] = corrected.get("players") or entry["players"]
+            entry["status"] = (state or {}).get("status", "pending")
+            entry["posted_at_text"] = (
+                entry["posted_at"].astimezone(JST).strftime("%Y/%m/%d %H:%M")
+                if entry.get("posted_at") else "")
+            entry["discord_url"] = _discord_url(entry)
+        return mine
+
+    def find_user_entry(user_id, key):
+        for entry in load_user_entries(user_id):
+            if entry["key"] == key:
+                return entry
+        return None
+
+    def _discord_url(entry):
+        channel_id = entry.get("channel_id")
+        message_id = entry.get("original_message_id") or entry.get("message_id")
+        if not channel_id or not message_id:
+            return None
+        guild = entry.get("guild_id") or "@me"
+        return f"https://discord.com/channels/{guild}/{channel_id}/{message_id}"
+
+    # ---- ラベル反映 ----
+    def write_label(entry, song_title, difficulty, level, players, source):
+        """修正内容をラベルJSONへ反映する。labeling-app API 経由を優先し、
+        カード再生成同期（discord_edit）も効かせる。失敗時は直接書く。"""
+        image_name = entry.get("image_name")
+        if not image_name:
+            return "skipped"
+        counts_only = [{k: p.get(k) for k in COUNT_KEYS} for p in players]
+        if len(counts_only) <= 4 and cfg["labeling_app_url"]:
+            try:
+                payload = json.dumps({
+                    "song_title": song_title,
+                    "difficulty": difficulty,
+                    "level": "" if level is None else str(level),
+                    "players": counts_only,
+                    "source": source,
+                }, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{cfg['labeling_app_url']}/api/labels/"
+                    f"{urllib.parse.quote(image_name)}",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    if resp.status == 200:
+                        return "ok"
+            except Exception as e:
+                app.logger.warning("labeling-app へのラベル反映に失敗: %s", e)
+        # フォールバック: ラベルJSONを直接書く（Discordカード同期は効かない）
+        label = {
+            "image": image_name,
+            "song_title": song_title,
+            "difficulty": difficulty,
+            "level": "" if level is None else str(level),
+            "players": counts_only,
+            "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
+            "source": source,
+        }
+        prediction_path = cfg["images_dir"] / (image_name + ".ocr.json")
+        try:
+            with open(prediction_path, encoding="utf-8") as f:
+                label["prediction"] = json.load(f)
+        except Exception:
+            pass
+        with open(cfg["images_dir"] / (image_name + ".json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(label, f, ensure_ascii=False, indent=2)
+        return "direct"
+
+    def discard_image(entry):
+        image_name = entry.get("image_name")
+        if not image_name:
+            return
+        if cfg["labeling_app_url"]:
+            try:
+                req = urllib.request.Request(
+                    f"{cfg['labeling_app_url']}/api/discard/"
+                    f"{urllib.parse.quote(image_name)}",
+                    data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception as e:
+                app.logger.warning("labeling-app への対象外移動に失敗: %s", e)
+        cfg["discarded_dir"].mkdir(parents=True, exist_ok=True)
+        for suffix in ("", ".json", ".ocr.json"):
+            src = cfg["images_dir"] / (image_name + suffix)
+            if src.exists():
+                shutil.move(str(src), str(cfg["discarded_dir"] / src.name))
+
+    # ---- 画面 ----
+    @app.route("/")
+    def index():
+        user = current_user()
+        if not user:
+            return render_template_string(
+                LOGIN_HTML, flashes=pop_flashes(),
+                oauth_ready=bool(cfg["discord_client_id"]
+                                 and cfg["discord_client_secret"]),
+                dev_login=cfg["dev_login"], csrf=csrf_token())
+        titles, _table = song_data()
+        return render_template_string(
+            INDEX_HTML,
+            user=user,
+            flashes=pop_flashes(),
+            csrf=csrf_token(),
+            has_token=store.has_token(user["id"]),
+            token_cipher_ready=store.cipher.available,
+            entries=load_user_entries(user["id"]),
+            titles=titles,
+            difficulties=sekai_rec.DIFFICULTIES,
+            count_keys=COUNT_KEYS,
+        )
+
+    @app.route("/healthz")
+    def healthz():
+        return {"status": "ok"}
+
+    @app.route("/token", methods=["POST"])
+    def save_token():
+        user = current_user() or abort(401)
+        check_csrf()
+        token = request.form.get("token", "").strip()
+        if not token:
+            flash("トークンが空です。", "error")
+        elif not store.cipher.available:
+            flash("サーバー側の暗号化鍵が未設定のため、トークンを保存できません。"
+                  "管理者に連絡してください。", "error")
+        else:
+            store.set_token(user["id"], token)
+            flash("SEKAI rec 連携トークンを保存しました。"
+                  "正しいかどうかは初回送信時に確認されます。")
+        return redirect(url_for("index"))
+
+    @app.route("/token/delete", methods=["POST"])
+    def delete_token():
+        user = current_user() or abort(401)
+        check_csrf()
+        store.delete_token(user["id"])
+        flash("SEKAI rec 連携トークンを削除しました。")
+        return redirect(url_for("index"))
+
+    @app.route("/entries/<path:key>/image")
+    def entry_image(key):
+        user = current_user() or abort(401)
+        entry = find_user_entry(user["id"], key)
+        if not entry or not entry.get("image_name"):
+            abort(404)
+        image_name = entry["image_name"]
+        if image_name != Path(image_name).name:
+            abort(404)
+        path = cfg["images_dir"] / image_name
+        if not path.is_file():
+            abort(404)
+        return send_file(path)
+
+    def locked(entry):
+        state = entry.get("state") or {}
+        return state.get("status") == "sent" and state.get("sent_saved")
+
+    @app.route("/entries/<path:key>/confirm-correct", methods=["POST"])
+    def confirm_correct(key):
+        user = current_user() or abort(401)
+        check_csrf()
+        entry = find_user_entry(user["id"], key) or abort(404)
+        if locked(entry):
+            flash("送信済み（記録更新）のため変更できません。", "error")
+            return redirect(url_for("index"))
+        if not _values_complete(entry):
+            flash("認識結果に不足があるため、そのままでは確定できません。"
+                  "「認識できていません」から修正してください。", "error")
+            return redirect(url_for("index"))
+        if entry.get("image_name") and not entry.get("has_label"):
+            write_label(entry, entry["song_title"], entry["difficulty"],
+                        entry.get("level"), entry["players"], "ocr-confirmed")
+        store.upsert_entry_state(key, user["id"], status="confirmed",
+                                 last_error=None)
+        return redirect(url_for("confirm_page", key=key))
+
+    @app.route("/entries/<path:key>/correct", methods=["POST"])
+    def correct(key):
+        user = current_user() or abort(401)
+        check_csrf()
+        entry = find_user_entry(user["id"], key) or abort(404)
+        if locked(entry):
+            flash("送信済み（記録更新）のため修正できません。", "error")
+            return redirect(url_for("index"))
+        parsed, error = _parse_correction_form(request.form, entry)
+        if error:
+            flash(error, "error")
+            return redirect(url_for("index"))
+        write_label(entry, parsed["song_title"], parsed["difficulty"],
+                    parsed["level"], parsed["players"], "manual")
+        store.upsert_entry_state(
+            key, user["id"], status="confirmed",
+            corrected_json=json.dumps(parsed, ensure_ascii=False),
+            last_error=None)
+        return redirect(url_for("confirm_page", key=key))
+
+    @app.route("/entries/<path:key>/not-result", methods=["POST"])
+    def not_result(key):
+        user = current_user() or abort(401)
+        check_csrf()
+        entry = find_user_entry(user["id"], key) or abort(404)
+        if locked(entry):
+            flash("送信済み（記録更新）のため変更できません。", "error")
+            return redirect(url_for("index"))
+        discard_image(entry)
+        store.upsert_entry_state(key, user["id"], status="not_result")
+        flash("リザルトではないものとして一覧から外しました。")
+        return redirect(url_for("index"))
+
+    @app.route("/entries/<path:key>/confirm")
+    def confirm_page(key):
+        user = current_user() or abort(401)
+        entry = find_user_entry(user["id"], key) or abort(404)
+        return render_template_string(
+            CONFIRM_HTML, user=user, flashes=pop_flashes(), csrf=csrf_token(),
+            entry=entry, has_token=store.has_token(user["id"]),
+            count_keys=COUNT_KEYS)
+
+    @app.route("/entries/<path:key>/send", methods=["POST"])
+    def send(key):
+        user = current_user() or abort(401)
+        check_csrf()
+        entry = find_user_entry(user["id"], key) or abort(404)
+        state = entry.get("state") or {}
+        if locked(entry):
+            flash("送信済み（記録更新）のため再送できません。", "error")
+            return redirect(url_for("index"))
+        if state.get("status") not in ("confirmed", "send_error", "sent"):
+            flash("先に「正しく認識できています」か修正で確定してください。", "error")
+            return redirect(url_for("index"))
+        token = store.get_token(user["id"])
+        if not token:
+            flash("SEKAI rec 連携トークンが未登録です。先に登録してください。", "error")
+            return redirect(url_for("index"))
+        try:
+            player_index = int(request.form.get("player_index", "0"))
+        except ValueError:
+            player_index = 0
+        if not (0 <= player_index < len(entry["players"])):
+            flash("プレイヤーの選択が不正です。", "error")
+            return redirect(url_for("confirm_page", key=key))
+        player = entry["players"][player_index]
+        counts = {k: player.get(k) for k in COUNT_KEYS}
+        _titles, table = song_data()
+        song_info = table.get((entry["song_title"], entry["difficulty"])) or {}
+        level = entry.get("level")
+        if (level is None or str(level).strip() == "") and song_info.get("level"):
+            level = song_info["level"]
+        total_notes = song_info.get("total_notes")
+        if total_notes and all(isinstance(v, int) for v in counts.values()):
+            if sum(counts.values()) != int(total_notes):
+                flash(f"判定合計（{sum(counts.values())}）が総ノーツ数"
+                      f"（{total_notes}）と合いません。修正してください。", "error")
+                return redirect(url_for("index"))
+        try:
+            full_text = sekai_rec.build_full_text(
+                entry["song_title"], entry["difficulty"], level, counts)
+        except ValueError as e:
+            flash(f"送信できません: {e}", "error")
+            return redirect(url_for("index"))
+        taken_at = entry["posted_at"].astimezone(timezone.utc).isoformat(
+            timespec="seconds")
+        digest = content_hash(entry["song_title"], entry["difficulty"],
+                              counts, taken_at)
+        duplicate = store.find_sent_by_content_hash(
+            user["id"], digest, exclude_entry_key=key)
+        if duplicate:
+            flash("同じ内容の記録が既に送信済み（記録更新）のため、"
+                  "二重送信を止めました。", "error")
+            return redirect(url_for("index"))
+
+        result = cfg["sekai_post"](token, full_text, taken_at)
+        if not result.ok:
+            store.upsert_entry_state(
+                key, user["id"], status="send_error",
+                selected_player=player_index, content_hash=digest,
+                last_error=result.error_code,
+                sent_parsed_json=json.dumps(result.parsed, ensure_ascii=False))
+            flash(f"SEKAI rec への送信に失敗しました（{result.error_code}）。"
+                  "内容を確認して修正・再送してください。", "error")
+            return redirect(url_for("index"))
+        problems = result.verify_against(
+            entry["song_title"], entry["difficulty"], counts)
+        store.upsert_entry_state(
+            key, user["id"], status="sent", selected_player=player_index,
+            content_hash=digest, sent_saved=1 if result.saved else 0,
+            sent_parsed_json=json.dumps(result.parsed, ensure_ascii=False),
+            sent_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            last_error="; ".join(problems) if problems else None)
+        if problems:
+            flash("送信は受理されましたが、parsed が送信値と一致しません: "
+                  + "; ".join(problems), "error")
+        elif result.saved:
+            flash("SEKAI rec に送信しました。自己ベスト更新として保存されました。")
+        else:
+            flash("SEKAI rec に送信しました。自己ベスト更新ではなかったため"
+                  "保存はされていません（正常です）。")
+        return redirect(url_for("index"))
+
+    return app
+
+
+def _values_complete(entry):
+    if not entry.get("song_title") or not entry.get("difficulty"):
+        return False
+    return all(
+        isinstance(player.get(k), int)
+        for player in entry["players"] for k in COUNT_KEYS
+    )
+
+
+def _parse_correction_form(form, entry):
+    song_title = form.get("song_title", "").strip()
+    difficulty = form.get("difficulty", "").strip().upper()
+    level = form.get("level", "").strip()
+    if not song_title:
+        return None, "曲名を入力してください。"
+    if difficulty not in sekai_rec.DIFFICULTIES:
+        return None, "難易度が不正です。"
+    players = []
+    for i, original in enumerate(entry["players"]):
+        player = {"name": form.get(f"p{i}_name", "").strip()
+                  or original.get("name")}
+        for key in COUNT_KEYS:
+            raw = form.get(f"p{i}_{key}", "").strip()
+            try:
+                value = int(raw)
+            except ValueError:
+                return None, f"{key.upper()} は整数で入力してください。"
+            if value < 0:
+                return None, f"{key.upper()} が負数です。"
+            player[key] = value
+        players.append(player)
+    return {
+        "song_title": song_title,
+        "difficulty": difficulty,
+        "level": level or None,
+        "players": players,
+    }, None
+
+
+_BASE_CSS = """
+  :root {
+    color-scheme: light;
+    --bg: #f2f3f7;
+    --surface: #ffffff;
+    --surface-2: #eef0f5;
+    --text: #1c1e26;
+    --muted: #5b6070;
+    --border: #d8dbe4;
+    --accent: #5865f2;
+    --accent-hover: #4752c4;
+    --accent-text: #ffffff;
+    --danger: #c62828;
+    --danger-border: #e3a3a3;
+    --danger-bg: #fdf0f0;
+    --ok-bg: #e6f4ea;
+    --ok-text: #1e6b34;
+    --ok-border: #a8d5b5;
+    --err-bg: #fdecec;
+    --err-text: #a31d1d;
+    --err-border: #f0b4b4;
+    --warn-bg: #fff4e0;
+    --warn-text: #8a5a00;
+    --warn-border: #ecc987;
+    --chip-bg: #eceef4;
+    --chip-text: #3c4152;
+    --shadow: 0 1px 3px rgba(20, 22, 40, .08);
+    --j-perfect: #0e9bb5;
+    --j-great: #d63384;
+    --j-good: #1e7fd9;
+    --j-bad: #1d9e57;
+    --j-miss: #7a7f8f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #16171d;
+      --surface: #21232d;
+      --surface-2: #2a2d3a;
+      --text: #eceef4;
+      --muted: #a6abbd;
+      --border: #383c4d;
+      --accent: #6b78ff;
+      --accent-hover: #7d89ff;
+      --accent-text: #ffffff;
+      --danger: #ff8a8a;
+      --danger-border: #7a3b3b;
+      --danger-bg: #37232a;
+      --ok-bg: #1d3325;
+      --ok-text: #8fd6a4;
+      --ok-border: #2f5c3d;
+      --err-bg: #3a2226;
+      --err-text: #ffa3a3;
+      --err-border: #6e353c;
+      --warn-bg: #3a2f1a;
+      --warn-text: #f2c979;
+      --warn-border: #6b5526;
+      --chip-bg: #2c2f3e;
+      --chip-text: #c9cede;
+      --shadow: 0 1px 3px rgba(0, 0, 0, .45);
+      --j-perfect: #4fd8ee;
+      --j-great: #ff7ab8;
+      --j-good: #6db9f5;
+      --j-bad: #5fd68f;
+      --j-miss: #a6abbd;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #16171d;
+    --surface: #21232d;
+    --surface-2: #2a2d3a;
+    --text: #eceef4;
+    --muted: #a6abbd;
+    --border: #383c4d;
+    --accent: #6b78ff;
+    --accent-hover: #7d89ff;
+    --accent-text: #ffffff;
+    --danger: #ff8a8a;
+    --danger-border: #7a3b3b;
+    --danger-bg: #37232a;
+    --ok-bg: #1d3325;
+    --ok-text: #8fd6a4;
+    --ok-border: #2f5c3d;
+    --err-bg: #3a2226;
+    --err-text: #ffa3a3;
+    --err-border: #6e353c;
+    --warn-bg: #3a2f1a;
+    --warn-text: #f2c979;
+    --warn-border: #6b5526;
+    --chip-bg: #2c2f3e;
+    --chip-text: #c9cede;
+    --shadow: 0 1px 3px rgba(0, 0, 0, .45);
+    --j-perfect: #4fd8ee;
+    --j-great: #ff7ab8;
+    --j-good: #6db9f5;
+    --j-bad: #5fd68f;
+    --j-miss: #a6abbd;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans",
+                 "Noto Sans JP", sans-serif;
+    margin: 0; background: var(--bg); color: var(--text);
+    line-height: 1.55; font-size: 15px;
+  }
+  a { color: var(--accent); }
+  header {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    padding: 10px 16px; background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { font-size: 17px; margin: 0; }
+  header .spacer { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  main { max-width: 920px; margin: 0 auto; padding: 16px 14px 40px; }
+  h2.section { font-size: 16px; margin: 22px 0 10px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px; margin-bottom: 14px;
+    box-shadow: var(--shadow);
+  }
+  .card h2 { font-size: 15px; margin: 0 0 8px; }
+  .card p { margin: 6px 0; }
+  .login-card { max-width: 480px; margin: 48px auto 0; text-align: center;
+                padding: 28px 22px; }
+  .login-card .lead { color: var(--muted); margin-bottom: 18px; }
+  .flash { padding: 10px 14px; border-radius: 10px; margin-bottom: 12px;
+           background: var(--ok-bg); color: var(--ok-text);
+           border: 1px solid var(--ok-border); }
+  .flash.error { background: var(--err-bg); color: var(--err-text);
+                 border-color: var(--err-border); }
+  button {
+    min-height: 42px; padding: 8px 16px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text); cursor: pointer; font-size: 14px; font-weight: 600;
+  }
+  button:hover { filter: brightness(1.04); }
+  button.primary { background: var(--accent); color: var(--accent-text);
+                   border-color: var(--accent); }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { color: var(--danger); border-color: var(--danger-border);
+                  background: var(--danger-bg); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button:focus-visible, a:focus-visible, input:focus-visible,
+  select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #theme-toggle { min-height: 36px; padding: 5px 12px; font-size: 13px; }
+  input, select {
+    min-height: 40px; padding: 7px 10px; border: 1px solid var(--border);
+    border-radius: 8px; font-size: 15px; background: var(--surface);
+    color: var(--text); max-width: 100%;
+  }
+  input[type="radio"] { min-height: auto; accent-color: var(--accent); }
+  .token-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .token-row input { flex: 1 1 260px; }
+  .entry-head { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; }
+  .entry-head > div { min-width: 0; }
+  .entry-head img {
+    width: 240px; max-width: 100%; aspect-ratio: 16 / 9; object-fit: cover;
+    border-radius: 10px; border: 1px solid var(--border); display: block;
+  }
+  .entry-title { font-size: 17px; font-weight: 700; display: flex;
+                 gap: 8px; align-items: center; flex-wrap: wrap; }
+  .meta { font-size: 13px; color: var(--muted); }
+  .meta-row { margin-top: 4px; display: flex; gap: 6px; flex-wrap: wrap;
+              align-items: center; }
+  .chip {
+    display: inline-block; padding: 2px 10px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--chip-text);
+    font-size: 12px; font-weight: 600; border: 1px solid transparent;
+  }
+  .chip.sent { background: var(--ok-bg); color: var(--ok-text);
+               border-color: var(--ok-border); }
+  .chip.confirmed { background: var(--warn-bg); color: var(--warn-text);
+                    border-color: var(--warn-border); }
+  .chip.error { background: var(--err-bg); color: var(--err-text);
+                border-color: var(--err-border); }
+  .chip.expiry { background: var(--warn-bg); color: var(--warn-text);
+                 border-color: var(--warn-border); }
+  .diff {
+    display: inline-block; padding: 2px 10px; border-radius: 6px;
+    font-size: 12px; font-weight: 800; letter-spacing: .04em; color: #fff;
+  }
+  .diff-easy { background: #2e9e5b; }
+  .diff-normal { background: #1e7fd9; }
+  .diff-hard { background: #e08a00; }
+  .diff-expert { background: #d63a3a; }
+  .diff-master { background: #8e44c9; }
+  .diff-append { background: linear-gradient(90deg, #b06ee8, #ef7ac0); }
+  .diff-unknown { background: var(--chip-bg); color: var(--chip-text); }
+  .counts-wrap { overflow-x: auto; margin-top: 10px; max-width: 100%; }
+  table.counts { border-collapse: collapse; font-size: 13px;
+                 font-variant-numeric: tabular-nums; }
+  table.counts td, table.counts th {
+    border: 1px solid var(--border); padding: 4px 10px; text-align: right;
+    white-space: nowrap;
+  }
+  table.counts th { background: var(--surface-2); text-align: left;
+                    font-weight: 700; }
+  table.counts th.j-perfect { color: var(--j-perfect); }
+  table.counts th.j-great { color: var(--j-great); }
+  table.counts th.j-good { color: var(--j-good); }
+  table.counts th.j-bad { color: var(--j-bad); }
+  table.counts th.j-miss { color: var(--j-miss); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;
+             align-items: center; }
+  .correction { display: none; margin-top: 14px;
+                border-top: 1px dashed var(--border); padding-top: 14px; }
+  .correction.open { display: block; }
+  .field { display: flex; gap: 8px; align-items: center; margin-bottom: 10px;
+           flex-wrap: wrap; }
+  .field > label { width: 64px; font-size: 13px; color: var(--muted);
+                   font-weight: 600; }
+  .field .song-input { flex: 1 1 220px; }
+  .count-grid { display: flex; gap: 10px; flex-wrap: wrap; }
+  .count-field { display: flex; flex-direction: column; gap: 2px; }
+  .count-field span { font-size: 11px; font-weight: 800; letter-spacing: .03em; }
+  .count-field .j-perfect { color: var(--j-perfect); }
+  .count-field .j-great { color: var(--j-great); }
+  .count-field .j-good { color: var(--j-good); }
+  .count-field .j-bad { color: var(--j-bad); }
+  .count-field .j-miss { color: var(--j-miss); }
+  .count-input { width: 84px; }
+  .player-option {
+    display: flex; gap: 10px; align-items: center; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; margin-bottom: 8px; background: var(--surface);
+  }
+  .player-option:has(input:checked) {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent) inset;
+    background: var(--surface-2);
+  }
+  @media (max-width: 640px) {
+    main { padding: 12px 10px 32px; }
+    .card { padding: 13px; border-radius: 12px; }
+    .entry-head { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    table.counts { font-size: 12px; width: 100%; }
+    table.counts td, table.counts th { padding: 4px 5px; }
+    .entry-head img { width: 100%; }
+    .actions button { flex: 1 1 auto; }
+    .field > label { width: 100%; }
+    .count-input { width: 72px; }
+    header h1 { font-size: 15px; }
+    .login-card { margin-top: 24px; }
+  }
+"""
+
+_THEME_JS = """
+<script>
+(function () {
+  var saved = null;
+  try { saved = localStorage.getItem('nenelobo-theme'); } catch (e) {}
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.dataset.theme = saved;
+  }
+})();
+function currentThemeMode() {
+  try { return localStorage.getItem('nenelobo-theme') || 'auto'; }
+  catch (e) { return 'auto'; }
+}
+function renderThemeToggle() {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  var labels = { auto: 'テーマ: 自動', light: 'テーマ: ライト', dark: 'テーマ: ダーク' };
+  btn.textContent = labels[currentThemeMode()] || labels.auto;
+}
+function cycleTheme() {
+  var order = ['auto', 'light', 'dark'];
+  var next = order[(order.indexOf(currentThemeMode()) + 1) % order.length];
+  try {
+    if (next === 'auto') localStorage.removeItem('nenelobo-theme');
+    else localStorage.setItem('nenelobo-theme', next);
+  } catch (e) {}
+  if (next === 'auto') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = next;
+  renderThemeToggle();
+}
+document.addEventListener('DOMContentLoaded', renderThemeToggle);
+</script>
+"""
+
+_THEME_TOGGLE = '<button type="button" id="theme-toggle" onclick="cycleTheme()">テーマ: 自動</button>'
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+""" + _THEME_JS + """<title>NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
+<body><header><h1>NENELoBo ダッシュボード</h1><span class="spacer">""" + _THEME_TOGGLE + """</span></header>
+<main>
+{% for f in flashes %}<div class="flash {{ f.kind }}">{{ f.message }}</div>{% endfor %}
+<div class="card login-card">
+  <p class="lead">自分が投稿したリザルトを確認・修正して、SEKAI rec へ送信するためのページです。</p>
+  {% if oauth_ready %}
+  <p><a href="{{ url_for('login') }}"><button class="primary">Discordでログイン</button></a></p>
+  {% else %}
+  <p>Discordログインの設定が未完了です。管理者に連絡してください。</p>
+  {% endif %}
+  {% if dev_login %}<p class="meta">開発用ログインが有効です（本番では無効にしてください）。</p>{% endif %}
+</div>
+</main></body></html>"""
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+""" + _THEME_JS + """<title>NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
+<body>
+<header>
+  <h1>NENELoBo ダッシュボード</h1>
+  <span class="meta">{{ user.username }} さん</span>
+  <span class="spacer">""" + _THEME_TOGGLE + """
+  <form method="post" action="{{ url_for('logout') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <button type="submit">ログアウト</button>
+  </form></span>
+</header>
+<main>
+{% for f in flashes %}<div class="flash {{ f.kind }}">{{ f.message }}</div>{% endfor %}
+
+<div class="card">
+  <h2>SEKAI rec 連携トークン</h2>
+  {% if not token_cipher_ready %}
+  <p>サーバー側の暗号化鍵が未設定のため、トークン登録は現在無効です。管理者に連絡してください。</p>
+  {% elif has_token %}
+  <p>登録済みです（トークンは再表示されません）。正しいかどうかは初回送信時に確認されます。</p>
+  <form method="post" action="{{ url_for('delete_token') }}"
+        onsubmit="return confirm('連携トークンを削除しますか？')">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <button type="submit" class="danger">トークンを削除</button>
+  </form>
+  {% else %}
+  <p>SEKAI rec の連携トークンを登録してください。暗号化して保存し、再表示はしません。</p>
+  <form method="post" action="{{ url_for('save_token') }}" class="token-row">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <input type="password" name="token" autocomplete="off" required
+           placeholder="連携トークン">
+    <button type="submit" class="primary">保存</button>
+  </form>
+  {% endif %}
+</div>
+
+<h2 class="section">あなたのリザルト（投稿から30日以内）</h2>
+{% if not entries %}
+<div class="card"><p>表示できるリザルトがありません。Discordにリザルト画像を投稿するとここに並びます。</p></div>
+{% endif %}
+{% for entry in entries %}
+{% set state = entry.state or {} %}
+{% set locked = entry.status == 'sent' and state.get('sent_saved') %}
+<div class="card">
+  <div class="entry-head">
+    {% if entry.image_name %}
+    <img src="{{ url_for('entry_image', key=entry.key) }}" alt="リザルト画像">
+    {% endif %}
+    <div>
+      <div class="entry-title">
+        <span>{{ entry.song_title or '曲名不明' }}</span>
+        {% if entry.difficulty %}
+        <span class="diff diff-{{ entry.difficulty|lower }}">{{ entry.difficulty }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}</span>
+        {% else %}
+        <span class="diff diff-unknown">難易度不明</span>
+        {% endif %}
+      </div>
+      <div class="meta meta-row">
+        <span>{{ entry.posted_at_text }}</span>
+        <span>{% if entry.kind == 'multi' %}マルチ{% elif entry.kind == 'medley' %}メドレー（曲別）{% else %}ソロ{% endif %}</span>
+        {% if entry.days_left <= 3 %}<span class="chip expiry">あと{{ entry.days_left }}日で一覧から削除</span>{% else %}<span>あと{{ entry.days_left }}日で一覧から削除</span>{% endif %}
+        {% if entry.discord_url %}<a href="{{ entry.discord_url }}" target="_blank" rel="noopener">Discordの投稿</a>{% endif %}
+      </div>
+      <div class="meta-row">
+        {% if entry.status == 'sent' and state.get('sent_saved') %}
+          <span class="chip sent">送信済み・記録更新</span>
+        {% elif entry.status == 'sent' %}
+          <span class="chip sent">送信済み・更新なし</span>
+        {% elif entry.status == 'confirmed' %}
+          <span class="chip confirmed">確定済み・未送信</span>
+        {% elif entry.status == 'send_error' %}
+          <span class="chip error">送信エラー: {{ state.get('last_error') }}</span>
+        {% elif entry.status == 'not_result' %}
+          <span class="chip">リザルトではない</span>
+        {% else %}
+          <span class="chip">未確認</span>
+        {% endif %}
+        {% if entry.has_label %}<span class="chip">ラベル確定済み</span>{% endif %}
+      </div>
+      <div class="counts-wrap"><table class="counts">
+        <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
+        {% for player in entry.players %}
+        <tr>
+          <th>{{ player.name or ('Player_' ~ loop.index) }}</th>
+          {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
+        </tr>
+        {% endfor %}
+      </table></div>
+    </div>
+  </div>
+
+  {% if entry.status != 'not_result' %}
+  <div class="actions">
+    {% if locked %}
+    <span class="meta">送信済み（記録更新）のため変更できません。</span>
+    {% else %}
+    <form method="post" action="{{ url_for('confirm_correct', key=entry.key) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <button type="submit" class="primary">正しく認識できています</button>
+    </form>
+    <button type="button" onclick="toggleCorrection(this)">認識できていません</button>
+    {% if entry.status in ('confirmed', 'send_error', 'sent') %}
+    <a href="{{ url_for('confirm_page', key=entry.key) }}"><button type="button">送信確認へ</button></a>
+    {% endif %}
+    {% endif %}
+  </div>
+
+  {% if not locked %}
+  <div class="correction">
+    <form method="post" action="{{ url_for('correct', key=entry.key) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <div class="field"><label>曲名</label>
+        <input type="text" name="song_title" list="song-titles" required
+               class="song-input" value="{{ entry.song_title or '' }}">
+      </div>
+      <div class="field"><label>難易度</label>
+        <select name="difficulty">
+          {% for d in difficulties %}
+          <option value="{{ d }}" {% if entry.difficulty == d %}selected{% endif %}>{{ d }}</option>
+          {% endfor %}
+        </select>
+        <label>Lv.</label>
+        <input type="number" name="level" min="1" max="40" class="count-input"
+               value="{{ entry.level if entry.level is not none else '' }}">
+      </div>
+      {% for player in entry.players %}
+      {% set pi = loop.index0 %}
+      <div class="field">
+        <label>{{ player.name or ('Player_' ~ loop.index) }}</label>
+        <input type="hidden" name="p{{ pi }}_name" value="{{ player.name or '' }}">
+        <span class="count-grid">
+        {% for k in count_keys %}
+        <span class="count-field"><span class="j-{{ k }}">{{ k.upper() }}</span>
+        <input type="number" name="p{{ pi }}_{{ k }}" min="0" required class="count-input"
+               value="{{ player[k] if player[k] is not none else '' }}"></span>
+        {% endfor %}
+        </span>
+      </div>
+      {% endfor %}
+      <div class="actions">
+        <button type="submit" class="primary">修正</button>
+      </div>
+    </form>
+    <form method="post" action="{{ url_for('not_result', key=entry.key) }}"
+          onsubmit="return confirm('リザルトではないものとして一覧から外しますか？')"
+          class="actions">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <button type="submit" class="danger">これはリザルトではありません</button>
+    </form>
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+{% endfor %}
+<datalist id="song-titles">
+  {% for title in titles %}<option value="{{ title }}">{% endfor %}
+</datalist>
+</main>
+<script>
+function toggleCorrection(button) {
+  const card = button.closest('.card');
+  const panel = card.querySelector('.correction');
+  if (panel) panel.classList.toggle('open');
+}
+</script>
+</body></html>"""
+
+CONFIRM_HTML = """<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+""" + _THEME_JS + """<title>送信確認 - NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
+<body>
+<header><h1>NENELoBo ダッシュボード</h1>
+<span class="meta">{{ user.username }} さん</span>
+<span class="spacer">""" + _THEME_TOGGLE + """</span></header>
+<main>
+{% for f in flashes %}<div class="flash {{ f.kind }}">{{ f.message }}</div>{% endfor %}
+<div class="card">
+  <div class="entry-title"><span>{{ entry.song_title or '曲名不明' }}</span>
+    {% if entry.difficulty %}<span class="diff diff-{{ entry.difficulty|lower }}">{{ entry.difficulty }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}</span>
+    {% else %}<span class="diff diff-unknown">難易度不明</span>{% endif %}</div>
+  <div class="counts-wrap"><table class="counts">
+    <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
+    {% for player in entry.players %}
+    <tr><th>{{ player.name or ('Player_' ~ loop.index) }}</th>
+      {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
+    </tr>
+    {% endfor %}
+  </table></div>
+  {% if not has_token %}
+  <p>SEKAI rec 連携トークンが未登録です。先に一覧画面で登録してください。</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('send', key=entry.key) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    {% if entry.kind == 'multi' %}
+    <p><strong>あなたはどれですか？</strong></p>
+    {% for player in entry.players %}
+    <label class="player-option">
+      <input type="radio" name="player_index" value="{{ loop.index0 }}" required
+             {% if (entry.state or {}).get('selected_player') == loop.index0 %}checked{% endif %}>
+      <span><strong>{{ player.name or ('Player_' ~ loop.index) }}</strong><br>
+      <span class="meta">{% for k in count_keys %}{{ k.upper() }} {{ player[k] }}{% if not loop.last %} / {% endif %}{% endfor %}</span></span>
+    </label>
+    {% endfor %}
+    {% else %}
+    <input type="hidden" name="player_index" value="0">
+    {% endif %}
+    <p><strong>SEKAI recに送信しますか？</strong></p>
+    <p class="meta">送信後の取り消し・修正はできません。自己ベスト更新でない場合は保存されません（正常です）。</p>
+    <div class="actions">
+      <button type="submit" class="primary" {% if not has_token %}disabled{% endif %}>送信する</button>
+      <a href="{{ url_for('index') }}"><button type="button">戻る</button></a>
+    </div>
+  </form>
+</div>
+</main></body></html>"""
+
+
+try:
+    app = create_app()
+except Exception:  # テスト等でデータディレクトリが書けない環境向け
+    app = None
+
+if __name__ == "__main__":
+    port = int(os.environ.get("DASHBOARD_PORT", "53751"))
+    (app or create_app()).run(host="0.0.0.0", port=port)

@@ -6,3 +6,5 @@ assets/*
 .DS_Store
 docker-compose.yml
 bot-mini/data
+node_modules/
+__pycache__/
