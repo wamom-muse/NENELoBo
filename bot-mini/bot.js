@@ -215,6 +215,8 @@ async function recordDiscordReply(imageName, replyMsg, originalMessage, format) 
       posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
       guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
       format,
+      // labeling-app が編集トークンを使い分けるための投稿bot種別
+      bot: 'mini',
     };
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
   } catch (e) {
@@ -223,7 +225,7 @@ async function recordDiscordReply(imageName, replyMsg, originalMessage, format) 
 }
 
 function discordMeta(originalMessage, imageName) {
-  const meta = {};
+  const meta = { bot: 'mini' };
   if (originalMessage?.author?.id) meta.author_id = String(originalMessage.author.id);
   if (originalMessage?.createdAt) meta.posted_at = originalMessage.createdAt.toISOString();
   if (originalMessage?.id) meta.original_message_id = String(originalMessage.id);
