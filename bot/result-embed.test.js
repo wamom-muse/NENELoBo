@@ -12,10 +12,12 @@ const milkCrown = {
   song_difficulty: 'APPEND', song_level: 31,
 };
 
-test('single: スコア・達成率と APPEND の + 表記', () => {
+test('single: スコア・達成率と難易度のみ表示（レベルなし）', () => {
   const embed = buildSingleResultEmbed(milkCrown);
   assert.equal(embed.title, 'スコア・達成率');
-  assert.equal(embed.description, '**ミルククラウン・オン・ソーネチカ** ・ APPEND Lv.31+');
+  // 旧データに song_level が残っていても表示しない
+  assert.equal(embed.description, '**ミルククラウン・オン・ソーネチカ** ・ APPEND');
+  assert.doesNotMatch(embed.description, /Lv\./);
   const byName = Object.fromEntries(embed.fields.map(f => [f.name, f.value]));
   assert.match(byName.PERFECT, /\*\*1,486\*\*（99\.4%）/);
   assert.match(byName.SCORE, /\*\*4,466\*\* \/ 4,485\n99\.58%/);
@@ -52,6 +54,26 @@ test('medley: 合計達成率は総ノーツ加重', () => {
   // 合計 8224 / RATE 99.59%（単純平均 99.585% とは別計算）
   assert.match(embed.description, /合計 \*\*8,224\*\* ・ RATE \*\*99\.59%\*\*/);
   assert.equal(embed.fields.length, 2);
+  assert.match(embed.fields[0].value, /^APPEND ・ /);
+  assert.match(embed.fields[1].value, /^MASTER ・ /);
+  assert.doesNotMatch(embed.fields.map(f => f.value).join('\n'), /Lv\./);
+});
+
+test('team: 難易度は各行に表示し、見出しは曲名のみ（MASTER/EXPERT混在＋切断）', () => {
+  const base = { song_title: 'Calc.', great: 0, good: 0, bad: 0, miss: 0 };
+  const embed = buildTeamResultEmbed([
+    { ...base, name: 'Alice', song_difficulty: 'MASTER', perfect: 1000, score: 3000 },
+    { ...base, name: 'Bob', song_difficulty: 'EXPERT', perfect: 900, score: 2700 },
+    { ...base, name: 'Carol', song_difficulty: null, disconnected: true, perfect: 0, score: 0 },
+  ]);
+  // 同じ曲で難易度が違っても「複数曲」にせず曲名のみ
+  assert.equal(embed.description, '**Calc.**');
+  assert.match(embed.fields[0].value, /^MASTER ・ \*\*3,000\*\*/);
+  assert.match(embed.fields[1].value, /^EXPERT ・ \*\*2,700\*\*/);
+  // 切断・null は難易度表示なし
+  assert.match(embed.fields[2].value, /^\*\*0\*\*/);
+  assert.doesNotMatch(
+    embed.fields.map(f => f.value).join('\n'), /Lv\.|難易度不明/);
 });
 
 test('team: 名前があれば順位表示に使う', () => {
