@@ -46,6 +46,11 @@ def normalize_player(raw, default_name=None):
     player = {"name": raw.get("name") or default_name}
     for key in COUNT_KEYS:
         player[key] = _int_or_none(raw.get(key))
+    # マルチの名前切り抜き（PNG base64）。記号名はOCRが崩れるため
+    # 行特定は切り抜き画像の目視が正。無ければ None（従来表示）。
+    image = raw.get("name_image_base64")
+    player["name_image_base64"] = image if isinstance(image, str) and image else None
+    player["disconnected"] = bool(raw.get("disconnected"))
     return player
 
 
@@ -85,6 +90,12 @@ def _entry_from_image(image_path, prediction, label):
             player = normalize_player(row)
             if i < len(ok_results):
                 player["name"] = ok_results[i].get("name") or player["name"]
+                if not player["name_image_base64"]:
+                    image = ok_results[i].get("name_image_base64")
+                    if isinstance(image, str) and image:
+                        player["name_image_base64"] = image
+                player["disconnected"] = bool(
+                    ok_results[i].get("disconnected"))
             players.append(player)
         label_source = label.get("source")
     else:
