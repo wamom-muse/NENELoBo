@@ -20,6 +20,8 @@ import pytesseract
 from flask import Flask, jsonify, request, send_file
 from rapidfuzz.distance import Levenshtein
 
+from name_extract import extract_player_name
+
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] %(message)s",
@@ -1163,6 +1165,8 @@ def ocr_endpoint():
             break
         processed_img = blackout_positions(processed_img, perfect_positions)
         processed_img = blackout_positions(processed_img, miss_positions)
+    # 名前切り抜きに PERFECT/MISS の位置が要るので、領域と対で保持する
+    region_entries = []
     for perfect_pos, miss_pos in zip(all_perfect_positions, all_miss_positions):
         x_perfect, y_perfect, _, _ = perfect_pos
         _, y_miss, _, h_miss = miss_pos
@@ -1171,8 +1175,11 @@ def ocr_endpoint():
         square_height = int(base_length * 1.2)
         x_label = max(0, x_perfect - int(base_length * 0.1))
         y_label = max(0, y_perfect - int(base_length * 0.1))
-        label_regions.append((x_label, y_label, square_width, square_height))
-    label_regions.sort(key=lambda r: r[0])
+        region_entries.append(
+            ((x_label, y_label, square_width, square_height),
+             perfect_pos, miss_pos))
+    region_entries.sort(key=lambda e: e[0][0])
+    label_regions = [e[0] for e in region_entries]
     logging.info(
         f"抽出された perfect/miss の数: {len(all_perfect_positions)} / {len(all_miss_positions)}"
     )
@@ -1187,9 +1194,20 @@ def ocr_endpoint():
     saved_params = FIXED_PREPROCESS_PARAMS
 
     # パラメータがある場合はそれらを順に使う（最大10件）
-    for region in label_regions:
+    is_multi = len(label_regions) > 1
+    for region, perfect_pos, miss_pos in region_entries:
         logging.info(f"Player_{player_number} の領域開始: {region}")
         x_label, y_label, square_width, square_height = region
+        # マルチのみ名前（OCR＋切り抜き）を取得する。失敗しても判定認識は続ける
+        player_name, name_image_b64 = (None, None)
+        if is_multi:
+            player_name, name_image_b64 = extract_player_name(
+                img, perfect_pos, miss_pos, get_jp_en_reader)
+        name_fields = {}
+        if player_name:
+            name_fields["name"] = player_name
+        if name_image_b64:
+            name_fields["name_image_base64"] = name_image_b64
         crop = img[y_label : y_label + square_height, x_label : x_label + square_width]
         if crop.size == 0:
             logging.warning(
@@ -1278,6 +1296,7 @@ def ocr_endpoint():
                             "bad": bad_val,
                             "miss": miss_val,
                             "score": score,
+                            **name_fields,
                         }
                     )
                     summary_lines.append(
@@ -1315,10 +1334,42 @@ def ocr_endpoint():
                         "bad": bad_val,
                         "miss": miss_val,
                         "score": score,
+                        **name_fields,
                     }
                 )
                 summary_lines.append(
                     f"Player_{player_number}: 状態=正常（低画質フォールバック） \n-# PERFECT={perfect_val}, GREAT={great_val}, GOOD={good_val}, BAD={bad_val}, MISS={miss_val}, スコア={score}"
+                )
+
+        if not ocr_success and is_multi:
+            # 切断プレイヤーは判定が全て0で表示される。PERFECT=0 は通常経路で
+            # 棄却されるため、数字が5つ読めて全て0なら切断行として残す
+            # （名前・切り抜きも付くので行特定に使える。送信は総ノーツ数
+            # 検証で弾かれる）。
+            zero_counts = []
+            for text in ocr_text_list[:5]:
+                digits = re.sub(r"\D", "", str(text))
+                zero_counts.append(int(digits) if digits else None)
+            if len(zero_counts) == 5 and all(v == 0 for v in zero_counts):
+                ocr_success = True
+                all_player_scores.append(
+                    {
+                        "song_difficulty": song_difficulty,
+                        "song_title": song_title,
+                        "song_level": song_level,
+                        "player": player_number,
+                        "perfect": 0,
+                        "great": 0,
+                        "good": 0,
+                        "bad": 0,
+                        "miss": 0,
+                        "score": 0,
+                        "disconnected": True,
+                        **name_fields,
+                    }
+                )
+                summary_lines.append(
+                    f"Player_{player_number}: 状態=切断（判定全て0）"
                 )
 
         if not ocr_success:
@@ -1327,6 +1378,7 @@ def ocr_endpoint():
                     "player": player_number,
                     "error": "スコア認識に失敗（すべての候補でNG）",
                     "ocr_result": ocr_text_list,
+                    **name_fields,
                     **(
                         {
                             "crop_image_base64": debug_crop_b64,

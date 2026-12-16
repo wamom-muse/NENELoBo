@@ -151,7 +151,7 @@ export function buildTeamResultEmbed(players) {
   const entries = players.map((player, i) => {
     const stats = resultStats(player);
     return {
-      name: `Player_${i + 1}`,
+      name: player?.name || `Player_${i + 1}`,
       player,
       ...stats,
       weight: stats.counts.perfect * 1000 + stats.counts.great * 10 +

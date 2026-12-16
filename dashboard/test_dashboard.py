@@ -1,4 +1,5 @@
 """ダッシュボードの単体テスト。Discord OAuth と SEKAI rec 実送信はモック。"""
+import base64
 import json
 import re
 import sys
@@ -532,6 +533,40 @@ class DashboardFlowTest(unittest.TestCase):
         self.login(OTHER)
         self.assertEqual(
             self.client.get(f"/entries/{key}/image").status_code, 404)
+
+
+    def test_multi_name_crop_display_and_route(self):
+        crop_b64 = base64.b64encode(b"\x89PNG name-crop").decode()
+        p1 = player(name="ねこまんま", counts=(0, 0, 0, 0, 0))
+        p1["name_image_base64"] = crop_b64
+        p1["disconnected"] = True
+        p2 = player(name="A(*≧ω≦)", counts=(1109, 17, 0, 0, 0))
+        p2["name_image_base64"] = crop_b64
+        (self.cards / "31.json").write_text(json.dumps({
+            "type": "team", "channel_id": "10", "created_at": iso(NOW),
+            "author_id": USER, "posted_at": iso(NOW),
+            "players": [p1, p2]}, ensure_ascii=False), encoding="utf-8")
+        self.login()
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("1人目 ねこまんま（切断）", html)
+        self.assertIn("2人目 A(*≧ω≦)", html)
+        self.assertIn("/entries/card:31/name-image/0", html)
+        resp = self.client.get("/entries/card:31/name-image/1")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "image/png")
+        self.assertEqual(resp.data, b"\x89PNG name-crop")
+        # 他人のエントリの切り抜きは見えない
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+        self.login(OTHER)
+        self.assertEqual(
+            self.client.get("/entries/card:31/name-image/0").status_code, 404)
+        # 内部APIにも名前・切り抜きが載る（bot の行選択用）
+        resp = self.internal("POST", "/internal/entries/by-message",
+                             {"user_id": USER, "message_id": "31"})
+        players = resp.get_json()["entries"][0]["players"]
+        self.assertEqual(players[0]["name"], "ねこまんま")
+        self.assertTrue(players[0]["disconnected"])
+        self.assertEqual(players[1]["name_image_base64"], crop_b64)
 
 
 if __name__ == "__main__":

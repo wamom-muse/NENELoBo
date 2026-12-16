@@ -12,6 +12,8 @@ bot / bot-mini からの内部API（/internal/*）も持つ。送信ロジック
 トークン復号を bot 側に複製しないためで、Tunnel 経由の外部からは
 叩けないよう共有シークレット（X-Internal-Secret）必須にする。
 """
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -465,6 +467,24 @@ def create_app(config=None):
             abort(404)
         return send_file(path)
 
+    @app.route("/entries/<path:key>/name-image/<int:player_index>")
+    def entry_name_image(key, player_index):
+        """マルチの名前切り抜き画像。本人のエントリの分だけ返す。"""
+        user = current_user() or abort(401)
+        entry = find_user_entry(user["id"], key)
+        if not entry or not (0 <= player_index < len(entry["players"])):
+            abort(404)
+        encoded = entry["players"][player_index].get("name_image_base64")
+        if not encoded:
+            abort(404)
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            abort(404)
+        response = app.response_class(data, mimetype="image/png")
+        response.headers["Cache-Control"] = "private, max-age=3600"
+        return response
+
     def locked(entry):
         state = entry.get("state") or {}
         return state.get("status") == "sent" and state.get("sent_saved")
@@ -683,6 +703,8 @@ def create_app(config=None):
             "level": entry.get("level"),
             "players": [
                 {"name": p.get("name"),
+                 "name_image_base64": p.get("name_image_base64"),
+                 "disconnected": bool(p.get("disconnected")),
                  **{k: p.get(k) for k in COUNT_KEYS}}
                 for p in entry["players"]
             ],
@@ -1032,6 +1054,12 @@ _BASE_CSS = """
     box-shadow: 0 0 0 1px var(--accent) inset;
     background: var(--surface-2);
   }
+  .name-crop {
+    display: block; height: 34px; max-width: 240px; object-fit: contain;
+    object-position: left center; border-radius: 6px; margin-top: 4px;
+    background: #565d7d;
+  }
+  table.counts .name-crop { height: 26px; max-width: 170px; }
   @media (max-width: 640px) {
     main { padding: 12px 10px 32px; }
     .card { padding: 13px; border-radius: 12px; }
@@ -1187,7 +1215,8 @@ INDEX_HTML = """<!DOCTYPE html>
         <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
         {% for player in entry.players %}
         <tr>
-          <th>{{ player.name or ('Player_' ~ loop.index) }}</th>
+          <th>{{ loop.index }}人目{% if player.name %} {{ player.name }}{% endif %}{% if player.disconnected %}（切断）{% endif %}
+            {% if player.name_image_base64 %}<img class="name-crop" alt="{{ loop.index }}人目の名前" src="{{ url_for('entry_name_image', key=entry.key, player_index=loop.index0) }}">{% endif %}</th>
           {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
         </tr>
         {% endfor %}
@@ -1288,7 +1317,8 @@ CONFIRM_HTML = """<!DOCTYPE html>
   <div class="counts-wrap"><table class="counts">
     <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
     {% for player in entry.players %}
-    <tr><th>{{ player.name or ('Player_' ~ loop.index) }}</th>
+    <tr><th>{{ loop.index }}人目{% if player.name %} {{ player.name }}{% endif %}{% if player.disconnected %}（切断）{% endif %}
+      {% if player.name_image_base64 %}<img class="name-crop" alt="{{ loop.index }}人目の名前" src="{{ url_for('entry_name_image', key=entry.key, player_index=loop.index0) }}">{% endif %}</th>
       {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
     </tr>
     {% endfor %}
@@ -1304,7 +1334,8 @@ CONFIRM_HTML = """<!DOCTYPE html>
     <label class="player-option">
       <input type="radio" name="player_index" value="{{ loop.index0 }}" required
              {% if (entry.state or {}).get('selected_player') == loop.index0 %}checked{% endif %}>
-      <span><strong>{{ player.name or ('Player_' ~ loop.index) }}</strong><br>
+      <span><strong>{{ loop.index }}人目{% if player.name %} {{ player.name }}{% endif %}{% if player.disconnected %}（切断）{% endif %}</strong>
+      {% if player.name_image_base64 %}<img class="name-crop" alt="{{ loop.index }}人目の名前" src="{{ url_for('entry_name_image', key=entry.key, player_index=loop.index0) }}">{% endif %}<br>
       <span class="meta">{% for k in count_keys %}{{ k.upper() }} {{ player[k] }}{% if not loop.last %} / {% endif %}{% endfor %}</span></span>
     </label>
     {% endfor %}
