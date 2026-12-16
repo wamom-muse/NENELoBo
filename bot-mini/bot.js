@@ -67,10 +67,12 @@ const unconfiguredLeaveDays = Number.parseInt(
   process.env.MINI_AUTO_LEAVE_UNCONFIGURED_DAYS || '0', 10,
 ) || 0;
 
-// レート制限（ユーザー単位／watchチャンネルのギルド単位、1分あたり）
+// レート制限。ユーザーは1回/2分（プロセカの曲自体が2分以上かかるため）。
+// watchチャンネルは複数人が同時に遊ぶ想定でギルド単位12回/分も併用する。
+const rateIntervalSeconds = intEnv(process.env, 'MINI_RATE_INTERVAL_SECONDS', 120);
 const userLimiter = new RateLimiter({
-  limit: intEnv(process.env, 'MINI_RATE_LIMIT_PER_MINUTE', 6),
-  windowMs: 60 * 1000,
+  limit: 1,
+  windowMs: rateIntervalSeconds * 1000,
 });
 const guildLimiter = new RateLimiter({
   limit: intEnv(process.env, 'MINI_WATCH_RATE_LIMIT_PER_MINUTE', 12),
@@ -497,7 +499,9 @@ async function processImageAttachment({
 }
 
 /**
- * レート制限チェック。超えていたら通知（連投防止付き）して false。
+ * レート制限チェック。超えていたら通知（連投防止付き）して null。
+ * 通ったら { refund } を返し、混雑・エラーで処理されなかった場合は
+ * refund() で今回のカウントを取り消す（2分ロックされないように）。
  * notify は文字列を受け取る送信関数。
  */
 async function checkRateLimit({ invokerId, guildId = null, watch = false, notify }) {
@@ -506,18 +510,29 @@ async function checkRateLimit({ invokerId, guildId = null, watch = false, notify
     if (shouldNotifyLimit(`user:${invokerId}`)) {
       await notify(`短時間に送りすぎです。あと約${Math.ceil(userCheck.retryAfterMs / 1000)}秒待ってから送ってください。`).catch(() => null);
     }
-    return false;
+    return null;
   }
+  let guildCheck = null;
   if (watch && guildId) {
-    const guildCheck = guildLimiter.check(`guild:${guildId}`);
+    guildCheck = guildLimiter.check(`guild:${guildId}`);
     if (!guildCheck.ok) {
+      // ギルド側で弾かれた分はユーザー側も消費しない
+      userLimiter.refund(`user:${invokerId}`, userCheck.at);
       if (shouldNotifyLimit(`guild:${guildId}`)) {
         await notify(`このサーバーの自動計算が混み合っています。あと約${Math.ceil(guildCheck.retryAfterMs / 1000)}秒待ってください。`).catch(() => null);
       }
-      return false;
+      return null;
     }
   }
-  return true;
+  let refunded = false;
+  return {
+    refund() {
+      if (refunded) return;
+      refunded = true;
+      userLimiter.refund(`user:${invokerId}`, userCheck.at);
+      if (guildCheck) guildLimiter.refund(`guild:${guildId}`, guildCheck.at);
+    },
+  };
 }
 
 /** メッセージ経路（メンション／DM／watch）の画像処理。 */
@@ -531,13 +546,13 @@ async function processMessageImages(message, { watch = false } = {}) {
       await message.reply('画像が大きすぎます（10MBまで）。').catch(() => null);
       continue;
     }
-    const allowed = await checkRateLimit({
+    const permit = await checkRateLimit({
       invokerId: message.author.id,
       guildId: message.guildId,
       watch,
       notify: (text) => message.reply(text),
     });
-    if (!allowed) break;
+    if (!permit) break;
     const status = await processImageAttachment({
       attachment,
       originalMessage: message,
@@ -546,6 +561,9 @@ async function processMessageImages(message, { watch = false } = {}) {
       sendFollowup: (payload) => message.channel.send(payload),
       isDebug,
     });
+    // 混雑・エラーで処理されなかった分はレート制限を消費しない
+    // （認識失敗はOCR自体が回っているので数える）
+    if (status !== 'ok') permit.refund();
     if (status === 'ok') processed = true;
   }
   if (watch && processed) {
@@ -576,7 +594,7 @@ client.on('messageCreate', async (message) => {
       if (shouldNotifyLimit(`dm-help:${message.author.id}`)) {
         await message.reply(
           'リザルト画面の画像を送ると、スコアと達成率を計算します。\n' +
-          helpLines(dashboardUrl).slice(3).join('\n'),
+          helpLines(dashboardUrl, rateIntervalSeconds).slice(3).join('\n'),
         ).catch(() => null);
       }
     }
@@ -701,18 +719,19 @@ async function handleCalcInteraction(interaction, attachments, originalMessage) 
     return interaction.followUp(payload);
   };
   for (const attachment of images) {
-    const allowed = await checkRateLimit({
+    const permit = await checkRateLimit({
       invokerId: interaction.user.id,
       notify: (text) => sendReply(text),
     });
-    if (!allowed) break;
-    await processImageAttachment({
+    if (!permit) break;
+    const status = await processImageAttachment({
       attachment,
       originalMessage,
       ownerId: originalMessage?.author?.id || interaction.user.id,
       sendReply,
       sendFollowup: (payload) => interaction.followUp(payload),
     });
+    if (status !== 'ok') permit.refund();
   }
 }
 
@@ -759,7 +778,7 @@ client.on('interactionCreate', async interaction => {
       case 'help': {
         const embed = new EmbedBuilder()
           .setColor(Colors.Blue)
-          .setDescription(helpLines(dashboardUrl).join('\n'));
+          .setDescription(helpLines(dashboardUrl, rateIntervalSeconds).join('\n'));
         await interaction.reply({ embeds: [embed], ephemeral: true });
         break;
       }
