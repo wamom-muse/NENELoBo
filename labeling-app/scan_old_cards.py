@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord_edit
+import label_format
 
 JST = timezone(timedelta(hours=9))
 
@@ -328,7 +329,7 @@ def load_training_records(images_dir):
 
 
 _PLAYER_FIELDS = (
-    "name", "song_title", "song_difficulty", "song_level",
+    "name", "song_title", "song_difficulty",
     "perfect", "great", "good", "bad", "miss", "score",
 )
 
@@ -337,20 +338,24 @@ def _effective_players(record):
     """レコードから描画用プレイヤー dict のリストを作る。
 
     ラベルがあればラベル優先。使えるデータが無ければ None。
+    難易度はプレイヤーごと、song_level は含めない。旧形式ラベル
+    （トップ difficulty/level）・旧予測（難易度コピー・song_level 入り）
+    も正規化して読む（複数人は判定合計から逆引き、できなければ None）。
     返り値: (players, source) / None
     """
+    total_notes_map = label_format.default_total_notes_map()
     label = record.get("label")
     if label is not None:
-        rows = label.get("players")
+        normalized = label_format.normalize_label(label, total_notes_map)
+        rows = normalized.get("players")
         if not isinstance(rows, list) or not rows \
                 or not all(isinstance(r, dict) for r in rows):
             return None
         players = []
         for row in rows:
             player = {
-                "song_title": label.get("song_title"),
-                "song_difficulty": label.get("difficulty"),
-                "song_level": label.get("level"),
+                "song_title": normalized.get("song_title"),
+                "song_difficulty": row.get("difficulty"),
             }
             for key in ("perfect", "great", "good", "bad", "miss"):
                 player[key] = discord_edit._count(row, key)
@@ -359,7 +364,9 @@ def _effective_players(record):
                 player["score"] = score
             players.append(player)
         return players, "label"
-    rows = record["prediction"].get("results")
+    prediction = label_format.normalize_prediction(
+        record["prediction"], total_notes_map)
+    rows = prediction.get("results")
     if not isinstance(rows, list) or not rows \
             or not all(isinstance(r, dict) for r in rows):
         return None
@@ -477,15 +484,13 @@ def _player_summary(player):
         for key in ("perfect", "great", "good", "bad", "miss"))
     title = player.get("song_title") or "曲名不明"
     difficulty = player.get("song_difficulty") or "難易度不明"
-    level = player.get("song_level")
-    level_text = f" Lv.{level}" if level not in (None, "") else ""
-    return f"{title} {difficulty}{level_text} [{counts}]"
+    return f"{title} {difficulty} [{counts}]"
 
 
 def _save_state_file(state_dir, message_id, payload, channel_id,
                      created_at=None):
     """カード状態ファイルを新規保存する（候補復元用）。"""
-    state = dict(payload)
+    state = label_format.strip_song_level(dict(payload))
     state["channel_id"] = str(channel_id)
     state["created_at"] = created_at or datetime.now(JST).isoformat(
         timespec="seconds")
@@ -555,6 +560,8 @@ def _redraw(entry, tokens_by_user_id):
 
     payload = {k: v for k, v in entry["state"].items()
                if k not in ("channel_id", "created_at")}
+    # 旧カード状態の song_level は描画 payload に含めない
+    payload = label_format.strip_song_level(payload)
     payload["rate_mode"] = entry["rate_mode"]
     png = discord_edit.render_card_png(payload)
     if not png:

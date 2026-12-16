@@ -13,13 +13,17 @@ payload 形式:
         {
           "name": "Player_1",            # team のみ（省略可）
           "song_title": "曲名" | null,
-          "song_difficulty": "APPEND" | null,
-          "song_level": 31 | null,
+          "song_difficulty": "APPEND" | null,  # プレイヤーごと（切断等は null）
           "perfect": 1486, "great": 4, "good": 0, "bad": 0, "miss": 5,
           "score": 4466                  # 省略時は判定から計算
         }, ...
       ]
     }
+
+レベルは payload に含めない。描画時に曲名×難易度からマスターデータ
+（/app/assets、環境変数 RESULT_CALC_ASSETS_DIR で差し替え可）で引いて
+表示し、引けなければ難易度のみ表示する。旧 payload の song_level が
+あっても無視する。
 
 不正な payload は ValueError を投げる（呼び出し側で 400 にする）。
 """
@@ -28,6 +32,8 @@ import os
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
+
+from difficulty_resolve import load_level_map
 
 # フォント候補（上から順に探す）。本番コンテナには M PLUS 1 の
 # 可変フォント（wght 100-900）を Dockerfile で取得して入れる。
@@ -166,21 +172,30 @@ def _stats(player, rate_mode="100"):
 
 
 def _difficulty_text(player):
+    """「MASTER Lv.32」形式の表示文字列。レベルはマスターデータから引く。
+
+    難易度が null（切断・逆引き不能）なら「難易度不明」。レベルが
+    引けなければ難易度のみ。payload の song_level は見ない（旧形式互換
+    のため残っていても無視）。
+    """
     difficulty = player.get("song_difficulty")
     if not difficulty:
         return "難易度不明"
     difficulty = str(difficulty).upper()
-    level = player.get("song_level")
-    if level is None or str(level).strip() == "":
+    level = load_level_map().get((player.get("song_title"), difficulty))
+    if level is None:
         return difficulty
     # APPEND はゲーム内表記に合わせて Lv.31+ のように「+」を付ける
-    plus = "+" if difficulty == "APPEND" and "+" not in str(level) else ""
+    plus = "+" if difficulty == "APPEND" else ""
     return f"{difficulty} Lv.{level}{plus}"
 
 
-def _song_text(player):
-    title = player.get("song_title") or "曲名不明"
-    return f"{title} ・ {_difficulty_text(player)}"
+def _team_subtitle(players):
+    """チームカードの見出し。曲名のみ（難易度はプレイヤー行に出す）。"""
+    titles = {p.get("song_title") or "" for p in players}
+    if len(titles) != 1:
+        return "複数曲"
+    return players[0].get("song_title") or "曲名不明"
 
 
 def _text_width(draw, text, font, stroke=0):
@@ -379,11 +394,8 @@ def _ranked(players, rate_mode="100"):
 
 def _render_team(players, rate_mode="100"):
     ranked = _ranked(players, rate_mode)
-    songs = {
-        (p.get("song_title") or "", p.get("song_difficulty") or "")
-        for p in players
-    }
-    subtitle = _song_text(players[0]) if len(songs) == 1 else "複数曲"
+    # 見出しは曲名のみ。難易度はプレイヤーごとに違うので各行に出す
+    subtitle = _team_subtitle(players)
     n = len(ranked)
     if n <= 5:
         height = HEIGHT
@@ -393,7 +405,7 @@ def _render_team(players, rate_mode="100"):
         height = 156 + n * row_h + 56
     img, draw = _base(height, "スコア・達成率（チーム）", subtitle)
     y = 156
-    for rank, tied, name, _player, counts, _total, score, rate in ranked:
+    for rank, tied, name, player, counts, _total, score, rate in ranked:
         label = f"{rank}位  {name}" + ("（同率）" if tied else "")
         _draw_text(draw, (LEFT, y), label, 30, TEXT, bold=True,
                    max_width=600)
@@ -404,7 +416,10 @@ def _render_team(players, rate_mode="100"):
         _draw_text(draw, (RIGHT, y + 4),
                    " - ".join(str(counts[k]) for k in KEYS), 25, MUTED,
                    anchor="ra")
-        _stacked_bar(img, LEFT, y + 52, RIGHT - LEFT, 13, counts)
+        # 難易度（＋マスター由来レベル）は名前の下に。切断等は難易度不明
+        _draw_text(draw, (LEFT, y + 42), _difficulty_text(player), 23,
+                   MUTED, max_width=600)
+        _stacked_bar(img, LEFT, y + 74, RIGHT - LEFT, 13, counts)
         draw = ImageDraw.Draw(img)
         y += row_h
     _draw_text(draw, (LEFT, y + 2),

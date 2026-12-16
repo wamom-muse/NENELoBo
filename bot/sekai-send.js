@@ -146,15 +146,26 @@ const COUNT_LABELS = [
   ['miss', 'MISS'],
 ];
 
+/**
+ * 行の難易度表示（例: MASTER Lv.32）。難易度はプレイヤーごとで、
+ * level は dashboard がマスターデータから引いた表示用値。
+ * 切断・逆引き不能（difficulty null）は空文字。
+ */
+export function playerDifficultyText(player) {
+  if (!player?.difficulty) return '';
+  const level = player.level !== null && player.level !== undefined &&
+    player.level !== ''
+    ? ` Lv.${player.level}` : '';
+  return `${player.difficulty}${level}`;
+}
+
 export function entrySummary(entry, playerIndex = 0) {
   const player = entry.players?.[playerIndex] || {};
   const title = entry.song_title || '曲名不明';
-  const level = entry.level !== null && entry.level !== undefined && entry.level !== ''
-    ? ` Lv.${entry.level}` : '';
   const counts = COUNT_LABELS
     .map(([key, label]) => `${label} ${player[key] ?? '?'}`)
     .join(' / ');
-  return `**${title}** ${entry.difficulty || '難易度不明'}${level}\n${counts}`;
+  return `**${title}** ${playerDifficultyText(player) || '難易度不明'}\n${counts}`;
 }
 
 /**
@@ -236,7 +247,7 @@ function buildEntrySelectMessage(entries, messageId) {
       const option = new StringSelectMenuOptionBuilder()
         .setLabel(
           `${i + 1}. ${entry.song_title || '曲名不明'} ` +
-          `${entry.difficulty || ''}`.slice(0, 100))
+          `${player.difficulty || ''}`.slice(0, 100))
         .setValue(entry.key)
         .setDescription(
           (entry.locked ? '送信済み・' : '') + counts.slice(0, 100));
@@ -257,14 +268,18 @@ function buildPlayerSelectMessage(entry, messageId) {
       const counts = COUNT_LABELS
         .map(([key, label]) => `${label} ${player[key] ?? '?'}`)
         .join(' ');
+      // 難易度は各自で選べるため、行の説明にその人の難易度を出す
+      const difficulty = playerDifficultyText(player);
       return new StringSelectMenuOptionBuilder()
         .setLabel(playerLabel(player, i).slice(0, 100))
         .setValue(String(i))
-        .setDescription(counts.slice(0, 100));
+        .setDescription(
+          ((difficulty ? `${difficulty} ・ ` : '') + counts).slice(0, 100));
     }));
   const files = nameCropAttachments(entry);
   return {
-    content: `あなたはどれですか？\n${entrySummary(entry, 0).split('\n')[0]}` +
+    // 曲名は共通、難易度は各自なので見出しは曲名のみ
+    content: `あなたはどれですか？\n**${entry.song_title || '曲名不明'}**` +
       (files.length
         ? '\n名前の切り抜き画像を添付しました（ファイル名の番号＝何人目か）。'
         : ''),

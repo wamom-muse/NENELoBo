@@ -4,17 +4,64 @@
 （result-calc コンテナには同梱されるが、通常起動では使われない）
 """
 
+import json
+import os
+import shutil
+import tempfile
 import unittest
 from io import BytesIO
 
 from PIL import Image
 
-from card_render import _ranked, format_rate, rate_from_counts, render_card
+from card_render import (
+    _difficulty_text,
+    _ranked,
+    _team_subtitle,
+    format_rate,
+    rate_from_counts,
+    render_card,
+)
+from difficulty_resolve import ASSETS_DIR_ENV
+
+# レベルは payload ではなくマスターデータから引くので、フィクスチャを
+# 環境変数で差し込む（APPEND Lv.31 / MASTER Lv.32 / EXPERT Lv.28）
+_fixture_dir = None
+_saved_assets_env = None
+
+
+def setUpModule():
+    global _fixture_dir, _saved_assets_env
+    _fixture_dir = tempfile.mkdtemp(prefix="card-render-master-")
+    with open(os.path.join(_fixture_dir, "musics.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(
+            [{"id": 1, "title": "ミルククラウン・オン・ソーネチカ"}],
+            f, ensure_ascii=False)
+    with open(os.path.join(_fixture_dir, "musicDifficulties.json"), "w",
+              encoding="utf-8") as f:
+        json.dump([
+            {"musicId": 1, "musicDifficulty": "append",
+             "playLevel": 31, "totalNoteCount": 1495},
+            {"musicId": 1, "musicDifficulty": "master",
+             "playLevel": 32, "totalNoteCount": 1295},
+            {"musicId": 1, "musicDifficulty": "expert",
+             "playLevel": 28, "totalNoteCount": 1126},
+        ], f)
+    _saved_assets_env = os.environ.get(ASSETS_DIR_ENV)
+    os.environ[ASSETS_DIR_ENV] = _fixture_dir
+
+
+def tearDownModule():
+    if _saved_assets_env is None:
+        os.environ.pop(ASSETS_DIR_ENV, None)
+    else:
+        os.environ[ASSETS_DIR_ENV] = _saved_assets_env
+    shutil.rmtree(_fixture_dir, ignore_errors=True)
+
 
 SAMPLE = {
     "song_title": "ミルククラウン・オン・ソーネチカ",
     "song_difficulty": "APPEND",
-    "song_level": 31,
     "perfect": 1486,
     "great": 4,
     "good": 0,
@@ -38,8 +85,7 @@ class RenderCardTest(unittest.TestCase):
         )
 
     def test_single_unknown_song_and_difficulty(self):
-        player = {**SAMPLE, "song_title": None, "song_difficulty": None,
-                  "song_level": None}
+        player = {**SAMPLE, "song_title": None, "song_difficulty": None}
         png_size(render_card({"type": "single", "players": [player]}))
 
     def test_single_long_title(self):
@@ -74,6 +120,32 @@ class RenderCardTest(unittest.TestCase):
         self.assertEqual([r[1] for r in ranked], [False, True, False])
         png_size(render_card({"type": "team", "players": players}))
 
+    def test_team_mixed_difficulties_and_disconnected(self):
+        # MASTER / EXPERT 混在＋切断（難易度 null・判定全0）
+        players = [
+            dict(SAMPLE, name="A", song_difficulty="MASTER",
+                 perfect=1280, great=10, good=2, bad=1, miss=2,
+                 score=3862),
+            dict(SAMPLE, name="B", song_difficulty="EXPERT",
+                 perfect=1100, great=20, good=3, bad=1, miss=2,
+                 score=3343),
+            dict(SAMPLE, name="C", song_difficulty=None,
+                 perfect=0, great=0, good=0, bad=0, miss=0, score=0),
+        ]
+        self.assertEqual(
+            png_size(render_card({"type": "team", "players": players})),
+            (1280, 720))
+        # 見出しは曲名のみ（難易度を含めない）
+        self.assertEqual(
+            _team_subtitle(players), "ミルククラウン・オン・ソーネチカ")
+
+    def test_team_subtitle(self):
+        self.assertEqual(
+            _team_subtitle([dict(SAMPLE, song_title=None)]), "曲名不明")
+        self.assertEqual(
+            _team_subtitle([SAMPLE, dict(SAMPLE, song_title="別の曲")]),
+            "複数曲")
+
     def test_medley_variable_songs(self):
         for count in (2, 3, 5):
             players = [dict(SAMPLE) for _ in range(count)]
@@ -103,6 +175,41 @@ class RenderCardTest(unittest.TestCase):
         for payload in bad_payloads:
             with self.assertRaises(ValueError, msg=str(payload)):
                 render_card(payload)
+
+
+class DifficultyTextTest(unittest.TestCase):
+    def test_level_from_master_data(self):
+        # APPEND は Lv.31+ 表記を維持
+        self.assertEqual(_difficulty_text(SAMPLE), "APPEND Lv.31+")
+        self.assertEqual(
+            _difficulty_text(dict(SAMPLE, song_difficulty="MASTER")),
+            "MASTER Lv.32")
+        self.assertEqual(
+            _difficulty_text(dict(SAMPLE, song_difficulty="EXPERT")),
+            "EXPERT Lv.28")
+
+    def test_old_song_level_is_ignored(self):
+        # 旧 payload の song_level があってもマスターデータを正とする
+        self.assertEqual(
+            _difficulty_text(dict(SAMPLE, song_level=99)), "APPEND Lv.31+")
+        # マスターで引けない難易度は song_level があっても難易度のみ
+        self.assertEqual(
+            _difficulty_text(
+                dict(SAMPLE, song_difficulty="HARD", song_level=20)),
+            "HARD")
+
+    def test_unresolvable_level_shows_difficulty_only(self):
+        self.assertEqual(
+            _difficulty_text(dict(SAMPLE, song_title="マスターに無い曲")),
+            "APPEND")
+        self.assertEqual(
+            _difficulty_text(dict(SAMPLE, song_title=None)), "APPEND")
+
+    def test_null_difficulty_is_unknown(self):
+        # 切断・逆引き不能
+        self.assertEqual(
+            _difficulty_text(dict(SAMPLE, song_difficulty=None)),
+            "難易度不明")
 
 
 class RateMode101Test(unittest.TestCase):

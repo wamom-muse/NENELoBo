@@ -133,11 +133,10 @@ class ScanOldCardsTest(unittest.TestCase):
                 json.dumps(label, ensure_ascii=False), encoding="utf-8")
 
     @staticmethod
-    def player(perfect=1000, title="曲A", difficulty="MASTER", level=30):
+    def player(perfect=1000, title="曲A", difficulty="MASTER"):
         return {
             "song_title": title,
             "song_difficulty": difficulty,
-            "song_level": level,
             "perfect": perfect, "great": 10, "good": 2,
             "bad": 1, "miss": 3,
             "score": perfect * 3 + 22,
@@ -158,7 +157,8 @@ class ScanOldCardsTest(unittest.TestCase):
         self.history["ch1"] = [candidate, original]
         self.write_ocr(
             "team.webp", "2026-12-16T00:01:30+09:00",
-            [self.player(1000), self.player(900)], label=label)
+            [self.player(1000), self.player(900, difficulty="EXPERT")],
+            label=label)
 
     def setup_medley_candidate(self):
         # 元投稿（2枚）→ メドレー候補カード。教師データは窓内に2件・各1人
@@ -291,7 +291,8 @@ class ScanOldCardsTest(unittest.TestCase):
         output = "\n".join(self.lines)
         self.assertIn("復元: kind=team", output)
         self.assertIn("team.webp", output)
-        self.assertIn("曲A MASTER Lv.30", output)
+        self.assertIn("曲A MASTER [", output)
+        self.assertIn("曲A EXPERT [", output)
 
     def test_dry_run_reconstructs_medley_candidate(self):
         self.setup_medley_candidate()
@@ -305,13 +306,11 @@ class ScanOldCardsTest(unittest.TestCase):
     def test_label_takes_priority_over_prediction(self):
         label = {
             "song_title": "ラベル曲",
-            "difficulty": "APPEND",
-            "level": "31",
             "players": [
-                {"perfect": 1111, "great": 1, "good": 0,
-                 "bad": 0, "miss": 0},
-                {"perfect": 999, "great": 2, "good": 1,
-                 "bad": 0, "miss": 1},
+                {"difficulty": "APPEND", "perfect": 1111, "great": 1,
+                 "good": 0, "bad": 0, "miss": 0},
+                {"difficulty": "MASTER", "perfect": 999, "great": 2,
+                 "good": 1, "bad": 0, "miss": 1},
             ],
         }
         self.setup_team_candidate(label=label)
@@ -322,6 +321,11 @@ class ScanOldCardsTest(unittest.TestCase):
         self.assertEqual(payload["players"][0]["song_title"], "ラベル曲")
         self.assertEqual(payload["players"][0]["perfect"], 1111)
         self.assertEqual(payload["players"][0]["name"], "Player_1")
+        self.assertEqual(
+            [p["song_difficulty"] for p in payload["players"]],
+            ["APPEND", "MASTER"])
+        for p in payload["players"]:
+            self.assertNotIn("song_level", p)
 
     def test_ambiguous_candidate_is_unreconstructable(self):
         self.setup_team_candidate()
@@ -352,6 +356,8 @@ class ScanOldCardsTest(unittest.TestCase):
         self.assertEqual(
             [p["song_title"] for p in payload["players"]],
             ["1曲目", "2曲目"])
+        for p in payload["players"]:
+            self.assertNotIn("song_level", p)
         state = json.loads(
             (self.state_dir / "old-medley.json").read_text(
                 encoding="utf-8"))
@@ -368,6 +374,59 @@ class ScanOldCardsTest(unittest.TestCase):
         self.assertEqual(stats["confirmed"], 1)
         self.assertEqual(stats["unmatched"], 1)
         self.assertEqual(stats["candidates"], 0)
+
+    def test_old_prediction_copy_rederived_with_master(self):
+        # 旧予測（全員 MASTER コピー＋song_level）は判定合計から
+        # 個別逆引きし、song_level は落とす
+        record = {
+            "label": None,
+            "prediction": {"results": [
+                dict(self.player(1280), song_level=32,
+                     perfect=1280, great=10, good=2, bad=1, miss=2),
+                dict(self.player(1110), song_level=32,
+                     perfect=1110, great=10, good=2, bad=1, miss=3),
+                dict(self.player(0), song_level=32,
+                     perfect=0, great=0, good=0, bad=0, miss=0),
+            ]},
+        }
+        # 合計 1295 = MASTER、1126 = EXPERT、0 = 切断
+        total_map = {"曲A": {"MASTER": 1295, "EXPERT": 1126}}
+        with mock.patch.object(
+                scan_old_cards.label_format, "default_total_notes_map",
+                return_value=total_map):
+            players, source = scan_old_cards._effective_players(record)
+        self.assertEqual(source, "prediction")
+        self.assertEqual(
+            [p["song_difficulty"] for p in players],
+            ["MASTER", "EXPERT", None])
+        for p in players:
+            self.assertNotIn("song_level", p)
+
+    def test_old_label_multi_rederived_with_master(self):
+        record = {
+            "label": {
+                "song_title": "曲A",
+                "difficulty": "MASTER",
+                "level": "32",
+                "players": [
+                    {"perfect": 1280, "great": 10, "good": 2,
+                     "bad": 1, "miss": 2},
+                    {"perfect": 1110, "great": 10, "good": 2,
+                     "bad": 1, "miss": 3},
+                ],
+            },
+            "prediction": {"results": []},
+        }
+        total_map = {"曲A": {"MASTER": 1295, "EXPERT": 1126}}
+        with mock.patch.object(
+                scan_old_cards.label_format, "default_total_notes_map",
+                return_value=total_map):
+            players, source = scan_old_cards._effective_players(record)
+        self.assertEqual(source, "label")
+        self.assertEqual(
+            [p["song_difficulty"] for p in players], ["MASTER", "EXPERT"])
+        for p in players:
+            self.assertNotIn("song_level", p)
 
 
 if __name__ == "__main__":

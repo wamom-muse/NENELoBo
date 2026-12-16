@@ -1,0 +1,130 @@
+"""難易度の確定とマスターデータ参照（result_calc / card_render 共通）。
+
+確定仕様（マルチ難易度プレイヤー別化）:
+- 曲名は共通、難易度はプレイヤーごと。切断者・逆引き不能は None。
+- レベルの認識・保存はしない。表示・送信のときに曲名×難易度から
+  マスターデータ（musics.json + musicDifficulties.json）で引く。
+- マルチでは画面上部の難易度ラベルを全員にコピーせず、各プレイヤーの
+  判定合計（総ノーツ数）から個別に逆引きする。
+- 1人リザルトは難易度ラベル OCR を優先し、読めなければ総ノーツ数で
+  逆引きする（従来の優先順位）。
+
+easyocr 等の重い依存を持たないので単体テストできる
+（test_difficulty_resolve.py）。
+"""
+
+import json
+import logging
+import os
+
+# マスターデータ置き場。本番は /app/assets（assetdata-downloader が用意）。
+# テストやローカル確認では環境変数で差し替えられる。
+ASSETS_DIR_ENV = "RESULT_CALC_ASSETS_DIR"
+DEFAULT_ASSETS_DIR = "/app/assets"
+
+# ディレクトリごとのキャッシュ（プロセス生存中は読み直さない。従来通り）
+_level_map_cache = {}
+_total_notes_map_cache = {}
+
+
+def assets_dir():
+    return os.environ.get(ASSETS_DIR_ENV) or DEFAULT_ASSETS_DIR
+
+
+def _load_master_difficulties(directory):
+    """(曲名, 難易度大文字, playLevel, totalNoteCount) のリストを返す。
+
+    読めなければ空リスト（呼び出し側は「引けない」として扱う）。
+    """
+    try:
+        with open(os.path.join(directory, "musics.json"), encoding="utf-8") as f:
+            musics = json.load(f)
+        title_by_id = {m["id"]: m["title"] for m in musics if m.get("title")}
+        with open(
+            os.path.join(directory, "musicDifficulties.json"), encoding="utf-8"
+        ) as f:
+            diffs = json.load(f)
+    except Exception as e:
+        logging.warning(f"マスターデータの読み込みに失敗 ({directory}): {e}")
+        return []
+    entries = []
+    for d in diffs:
+        title = title_by_id.get(d.get("musicId"))
+        difficulty = d.get("musicDifficulty")
+        if title and difficulty:
+            entries.append(
+                (title, str(difficulty).upper(),
+                 d.get("playLevel"), d.get("totalNoteCount"))
+            )
+    return entries
+
+
+def load_level_map(directory=None):
+    """(曲名, 難易度) -> playLevel の表。レベル表示は描画時にここから引く。"""
+    directory = directory or assets_dir()
+    if directory not in _level_map_cache:
+        level_map = {
+            (title, difficulty): play_level
+            for title, difficulty, play_level, _ in _load_master_difficulties(
+                directory
+            )
+            if play_level is not None
+        }
+        logging.info(f"レベル表を読み込んだ: {len(level_map)} 件 ({directory})")
+        _level_map_cache[directory] = level_map
+    return _level_map_cache[directory]
+
+
+def load_total_notes_map(directory=None):
+    """曲名 -> {難易度: 総ノーツ数} の表。難易度の逆引きに使う。"""
+    directory = directory or assets_dir()
+    if directory not in _total_notes_map_cache:
+        total_map = {}
+        for title, difficulty, _, total_notes in _load_master_difficulties(
+            directory
+        ):
+            if total_notes:
+                total_map.setdefault(title, {})[difficulty] = total_notes
+        logging.info(f"総ノーツ数表を読み込んだ: {len(total_map)} 件 ({directory})")
+        _total_notes_map_cache[directory] = total_map
+    return _total_notes_map_cache[directory]
+
+
+def derive_difficulty_by_total_notes(title, total_notes, total_notes_map):
+    """曲名と判定カウント合計から難易度を逆引きする。
+
+    一意に決まらなければ None。合計 0（切断）や不明（None）も None。
+    """
+    if not title or not total_notes:
+        return None
+    matched = [
+        difficulty
+        for difficulty, notes in total_notes_map.get(title, {}).items()
+        if notes == total_notes
+    ]
+    return matched[0] if len(matched) == 1 else None
+
+
+def resolve_difficulties(title, player_totals, total_notes_map, *,
+                         is_multi, label_difficulty=None):
+    """プレイヤーごとの難易度を確定して player_totals と同じ長さで返す。
+
+    player_totals: 各プレイヤーの判定合計。認識失敗行は None。
+    is_multi: ラベル領域が複数（マルチ）かどうか。
+    label_difficulty: 画面上部の難易度ラベル OCR 結果（読めなければ None）。
+
+    マルチでは上部ラベルは誰の難易度か分からないので使わず、全員を
+    総ノーツ数で個別に逆引きする（切断・逆引き不能は None）。
+    1人ではラベルを優先し、読めていなければ総ノーツ数で逆引きする。
+    """
+    if is_multi:
+        return [
+            derive_difficulty_by_total_notes(title, total, total_notes_map)
+            for total in player_totals
+        ]
+    if label_difficulty:
+        return [label_difficulty for _ in player_totals]
+    return [
+        derive_difficulty_by_total_notes(title, total, total_notes_map)
+        for total in player_totals
+    ]

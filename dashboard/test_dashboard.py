@@ -5,6 +5,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -38,6 +39,31 @@ def player(title="ジェヘナ", difficulty="APPEND", level=31,
     if name:
         p["name"] = name
     return p
+
+
+def new_player(title="Calc.", difficulty="MASTER",
+               counts=(1290, 5, 0, 0, 0), name=None, disconnected=False):
+    """新形式の予測／card-state 行（song_level なし、難易度は行ごと）。"""
+    p = {
+        "song_title": title,
+        "song_difficulty": difficulty,
+        "perfect": counts[0], "great": counts[1], "good": counts[2],
+        "bad": counts[3], "miss": counts[4],
+    }
+    if name:
+        p["name"] = name
+    if disconnected:
+        p["disconnected"] = True
+    return p
+
+
+# マスターデータ表のフィクスチャ（Calc. は MASTER 合計1295 / EXPERT 合計1126）
+SONG_TABLE = {
+    ("ジェヘナ", "APPEND"): {"level": 31, "total_notes": 1633},
+    ("テトリス", "APPEND"): {"level": 29, "total_notes": 938},
+    ("Calc.", "MASTER"): {"level": 32, "total_notes": 1295},
+    ("Calc.", "EXPERT"): {"level": 28, "total_notes": 1126},
+}
 
 
 class SekaiRecTest(unittest.TestCase):
@@ -161,7 +187,8 @@ class EntriesTest(unittest.TestCase):
             "players": [player(), player(title="テトリス", level=29,
                         counts=(931, 7, 0, 0, 0))]}), encoding="utf-8")
 
-        loaded = entries_mod.load_entries(self.images, self.cards)
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
         kinds = sorted((e["key"], e["kind"]) for e in loaded)
         self.assertEqual(kinds, [
             ("card:30", "multi"),
@@ -171,6 +198,18 @@ class EntriesTest(unittest.TestCase):
         ])
         team = next(e for e in loaded if e["key"] == "card:30")
         self.assertEqual([p["name"] for p in team["players"]], ["Alice", "Bob"])
+        # 難易度・レベルはプレイヤーごと。エントリ直下には無い
+        for entry in loaded:
+            self.assertNotIn("difficulty", entry)
+            self.assertNotIn("level", entry)
+        self.assertEqual(
+            [(p["difficulty"], p["level"]) for p in team["players"]],
+            [("APPEND", 31), ("APPEND", 31)])
+        medley = [e for e in loaded if e["kind"] == "medley"]
+        self.assertEqual(
+            [(e["players"][0]["difficulty"], e["players"][0]["level"])
+             for e in sorted(medley, key=lambda e: e["key"])],
+            [("APPEND", 31), ("APPEND", 29)])
 
     def test_label_overrides_prediction(self):
         self.write_image("b.png", {
@@ -184,9 +223,226 @@ class EntriesTest(unittest.TestCase):
             "players": [{"perfect": 1614, "great": 19, "good": 0,
                          "bad": 0, "miss": 0}],
         })
-        loaded = entries_mod.load_entries(self.images, self.cards)
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
         self.assertEqual(loaded[0]["players"][0]["perfect"], 1614)
         self.assertTrue(loaded[0]["has_label"])
+        # 旧ラベル1人: トップ難易度がそのプレイヤーへ、level はマスター由来
+        self.assertEqual(loaded[0]["players"][0]["difficulty"], "APPEND")
+        self.assertEqual(loaded[0]["players"][0]["level"], 31)
+
+    def test_new_label_per_player_difficulty(self):
+        self.write_image("new-label.png", {
+            "recognized_at": iso(NOW),
+            "results": [new_player(name="Alice"),
+                        new_player(difficulty="EXPERT",
+                                   counts=(1120, 6, 0, 0, 0), name="Bob"),
+                        new_player(difficulty=None, counts=(0, 0, 0, 0, 0),
+                                   name="Carol", disconnected=True)],
+            "discord": {"author_id": USER, "posted_at": iso(NOW),
+                        "format": "team-card"},
+        }, label={
+            "image": "new-label.png", "song_title": "Calc.",
+            "source": "manual",
+            "players": [
+                {"difficulty": "MASTER", "perfect": 1290, "great": 5,
+                 "good": 0, "bad": 0, "miss": 0},
+                {"difficulty": "EXPERT", "perfect": 1120, "great": 6,
+                 "good": 0, "bad": 0, "miss": 0},
+                {"difficulty": None, "perfect": 0, "great": 0,
+                 "good": 0, "bad": 0, "miss": 0},
+            ],
+        })
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
+        players = loaded[0]["players"]
+        self.assertEqual([p["difficulty"] for p in players],
+                         ["MASTER", "EXPERT", None])
+        self.assertEqual([p["level"] for p in players], [32, 28, None])
+        self.assertEqual([p["name"] for p in players],
+                         ["Alice", "Bob", "Carol"])
+        self.assertTrue(players[2]["disconnected"])
+
+    def test_old_label_multi_infers_only_unique(self):
+        # 旧ラベル複数人: トップ難易度は配らず、逆引きできた人だけ埋める
+        self.write_image("old-label.png", {
+            "recognized_at": iso(NOW),
+            "results": [player(title="Calc.", difficulty="MASTER", level=32,
+                               counts=(1290, 5, 0, 0, 0)),
+                        player(title="Calc.", difficulty="MASTER", level=32,
+                               counts=(1120, 6, 0, 0, 0)),
+                        player(title="Calc.", difficulty="MASTER", level=32,
+                               counts=(990, 9, 0, 0, 0))],
+            "discord": {"author_id": USER, "posted_at": iso(NOW),
+                        "format": "team-card"},
+        }, label={
+            "image": "old-label.png", "song_title": "Calc.",
+            "difficulty": "MASTER", "level": "32", "source": "manual",
+            "players": [
+                {"perfect": 1290, "great": 5, "good": 0, "bad": 0, "miss": 0},
+                {"perfect": 1120, "great": 6, "good": 0, "bad": 0, "miss": 0},
+                {"perfect": 990, "great": 9, "good": 0, "bad": 0, "miss": 0},
+            ],
+        })
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
+        players = loaded[0]["players"]
+        self.assertEqual([p["difficulty"] for p in players],
+                         ["MASTER", "EXPERT", None])
+        self.assertEqual([p["level"] for p in players], [32, 28, None])
+
+    def test_old_prediction_multi_inference_and_fallback(self):
+        # 旧予測マルチ: 難易度は全員 MASTER にコピーされている。
+        # 合計から逆引きできた行はそれを採用し、できない行は予測値を
+        # 残し、切断・全0は None。
+        disconnected = player(title="Calc.", difficulty="MASTER", level=32,
+                              counts=(0, 0, 0, 0, 0), name="Carol")
+        disconnected["disconnected"] = True
+        self.write_image("old-pred.png", {
+            "recognized_at": iso(NOW),
+            "results": [
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(1290, 5, 0, 0, 0), name="Alice"),
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(1120, 6, 0, 0, 0), name="Bob"),
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(990, 9, 0, 0, 0), name="Dave"),
+                disconnected,
+            ],
+            "discord": {"author_id": USER, "posted_at": iso(NOW),
+                        "format": "team-card"},
+        })
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
+        players = loaded[0]["players"]
+        self.assertEqual([p["difficulty"] for p in players],
+                         ["MASTER", "EXPERT", "MASTER", None])
+        self.assertEqual([p["level"] for p in players], [32, 28, 32, None])
+
+    def test_new_prediction_trusts_per_player_difficulty(self):
+        # 新予測（song_level なし）は行ごとの難易度をそのまま信頼する。
+        # 合計が別難易度に一致しても上書きせず、None は None のまま。
+        # 切断行は難易度が入っていても None。
+        self.write_image("new-pred.png", {
+            "recognized_at": iso(NOW),
+            "results": [
+                new_player(difficulty="EXPERT", counts=(1290, 5, 0, 0, 0)),
+                new_player(difficulty=None, counts=(1120, 6, 0, 0, 0)),
+                new_player(difficulty="MASTER", counts=(0, 0, 0, 0, 0),
+                           disconnected=True),
+            ],
+            "discord": {"author_id": USER, "posted_at": iso(NOW),
+                        "format": "team-card"},
+        })
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
+        players = loaded[0]["players"]
+        self.assertEqual([p["difficulty"] for p in players],
+                         ["EXPERT", None, None])
+        self.assertEqual([p["level"] for p in players], [28, None, None])
+
+    def test_old_card_state_team_inference_and_master_level(self):
+        # 旧card-state team: song_level は捨て、個別逆引き＋マスター由来
+        # レベル。マスターに無い曲は level None。
+        (self.cards / "60.json").write_text(json.dumps({
+            "type": "team", "channel_id": "10", "created_at": iso(NOW),
+            "author_id": USER, "posted_at": iso(NOW),
+            "players": [
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(1290, 5, 0, 0, 0), name="Alice"),
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(1120, 6, 0, 0, 0), name="Bob"),
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(0, 0, 0, 0, 0), name="Carol"),
+            ]}, ensure_ascii=False), encoding="utf-8")
+        (self.cards / "61.json").write_text(json.dumps({
+            "type": "single", "channel_id": "10", "created_at": iso(NOW),
+            "author_id": USER, "posted_at": iso(NOW),
+            "players": [player(title="未知の曲", difficulty="MASTER",
+                               level=99, counts=(100, 2, 0, 0, 0))]},
+            ensure_ascii=False), encoding="utf-8")
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
+        team = next(e for e in loaded if e["key"] == "card:60")
+        self.assertEqual([p["difficulty"] for p in team["players"]],
+                         ["MASTER", "EXPERT", None])
+        self.assertEqual([p["level"] for p in team["players"]],
+                         [32, 28, None])
+        single = next(e for e in loaded if e["key"] == "card:61")
+        self.assertEqual(single["players"][0]["difficulty"], "MASTER")
+        self.assertIsNone(single["players"][0]["level"])
+
+    def test_load_without_song_table(self):
+        # マスターが読めない場合: 逆引き・level 付与なしでも読める。
+        # 旧ラベル1人のトップ難易度だけは引き継ぐ。
+        self.write_image("solo.png", {
+            "recognized_at": iso(NOW), "results": [player()],
+            "discord": {"author_id": USER, "posted_at": iso(NOW),
+                        "format": "single-card"},
+        }, label={
+            "image": "solo.png", "song_title": "ジェヘナ",
+            "difficulty": "APPEND", "level": "31", "source": "manual",
+            "players": [{"perfect": 1614, "great": 19, "good": 0,
+                         "bad": 0, "miss": 0}],
+        })
+        self.write_image("multi.png", {
+            "recognized_at": iso(NOW),
+            "results": [player(title="Calc.", difficulty="MASTER", level=32,
+                               counts=(1290, 5, 0, 0, 0)),
+                        player(title="Calc.", difficulty="MASTER", level=32,
+                               counts=(1120, 6, 0, 0, 0))],
+            "discord": {"author_id": USER, "posted_at": iso(NOW),
+                        "format": "team-card"},
+        }, label={
+            "image": "multi.png", "song_title": "Calc.",
+            "difficulty": "MASTER", "level": "32", "source": "manual",
+            "players": [
+                {"perfect": 1290, "great": 5, "good": 0, "bad": 0, "miss": 0},
+                {"perfect": 1120, "great": 6, "good": 0, "bad": 0, "miss": 0},
+            ],
+        })
+        loaded = entries_mod.load_entries(self.images, self.cards)
+        solo = next(e for e in loaded if e["key"] == "img:solo.png")
+        self.assertEqual(solo["players"][0]["difficulty"], "APPEND")
+        self.assertIsNone(solo["players"][0]["level"])
+        multi = next(e for e in loaded if e["key"] == "img:multi.png")
+        self.assertEqual([p["difficulty"] for p in multi["players"]],
+                         [None, None])
+
+    def test_apply_corrected_old_and_new(self):
+        entry = {"song_title": "Calc.", "players": [
+            {"name": "Alice", "difficulty": "MASTER", "level": 32,
+             "perfect": 1, "great": 0, "good": 0, "bad": 0, "miss": 0,
+             "name_image_base64": "crop", "disconnected": False},
+            {"name": "Bob", "difficulty": "MASTER", "level": 32,
+             "perfect": 1, "great": 0, "good": 0, "bad": 0, "miss": 0,
+             "name_image_base64": None, "disconnected": False},
+        ]}
+        # 旧corrected複数人: トップ難易度は配らず逆引き、level は捨てる
+        entries_mod.apply_corrected(entry, {
+            "song_title": "Calc.", "difficulty": "MASTER", "level": "99",
+            "players": [
+                {"name": "Alice", "perfect": 1290, "great": 5, "good": 0,
+                 "bad": 0, "miss": 0},
+                {"name": "Bob", "perfect": 1120, "great": 6, "good": 0,
+                 "bad": 0, "miss": 0},
+            ]}, song_table=SONG_TABLE)
+        self.assertEqual([p["difficulty"] for p in entry["players"]],
+                         ["MASTER", "EXPERT"])
+        self.assertEqual([p["level"] for p in entry["players"]], [32, 28])
+        self.assertEqual(entry["players"][0]["name_image_base64"], "crop")
+        # 新corrected: 行ごとの難易度（None 可）をそのまま使う
+        entries_mod.apply_corrected(entry, {
+            "song_title": "Calc.",
+            "players": [
+                {"name": "Alice", "difficulty": None, "perfect": 1290,
+                 "great": 5, "good": 0, "bad": 0, "miss": 0},
+                {"name": "Bob", "difficulty": "EXPERT", "perfect": 1120,
+                 "great": 6, "good": 0, "bad": 0, "miss": 0},
+            ]}, song_table=SONG_TABLE)
+        self.assertEqual([p["difficulty"] for p in entry["players"]],
+                         [None, "EXPERT"])
+        self.assertEqual([p["level"] for p in entry["players"]], [None, 28])
 
     def test_expiry(self):
         old = {"posted_at": NOW - timedelta(days=31)}
@@ -200,6 +456,7 @@ class DashboardFlowTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
+        self.root = root
         self.images = root / "images"
         self.discarded = root / "discarded"
         self.cards = root / "card-states"
@@ -209,12 +466,17 @@ class DashboardFlowTest(unittest.TestCase):
         (self.assets / "musics.json").write_text(json.dumps([
             {"id": 272, "title": "ジェヘナ"},
             {"id": 627, "title": "テトリス"},
+            {"id": 9999, "title": "Calc."},
         ], ensure_ascii=False), encoding="utf-8")
         (self.assets / "musicDifficulties.json").write_text(json.dumps([
             {"musicId": 272, "musicDifficulty": "append",
              "playLevel": 31, "totalNoteCount": 1633},
             {"musicId": 627, "musicDifficulty": "append",
              "playLevel": 29, "totalNoteCount": 938},
+            {"musicId": 9999, "musicDifficulty": "master",
+             "playLevel": 32, "totalNoteCount": 1295},
+            {"musicId": 9999, "musicDifficulty": "expert",
+             "playLevel": 28, "totalNoteCount": 1126},
         ]), encoding="utf-8")
         self.sent = []
         self.saved = True
@@ -328,7 +590,7 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertIn("送信済み・記録更新", html)
         # saved=true 後は修正・再送できない
         self.post(f"/entries/{key}/correct", {
-            "song_title": "ジェヘナ", "difficulty": "APPEND", "level": "31",
+            "song_title": "ジェヘナ", "p0_difficulty": "APPEND",
             "p0_perfect": "1614", "p0_great": "19", "p0_good": "0",
             "p0_bad": "0", "p0_miss": "0"})
         self.post(f"/entries/{key}/send", {"player_index": "0"})
@@ -345,7 +607,7 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertIn("送信済み・更新なし", html)
         # 修正して再送できる
         self.post(f"/entries/{key}/correct", {
-            "song_title": "ジェヘナ", "difficulty": "APPEND", "level": "31",
+            "song_title": "ジェヘナ", "p0_difficulty": "APPEND",
             "p0_perfect": "1620", "p0_great": "13", "p0_good": "0",
             "p0_bad": "0", "p0_miss": "0"})
         self.saved = True
@@ -356,6 +618,9 @@ class DashboardFlowTest(unittest.TestCase):
         label = json.loads((self.images / "solo.png.json").read_text(
             encoding="utf-8"))
         self.assertEqual(label["players"][0]["perfect"], 1620)
+        self.assertEqual(label["players"][0]["difficulty"], "APPEND")
+        self.assertNotIn("difficulty", label)
+        self.assertNotIn("level", label)
         self.assertEqual(label["source"], "manual")
 
     def test_multi_player_select(self):
@@ -424,6 +689,10 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertEqual(entry["key"], "img:solo.png")
         self.assertEqual(entry["kind"], "solo")
         self.assertEqual(entry["players"][0]["perfect"], 1614)
+        self.assertNotIn("difficulty", entry)
+        self.assertNotIn("level", entry)
+        self.assertEqual(entry["players"][0]["difficulty"], "APPEND")
+        self.assertEqual(entry["players"][0]["level"], 31)
         self.assertFalse(entry["locked"])
         # 他人にはエントリ内容を返さない（author_id の照合用のみ）
         resp = self.internal("POST", "/internal/entries/by-message", {
@@ -449,6 +718,9 @@ class DashboardFlowTest(unittest.TestCase):
         label = json.loads((self.images / "solo.png.json").read_text(
             encoding="utf-8"))
         self.assertEqual(label["source"], "ocr-confirmed")
+        self.assertEqual(label["players"][0]["difficulty"], "APPEND")
+        self.assertNotIn("difficulty", label)
+        self.assertNotIn("level", label)
         # saved=true 後は再送できない
         resp = self.internal("POST", "/internal/send", {
             "user_id": USER, "message_id": "20",
@@ -567,6 +839,264 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertEqual(players[0]["name"], "ねこまんま")
         self.assertTrue(players[0]["disconnected"])
         self.assertEqual(players[1]["name_image_base64"], crop_b64)
+
+    def calc_multi_entry(self, name="calc.png"):
+        """Calc. 旧予測マルチ（MASTER合計1295 / EXPERT合計1126 / 切断0）。
+
+        旧予測なので難易度は全員 MASTER にコピーされている。
+        """
+        disconnected = player(title="Calc.", difficulty="MASTER", level=32,
+                              counts=(0, 0, 0, 0, 0), name="Carol")
+        disconnected["disconnected"] = True
+        self.write_image(name, {
+            "recognized_at": iso(NOW),
+            "results": [
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(1290, 5, 0, 0, 0), name="Alice"),
+                player(title="Calc.", difficulty="MASTER", level=32,
+                       counts=(1120, 6, 0, 0, 0), name="Bob"),
+                disconnected,
+            ],
+            "discord": {"channel_id": "10", "message_id": "70",
+                        "original_message_id": "69", "author_id": USER,
+                        "posted_at": iso(NOW), "format": "team-card"},
+        })
+        return f"img:{name}"
+
+    def test_calc_multi_expert_row_send(self):
+        key = self.calc_multi_entry()
+        self.login()
+        self.register_token()
+        # 一覧は行ごとに難易度バッジ＋マスター由来レベル
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("MASTER Lv.32", html)
+        self.assertIn("EXPERT Lv.28", html)
+        self.assertIn("難易度不明", html)
+        # 修正フォームは行ごとセレクト、レベル入力なし
+        self.assertIn('name="p0_difficulty"', html)
+        self.assertIn('name="p2_difficulty"', html)
+        self.assertNotIn('name="difficulty"', html)
+        self.assertNotIn('name="level"', html)
+        # 内部APIも players[] に difficulty / level
+        resp = self.internal("POST", "/internal/entries/by-message",
+                             {"user_id": USER, "message_id": "70"})
+        entry = resp.get_json()["entries"][0]
+        self.assertNotIn("difficulty", entry)
+        self.assertEqual(
+            [(p["difficulty"], p["level"]) for p in entry["players"]],
+            [("MASTER", 32), ("EXPERT", 28), (None, None)])
+        self.assertTrue(entry["complete"])
+        # 確定すると新形式ラベルが書かれる
+        self.post(f"/entries/{key}/confirm-correct")
+        label = json.loads((self.images / "calc.png.json").read_text(
+            encoding="utf-8"))
+        self.assertNotIn("difficulty", label)
+        self.assertNotIn("level", label)
+        self.assertEqual([p["difficulty"] for p in label["players"]],
+                         ["MASTER", "EXPERT", None])
+        page = self.client.get(f"/entries/{key}/confirm").get_data(
+            as_text=True)
+        self.assertIn("EXPERT Lv.28", page)
+        self.assertIn("難易度不明（送信不可）", page)
+        # EXPERT 行を選んで送信: EXPERT の楽曲Lv行・総ノーツ数1126で検証
+        # （MASTER 基準なら合計1126≠1295 で止まるはず）
+        self.post(f"/entries/{key}/send", {"player_index": "1"})
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(
+            self.sent[0]["full_text"],
+            "Calc.\nEXPERT\n楽曲LV.28\nPERFECT\nGREAT\nGOOD\nBAD\nMISS\n"
+            "1120\n0006\n0000\n0000\n0000")
+
+    def test_calc_corrected_difficulty_total_mismatch_blocks(self):
+        # EXPERT 行（合計1126）の難易度を MASTER に修正すると、
+        # 総ノーツ数1295との不一致で送信が止まる（選択行基準の検証）
+        key = self.calc_multi_entry()
+        self.login()
+        self.register_token()
+        form = {"song_title": "Calc."}
+        for i, (difficulty, counts) in enumerate((
+                ("MASTER", (1290, 5, 0, 0, 0)),
+                ("MASTER", (1120, 6, 0, 0, 0)),
+                ("", (0, 0, 0, 0, 0)))):
+            form[f"p{i}_difficulty"] = difficulty
+            for k, v in zip(
+                    ("perfect", "great", "good", "bad", "miss"), counts):
+                form[f"p{i}_{k}"] = str(v)
+        self.post(f"/entries/{key}/correct", form)
+        # corrected は新形式で保存される
+        state = self.app.config["STORE"].get_entry_state(key)
+        corrected = state["corrected"]
+        self.assertNotIn("difficulty", corrected)
+        self.assertNotIn("level", corrected)
+        self.assertEqual([p["difficulty"] for p in corrected["players"]],
+                         ["MASTER", "MASTER", None])
+        self.post(f"/entries/{key}/send", {"player_index": "1"})
+        self.assertEqual(len(self.sent), 0)
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("総ノーツ数", html)
+
+    def test_send_selected_difficulty_unknown_blocked(self):
+        self.write_image("unknown-diff.png", {
+            "recognized_at": iso(NOW),
+            "results": [
+                new_player(difficulty="MASTER", counts=(1290, 5, 0, 0, 0),
+                           name="Alice"),
+                new_player(difficulty=None, counts=(1120, 6, 0, 0, 0),
+                           name="Bob"),
+            ],
+            "discord": {"channel_id": "10", "message_id": "71",
+                        "original_message_id": "69", "author_id": USER,
+                        "posted_at": iso(NOW), "format": "team-card"},
+        })
+        self.login()
+        self.register_token()
+        resp = self.internal("POST", "/internal/send", {
+            "user_id": USER, "message_id": "71",
+            "entry_key": "img:unknown-diff.png", "player_index": 1})
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error_code"], "difficulty_unknown")
+        self.assertIn("修正", data["message"])
+        self.assertEqual(len(self.sent), 0)
+        # 難易度が分かっている行は送れる
+        resp = self.internal("POST", "/internal/send", {
+            "user_id": USER, "message_id": "71",
+            "entry_key": "img:unknown-diff.png", "player_index": 0})
+        self.assertTrue(resp.get_json()["ok"])
+        self.assertIn("楽曲LV.32", self.sent[0]["full_text"])
+
+    def test_send_without_master_level_omits_lv_line(self):
+        # マスターに無い曲: レベル無し表示・楽曲Lv行なし送信
+        self.write_image("unknown-song.png", {
+            "recognized_at": iso(NOW),
+            "results": [new_player(title="未知の曲", difficulty="MASTER",
+                                   counts=(100, 2, 0, 0, 0))],
+            "discord": {"channel_id": "10", "message_id": "72",
+                        "original_message_id": "69", "author_id": USER,
+                        "posted_at": iso(NOW), "format": "single-card"},
+        })
+        self.login()
+        self.register_token()
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn(">MASTER</span>", html)
+        self.assertNotIn("MASTER Lv.", html)
+        self.post("/entries/img:unknown-song.png/confirm-correct")
+        self.post("/entries/img:unknown-song.png/send",
+                  {"player_index": "0"})
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("楽曲LV", self.sent[0]["full_text"])
+        self.assertTrue(self.sent[0]["full_text"].startswith(
+            "未知の曲\nMASTER\nPERFECT\n"))
+
+    def test_old_corrected_read_solo_and_multi(self):
+        key = self.solo_entry()
+        store = self.app.config["STORE"]
+        # 旧corrected（トップ difficulty/level 入り）。level は捨てて
+        # マスター由来（31）で表示する
+        store.upsert_entry_state(key, USER, status="confirmed",
+                                 corrected_json=json.dumps({
+                                     "song_title": "ジェヘナ",
+                                     "difficulty": "APPEND", "level": "99",
+                                     "players": [{
+                                         "name": None, "perfect": 1614,
+                                         "great": 19, "good": 0, "bad": 0,
+                                         "miss": 0}]}, ensure_ascii=False))
+        self.login()
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("APPEND Lv.31", html)
+        self.assertNotIn("Lv.99", html)
+        resp = self.internal("POST", "/internal/entries/by-message",
+                             {"user_id": USER, "message_id": "20"})
+        player0 = resp.get_json()["entries"][0]["players"][0]
+        self.assertEqual((player0["difficulty"], player0["level"]),
+                         ("APPEND", 31))
+        # 旧corrected複数人: トップ難易度は配らず逆引き
+        calc_key = self.calc_multi_entry()
+        store.upsert_entry_state(calc_key, USER, status="confirmed",
+                                 corrected_json=json.dumps({
+                                     "song_title": "Calc.",
+                                     "difficulty": "MASTER", "level": "32",
+                                     "players": [
+                                         {"name": "Alice", "perfect": 1290,
+                                          "great": 5, "good": 0, "bad": 0,
+                                          "miss": 0},
+                                         {"name": "Bob", "perfect": 1120,
+                                          "great": 6, "good": 0, "bad": 0,
+                                          "miss": 0},
+                                         {"name": "Carol", "perfect": 0,
+                                          "great": 0, "good": 0, "bad": 0,
+                                          "miss": 0}]}, ensure_ascii=False))
+        resp = self.internal("POST", "/internal/entries/by-message",
+                             {"user_id": USER, "message_id": "70"})
+        players = resp.get_json()["entries"][0]["players"]
+        self.assertEqual([p["difficulty"] for p in players],
+                         ["MASTER", "EXPERT", None])
+        self.assertEqual([p["level"] for p in players], [32, 28, None])
+
+    def test_write_label_five_players_via_labeling_api(self):
+        # 5人マルチでも labeling-app API 経由で新形式ラベルを書く
+        difficulties = ["MASTER", "EXPERT", "EXPERT", "MASTER", None]
+        counts_list = [(1290, 5, 0, 0, 0), (1120, 6, 0, 0, 0),
+                       (1120, 6, 0, 0, 0), (1290, 5, 0, 0, 0),
+                       (0, 0, 0, 0, 0)]
+        self.write_image("team5.png", {
+            "recognized_at": iso(NOW),
+            "results": [new_player(difficulty=d, counts=c,
+                                   disconnected=d is None)
+                        for d, c in zip(difficulties, counts_list)],
+            "discord": {"channel_id": "10", "message_id": "73",
+                        "original_message_id": "69", "author_id": USER,
+                        "posted_at": iso(NOW), "format": "team-card"},
+        })
+        self.app = create_app({
+            "images_dir": self.images,
+            "discarded_dir": self.discarded,
+            "card_state_dir": self.cards,
+            "assets_dir": self.assets,
+            "db_path": self.root / "dashboard" / "db.sqlite3",
+            "labeling_app_url": "http://labeling-app:53750",
+            "dev_login": True,
+            "internal_secret": "test-internal-secret",
+            "cipher": TokenCipher(Fernet.generate_key().decode()),
+            "sekai_post": self.fake_post,
+            "fetch_message_author": self.fake_fetch_author,
+            "bot_tokens": ["dummy"],
+        })
+        self.app.config["TESTING"] = True
+        self.client = self.app.test_client()
+        self.login()
+        form = {"song_title": "Calc."}
+        for i, (difficulty, counts) in enumerate(
+                zip(difficulties, counts_list)):
+            form[f"p{i}_difficulty"] = difficulty or ""
+            for k, v in zip(
+                    ("perfect", "great", "good", "bad", "miss"), counts):
+                form[f"p{i}_{k}"] = str(v)
+
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse()) as mocked:
+            self.post("/entries/img:team5.png/correct", form)
+        self.assertEqual(mocked.call_count, 1)
+        req = mocked.call_args[0][0]
+        self.assertIn("/api/labels/team5.png", req.full_url)
+        payload = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(payload["song_title"], "Calc.")
+        self.assertNotIn("difficulty", payload)
+        self.assertNotIn("level", payload)
+        self.assertEqual(len(payload["players"]), 5)
+        self.assertEqual([p["difficulty"] for p in payload["players"]],
+                         difficulties)
+        # API 経由で書けたので直接書きフォールバックはしていない
+        self.assertFalse((self.images / "team5.png.json").exists())
 
 
 if __name__ == "__main__":

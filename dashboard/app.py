@@ -273,24 +273,26 @@ def create_app(config=None):
 
     def load_fresh_entries():
         now = datetime.now(timezone.utc)
+        _titles, table = song_data()
         all_entries = entries_mod.load_entries(
-            cfg["images_dir"], cfg["card_state_dir"])
+            cfg["images_dir"], cfg["card_state_dir"], song_table=table)
         fresh = [e for e in all_entries if entries_mod.is_within_expiry(e, now)]
         resolve_authors(fresh)
         return fresh, now
 
     def decorate_entries(entry_list, now):
+        _titles, table = song_data()
         states = store.get_entry_states([e["key"] for e in entry_list])
         for entry in entry_list:
             state = states.get(entry["key"])
             entry["state"] = state
             entry["days_left"] = entries_mod.days_left(entry, now)
             if state and state.get("corrected"):
-                corrected = state["corrected"]
-                entry["song_title"] = corrected.get("song_title")
-                entry["difficulty"] = corrected.get("difficulty")
-                entry["level"] = corrected.get("level")
-                entry["players"] = corrected.get("players") or entry["players"]
+                # 新旧 corrected 両対応。level はマスターから付け直す
+                entries_mod.apply_corrected(
+                    entry, state["corrected"], song_table=table)
+            else:
+                entries_mod.attach_levels(entry, table)
             entry["status"] = (state or {}).get("status", "pending")
             entry["posted_at_text"] = (
                 entry["posted_at"].astimezone(JST).strftime("%Y/%m/%d %H:%M")
@@ -331,20 +333,28 @@ def create_app(config=None):
         return f"https://discord.com/channels/{guild}/{channel_id}/{message_id}"
 
     # ---- ラベル反映 ----
-    def write_label(entry, song_title, difficulty, level, players, source):
+    def write_label(entry, song_title, players, source):
         """修正内容をラベルJSONへ反映する。labeling-app API 経由を優先し、
-        カード再生成同期（discord_edit）も効かせる。失敗時は直接書く。"""
+        カード再生成同期（discord_edit）も効かせる。失敗時は直接書く。
+
+        新ラベル形式 {song_title, players: [{difficulty|None, 判定...}]}。
+        レベルは保存しない（表示・送信時にマスターから引く）。
+        5人マルチも labeling-app API 経由で書く。
+        """
         image_name = entry.get("image_name")
         if not image_name:
             return "skipped"
-        counts_only = [{k: p.get(k) for k in COUNT_KEYS} for p in players]
-        if len(counts_only) <= 4 and cfg["labeling_app_url"]:
+        label_players = [
+            {"difficulty": entries_mod.normalize_difficulty(
+                p.get("difficulty")),
+             **{k: p.get(k) for k in COUNT_KEYS}}
+            for p in players
+        ]
+        if cfg["labeling_app_url"]:
             try:
                 payload = json.dumps({
                     "song_title": song_title,
-                    "difficulty": difficulty,
-                    "level": "" if level is None else str(level),
-                    "players": counts_only,
+                    "players": label_players,
                     "source": source,
                 }, ensure_ascii=False).encode("utf-8")
                 req = urllib.request.Request(
@@ -363,9 +373,7 @@ def create_app(config=None):
         label = {
             "image": image_name,
             "song_title": song_title,
-            "difficulty": difficulty,
-            "level": "" if level is None else str(level),
-            "players": counts_only,
+            "players": label_players,
             "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
             "source": source,
         }
@@ -502,8 +510,8 @@ def create_app(config=None):
                   "「認識できていません」から修正してください。", "error")
             return redirect(url_for("index"))
         if entry.get("image_name") and not entry.get("has_label"):
-            write_label(entry, entry["song_title"], entry["difficulty"],
-                        entry.get("level"), entry["players"], "ocr-confirmed")
+            write_label(entry, entry["song_title"], entry["players"],
+                        "ocr-confirmed")
         store.upsert_entry_state(key, user["id"], status="confirmed",
                                  last_error=None)
         return redirect(url_for("confirm_page", key=key))
@@ -520,8 +528,8 @@ def create_app(config=None):
         if error:
             flash(error, "error")
             return redirect(url_for("index"))
-        write_label(entry, parsed["song_title"], parsed["difficulty"],
-                    parsed["level"], parsed["players"], "manual")
+        write_label(entry, parsed["song_title"], parsed["players"],
+                    "manual")
         store.upsert_entry_state(
             key, user["id"], status="confirmed",
             corrected_json=json.dumps(parsed, ensure_ascii=False),
@@ -587,25 +595,32 @@ def create_app(config=None):
                              "invalid_player")
             result["redirect_confirm"] = True
             return result
-        if not _values_complete(entry):
+        # 検証は選択した行の基準（他プレイヤーの難易度不明・判定欠けで
+        # 本人の送信を止めない）
+        player = entry["players"][player_index]
+        if not player.get("difficulty"):
+            return failure(
+                "選択した行の難易度が不明のため送信できません。"
+                "ダッシュボードで難易度を修正してください。",
+                "difficulty_unknown")
+        if not _player_values_complete(entry, player):
             return failure(
                 "認識結果に不足があるため、そのままでは送信できません。"
                 "ダッシュボードで修正してください。", "incomplete")
         if not require_confirmed and state.get("status") in (None, "pending"):
             # Discord の確認画面で確定した扱い。ラベルにも反映する
             if entry.get("image_name") and not entry.get("has_label"):
-                write_label(entry, entry["song_title"], entry["difficulty"],
-                            entry.get("level"), entry["players"],
+                write_label(entry, entry["song_title"], entry["players"],
                             "ocr-confirmed")
             store.upsert_entry_state(key, user_id, status="confirmed",
                                      last_error=None)
-        player = entry["players"][player_index]
+        difficulty = player["difficulty"]
         counts = {k: player.get(k) for k in COUNT_KEYS}
         _titles, table = song_data()
-        song_info = table.get((entry["song_title"], entry["difficulty"])) or {}
-        level = entry.get("level")
-        if (level is None or str(level).strip() == "") and song_info.get("level"):
-            level = song_info["level"]
+        song_info = table.get((entry["song_title"], difficulty)) or {}
+        # レベルは保存値ではなくマスターから引く。引けなければ
+        # 楽曲Lv行なしで送る
+        level = song_info.get("level")
         total_notes = song_info.get("total_notes")
         if total_notes and all(isinstance(v, int) for v in counts.values()):
             if sum(counts.values()) != int(total_notes):
@@ -615,12 +630,12 @@ def create_app(config=None):
                     "total_notes_mismatch")
         try:
             full_text = sekai_rec.build_full_text(
-                entry["song_title"], entry["difficulty"], level, counts)
+                entry["song_title"], difficulty, level, counts)
         except ValueError as e:
             return failure(f"送信できません: {e}", "invalid_values")
         taken_at = entry["posted_at"].astimezone(timezone.utc).isoformat(
             timespec="seconds")
-        digest = content_hash(entry["song_title"], entry["difficulty"],
+        digest = content_hash(entry["song_title"], difficulty,
                               counts, taken_at)
         duplicate = store.find_sent_by_content_hash(
             user_id, digest, exclude_entry_key=key)
@@ -641,7 +656,7 @@ def create_app(config=None):
                 "内容を確認して修正・再送してください。",
                 result.error_code or "send_failed")
         problems = result.verify_against(
-            entry["song_title"], entry["difficulty"], counts)
+            entry["song_title"], difficulty, counts)
         store.upsert_entry_state(
             key, user_id, status="sent", selected_player=player_index,
             content_hash=digest, sent_saved=1 if result.saved else 0,
@@ -699,10 +714,11 @@ def create_app(config=None):
             "key": entry["key"],
             "kind": entry["kind"],
             "song_title": entry.get("song_title"),
-            "difficulty": entry.get("difficulty"),
-            "level": entry.get("level"),
+            # 難易度はプレイヤーごと。level はマスター由来（表示用）
             "players": [
                 {"name": p.get("name"),
+                 "difficulty": p.get("difficulty"),
+                 "level": p.get("level"),
                  "name_image_base64": p.get("name_image_base64"),
                  "disconnected": bool(p.get("disconnected")),
                  **{k: p.get(k) for k in COUNT_KEYS}}
@@ -783,7 +799,15 @@ def create_app(config=None):
 
 
 def _values_complete(entry):
-    if not entry.get("song_title") or not entry.get("difficulty"):
+    """エントリ全体をそのまま確定できるか。
+
+    曲名と全員の判定数が揃い、少なくとも1人の難易度が分かっている
+    こと。切断者・逆引き不能の行の難易度が None なのは正常な状態
+    なので、全員の難易度は要求しない（送信時は選択行で検証する）。
+    """
+    if not entry.get("song_title"):
+        return False
+    if not any(player.get("difficulty") for player in entry["players"]):
         return False
     return all(
         isinstance(player.get(k), int)
@@ -791,18 +815,32 @@ def _values_complete(entry):
     )
 
 
+def _player_values_complete(entry, player):
+    """選択した行を送信できるか（曲名・その行の難易度・判定数）。"""
+    if not entry.get("song_title") or not player.get("difficulty"):
+        return False
+    return all(isinstance(player.get(k), int) for k in COUNT_KEYS)
+
+
 def _parse_correction_form(form, entry):
+    """修正フォームを新形式 {song_title, players:[{difficulty,...}]} に。
+
+    難易度は行ごと（空＝不明で None 可）。レベル入力は無い
+    （表示・送信時にマスターから引く）。
+    """
     song_title = form.get("song_title", "").strip()
-    difficulty = form.get("difficulty", "").strip().upper()
-    level = form.get("level", "").strip()
     if not song_title:
         return None, "曲名を入力してください。"
-    if difficulty not in sekai_rec.DIFFICULTIES:
-        return None, "難易度が不正です。"
     players = []
     for i, original in enumerate(entry["players"]):
-        player = {"name": form.get(f"p{i}_name", "").strip()
-                  or original.get("name")}
+        raw_difficulty = form.get(f"p{i}_difficulty", "").strip().upper()
+        if raw_difficulty and raw_difficulty not in sekai_rec.DIFFICULTIES:
+            return None, "難易度が不正です。"
+        player = {
+            "name": form.get(f"p{i}_name", "").strip()
+            or original.get("name"),
+            "difficulty": raw_difficulty or None,
+        }
         for key in COUNT_KEYS:
             raw = form.get(f"p{i}_{key}", "").strip()
             try:
@@ -815,8 +853,6 @@ def _parse_correction_form(form, entry):
         players.append(player)
     return {
         "song_title": song_title,
-        "difficulty": difficulty,
-        "level": level or None,
         "players": players,
     }, None
 
@@ -1183,11 +1219,6 @@ INDEX_HTML = """<!DOCTYPE html>
     <div>
       <div class="entry-title">
         <span>{{ entry.song_title or '曲名不明' }}</span>
-        {% if entry.difficulty %}
-        <span class="diff diff-{{ entry.difficulty|lower }}">{{ entry.difficulty }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}</span>
-        {% else %}
-        <span class="diff diff-unknown">難易度不明</span>
-        {% endif %}
       </div>
       <div class="meta meta-row">
         <span>{{ entry.posted_at_text }}</span>
@@ -1212,11 +1243,12 @@ INDEX_HTML = """<!DOCTYPE html>
         {% if entry.has_label %}<span class="chip">ラベル確定済み</span>{% endif %}
       </div>
       <div class="counts-wrap"><table class="counts">
-        <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
+        <tr><th></th><th>難易度</th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
         {% for player in entry.players %}
         <tr>
           <th>{{ loop.index }}人目{% if player.name %} {{ player.name }}{% endif %}{% if player.disconnected %}（切断）{% endif %}
             {% if player.name_image_base64 %}<img class="name-crop" alt="{{ loop.index }}人目の名前" src="{{ url_for('entry_name_image', key=entry.key, player_index=loop.index0) }}">{% endif %}</th>
+          <td>{% if player.difficulty %}<span class="diff diff-{{ player.difficulty|lower }}">{{ player.difficulty }}{% if player.level %} Lv.{{ player.level }}{% endif %}</span>{% else %}<span class="diff diff-unknown">難易度不明</span>{% endif %}</td>
           {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
         </tr>
         {% endfor %}
@@ -1248,21 +1280,17 @@ INDEX_HTML = """<!DOCTYPE html>
         <input type="text" name="song_title" list="song-titles" required
                class="song-input" value="{{ entry.song_title or '' }}">
       </div>
-      <div class="field"><label>難易度</label>
-        <select name="difficulty">
-          {% for d in difficulties %}
-          <option value="{{ d }}" {% if entry.difficulty == d %}selected{% endif %}>{{ d }}</option>
-          {% endfor %}
-        </select>
-        <label>Lv.</label>
-        <input type="number" name="level" min="1" max="40" class="count-input"
-               value="{{ entry.level if entry.level is not none else '' }}">
-      </div>
       {% for player in entry.players %}
       {% set pi = loop.index0 %}
       <div class="field">
         <label>{{ player.name or ('Player_' ~ loop.index) }}</label>
         <input type="hidden" name="p{{ pi }}_name" value="{{ player.name or '' }}">
+        <select name="p{{ pi }}_difficulty" aria-label="{{ loop.index }}人目の難易度">
+          <option value="" {% if not player.difficulty %}selected{% endif %}>難易度不明</option>
+          {% for d in difficulties %}
+          <option value="{{ d }}" {% if player.difficulty == d %}selected{% endif %}>{{ d }}</option>
+          {% endfor %}
+        </select>
         <span class="count-grid">
         {% for k in count_keys %}
         <span class="count-field"><span class="j-{{ k }}">{{ k.upper() }}</span>
@@ -1311,14 +1339,13 @@ CONFIRM_HTML = """<!DOCTYPE html>
 <main>
 {% for f in flashes %}<div class="flash {{ f.kind }}">{{ f.message }}</div>{% endfor %}
 <div class="card">
-  <div class="entry-title"><span>{{ entry.song_title or '曲名不明' }}</span>
-    {% if entry.difficulty %}<span class="diff diff-{{ entry.difficulty|lower }}">{{ entry.difficulty }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}</span>
-    {% else %}<span class="diff diff-unknown">難易度不明</span>{% endif %}</div>
+  <div class="entry-title"><span>{{ entry.song_title or '曲名不明' }}</span></div>
   <div class="counts-wrap"><table class="counts">
-    <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
+    <tr><th></th><th>難易度</th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
     {% for player in entry.players %}
     <tr><th>{{ loop.index }}人目{% if player.name %} {{ player.name }}{% endif %}{% if player.disconnected %}（切断）{% endif %}
       {% if player.name_image_base64 %}<img class="name-crop" alt="{{ loop.index }}人目の名前" src="{{ url_for('entry_name_image', key=entry.key, player_index=loop.index0) }}">{% endif %}</th>
+      <td>{% if player.difficulty %}<span class="diff diff-{{ player.difficulty|lower }}">{{ player.difficulty }}{% if player.level %} Lv.{{ player.level }}{% endif %}</span>{% else %}<span class="diff diff-unknown">難易度不明</span>{% endif %}</td>
       {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
     </tr>
     {% endfor %}
@@ -1335,12 +1362,16 @@ CONFIRM_HTML = """<!DOCTYPE html>
       <input type="radio" name="player_index" value="{{ loop.index0 }}" required
              {% if (entry.state or {}).get('selected_player') == loop.index0 %}checked{% endif %}>
       <span><strong>{{ loop.index }}人目{% if player.name %} {{ player.name }}{% endif %}{% if player.disconnected %}（切断）{% endif %}</strong>
+      {% if player.difficulty %}<span class="diff diff-{{ player.difficulty|lower }}">{{ player.difficulty }}{% if player.level %} Lv.{{ player.level }}{% endif %}</span>{% else %}<span class="diff diff-unknown">難易度不明（送信不可）</span>{% endif %}
       {% if player.name_image_base64 %}<img class="name-crop" alt="{{ loop.index }}人目の名前" src="{{ url_for('entry_name_image', key=entry.key, player_index=loop.index0) }}">{% endif %}<br>
       <span class="meta">{% for k in count_keys %}{{ k.upper() }} {{ player[k] }}{% if not loop.last %} / {% endif %}{% endfor %}</span></span>
     </label>
     {% endfor %}
     {% else %}
     <input type="hidden" name="player_index" value="0">
+    {% if not entry.players[0].difficulty %}
+    <p>難易度が不明のため送信できません。一覧に戻って「認識できていません」から難易度を修正してください。</p>
+    {% endif %}
     {% endif %}
     <p><strong>SEKAI recに送信しますか？</strong></p>
     <p class="meta">送信後の取り消し・修正はできません。自己ベスト更新でない場合は保存されません（正常です）。</p>

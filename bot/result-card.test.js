@@ -34,7 +34,30 @@ test('buildCardPayload は必要なフィールドだけ送る', () => {
   const payload = buildCardPayload('single', [player]);
   assert.equal(payload.type, 'single');
   assert.equal(payload.players[0].song_title, player.song_title);
+  assert.equal(payload.players[0].song_difficulty, 'APPEND');
+  // レベルは送らない（描画側がマスターデータで引く）
+  assert.equal(payload.players[0].song_level, undefined);
   assert.equal(payload.players[0].crop_image_base64, undefined);
+});
+
+test('buildCardPayload はプレイヤーごとの難易度をそのまま渡す（Calc.混在＋切断）', () => {
+  const base = { song_title: 'Calc.', perfect: 1000, great: 0, good: 0, bad: 0, miss: 0 };
+  const payload = buildCardPayload('team', [
+    { ...base, name: 'Alice', song_difficulty: 'MASTER', song_level: 32 },
+    { ...base, name: 'Bob', song_difficulty: 'EXPERT', song_level: 28 },
+    { ...base, name: 'Carol', song_difficulty: null, disconnected: true, perfect: 0 },
+  ]);
+  assert.deepEqual(
+    payload.players.map(p => p.song_difficulty),
+    ['MASTER', 'EXPERT', null],
+  );
+  assert.ok(payload.players.every(p => !('song_level' in p)));
+  const text = cardDescription('team', payload.players);
+  assert.match(text, /Calc\. MASTER スコア/);
+  assert.match(text, /Calc\. EXPERT スコア/);
+  // 切断・null は難易度表示なし、レベルも出ない
+  assert.match(text, /Player_3 Calc\. スコア/);
+  assert.doesNotMatch(text, /Lv\.|難易度不明/);
 });
 
 test('buildCardPayload はチームに Player 名を補う', () => {
@@ -48,7 +71,8 @@ test('buildCardPayload はチームに Player 名を補う', () => {
 test('cardDescription は要約を返す', () => {
   const text = cardDescription('single', [player]);
   assert.match(text, /ミルククラウン・オン・ソーネチカ/);
-  assert.match(text, /APPEND Lv\.31\+/);
+  assert.match(text, /APPEND スコア/);
+  assert.doesNotMatch(text, /Lv\./);
   assert.match(text, /スコア4466/);
   assert.match(text, /達成率99\.61%/);
 });
@@ -59,7 +83,7 @@ import {
   loadCardState,
   saveCardState,
 } from './result-card.js';
-import { mkdtempSync } from 'fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -166,4 +190,29 @@ test('buildCardPayload は名前と切り抜きを保持する', () => {
   assert.equal(payload.players[0].name, 'わもむ?');
   assert.equal(payload.players[0].name_image_base64, 'aGVsbG8=');
   assert.equal(payload.players[1].disconnected, true);
+});
+
+test('旧stateの song_level は読み飛ばし、再保存でファイルからも消える', async () => {
+  process.env.CARD_STATE_DIR = mkdtempSync(join(tmpdir(), 'card-states-'));
+  const legacy = {
+    type: 'team',
+    rate_mode: '100',
+    players: [
+      { name: 'Alice', song_title: 'Calc.', song_difficulty: 'MASTER', song_level: 32, perfect: 1000, great: 0, good: 0, bad: 0, miss: 0 },
+      { name: 'Bob', song_title: 'Calc.', song_difficulty: 'EXPERT', song_level: 28, perfect: 900, great: 0, good: 0, bad: 0, miss: 0 },
+    ],
+  };
+  writeFileSync(
+    join(process.env.CARD_STATE_DIR, '77777.json'),
+    JSON.stringify(legacy),
+  );
+  const loaded = await loadCardState('77777');
+  assert.deepEqual(
+    loaded.players.map(p => p.song_difficulty), ['MASTER', 'EXPERT']);
+  assert.ok(loaded.players.every(p => !('song_level' in p)));
+  // 切替時の再保存（旧stateをそのまま渡す経路）でも残らない
+  await saveCardState('77777', { ...legacy, rate_mode: '101' });
+  const raw = readFileSync(
+    join(process.env.CARD_STATE_DIR, '77777.json'), 'utf8');
+  assert.doesNotMatch(raw, /song_level/);
 });

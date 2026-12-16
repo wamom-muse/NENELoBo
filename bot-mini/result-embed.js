@@ -59,19 +59,13 @@ function escapeMarkdown(text) {
   return String(text).replace(/([\\`*_~|])/g, '\\$1');
 }
 
+// 難易度はプレイヤーごと（マルチでは各自で選べる）。レベルは認識・保存せず、
+// カード描画側がマスターデータで引くため、Embed フォールバックでは難易度のみ出す。
 export function difficultyLine(player) {
   const difficulty = player?.song_difficulty
     ? String(player.song_difficulty).toUpperCase()
     : null;
-  if (!difficulty) return '難易度不明';
-  const level = player?.song_level;
-  let levelText = '';
-  if (level !== null && level !== undefined && String(level).trim() !== '') {
-    // APPEND はゲーム内表記に合わせて Lv.31+ のように「+」を付ける
-    const plus = difficulty === 'APPEND' && !String(level).includes('+') ? '+' : '';
-    levelText = ` Lv.${level}${plus}`;
-  }
-  return `${difficulty}${levelText}`;
+  return difficulty || '難易度不明';
 }
 
 export function songLine(player) {
@@ -166,19 +160,27 @@ export function buildTeamResultEmbed(players) {
     const tied = i > 0 && entry.score === ranked[i - 1].score &&
       entry.weight === ranked[i - 1].weight;
     if (!tied) currentRank = i + 1;
+    // 難易度はプレイヤーごとに各行へ出す。切断・逆引き不能（null）は表示なし。
+    const difficulty = entry.player?.disconnected || !entry.player?.song_difficulty
+      ? ''
+      : `${String(entry.player.song_difficulty).toUpperCase()} ・ `;
     return {
       name: `${currentRank}位 ${entry.name}${tied ? '（同率）' : ''}`,
-      value: `**${fmt(entry.score)}** ・ RATE **${entry.rate.toFixed(2)}%**\n` +
+      value: `${difficulty}**${fmt(entry.score)}** ・ RATE **${entry.rate.toFixed(2)}%**\n` +
         `${countsLine(entry.counts)}\n${stackedBar(entry.counts, entry.total)}`,
       inline: false,
     };
   });
 
-  const songs = new Set(players.map(p => `${p?.song_title ?? ''}|${p?.song_difficulty ?? ''}`));
+  // 曲名は共通、難易度は各自なので見出しは曲名のみ
+  const titles = new Set(players.map(p => p?.song_title ?? ''));
+  const title = players[0]?.song_title
+    ? escapeMarkdown(players[0].song_title)
+    : '曲名不明';
   return {
     title: 'スコア・達成率（チーム）',
-    description: songs.size === 1 ? songLine(players[0]) : '複数曲',
-    color: difficultyColor(players[0]),
+    description: titles.size === 1 ? `**${title}**` : '複数曲',
+    color: difficultyColor(players.find(p => p?.song_difficulty) || players[0]),
     fields,
     footer: { text: STACKED_LEGEND },
   };

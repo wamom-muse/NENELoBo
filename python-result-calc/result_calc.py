@@ -20,6 +20,10 @@ import pytesseract
 from flask import Flask, jsonify, request, send_file
 from rapidfuzz.distance import Levenshtein
 
+from difficulty_resolve import (
+    derive_difficulty_by_total_notes as _derive_difficulty_by_total_notes,
+)
+from difficulty_resolve import load_total_notes_map, resolve_difficulties
 from name_extract import extract_player_name
 
 logging.basicConfig(
@@ -49,78 +53,15 @@ def convert_numpy(obj):
     return obj
 
 
-_LEVEL_MAP = None
-
-
-def load_level_map():
-    """musics.json と musicDifficulties.json から (曲名, 難易度) -> playLevel の表を作る。
-
-    レベルはマスターデータで一意に決まる値なので、画像からの数字OCRより
-    こちらを正とする。初回だけ読み込んでキャッシュする。
-    """
-    global _LEVEL_MAP
-    if _LEVEL_MAP is not None:
-        return _LEVEL_MAP
-    level_map = {}
-    try:
-        with open("/app/assets/musics.json", encoding="utf-8") as f:
-            musics = json.load(f)
-        title_by_id = {m["id"]: m["title"] for m in musics if m.get("title")}
-        with open("/app/assets/musicDifficulties.json", encoding="utf-8") as f:
-            diffs = json.load(f)
-        for d in diffs:
-            title = title_by_id.get(d.get("musicId"))
-            if title and d.get("musicDifficulty") and d.get("playLevel") is not None:
-                level_map[(title, str(d["musicDifficulty"]).upper())] = d["playLevel"]
-        logging.info(f"レベル表を読み込んだ: {len(level_map)} 件")
-    except Exception as e:
-        logging.warning(f"レベル表の読み込みに失敗: {e}")
-    _LEVEL_MAP = level_map
-    return _LEVEL_MAP
-
-
-_TOTAL_NOTES_MAP = None
-
-
-def load_total_notes_map():
-    """musics.json と musicDifficulties.json から 曲名 -> {難易度: 総ノーツ数} の表を作る。
-
-    判定カウントの合計は総ノーツ数と一致するので、難易度表示が読めない
-    画面（対戦リザルト等）や難易度 OCR が失敗したときに逆引きできる。
-    """
-    global _TOTAL_NOTES_MAP
-    if _TOTAL_NOTES_MAP is not None:
-        return _TOTAL_NOTES_MAP
-    total_map = {}
-    try:
-        with open("/app/assets/musics.json", encoding="utf-8") as f:
-            musics = json.load(f)
-        title_by_id = {m["id"]: m["title"] for m in musics if m.get("title")}
-        with open("/app/assets/musicDifficulties.json", encoding="utf-8") as f:
-            diffs = json.load(f)
-        for d in diffs:
-            title = title_by_id.get(d.get("musicId"))
-            if title and d.get("musicDifficulty") and d.get("totalNoteCount"):
-                total_map.setdefault(title, {})[
-                    str(d["musicDifficulty"]).upper()
-                ] = d["totalNoteCount"]
-        logging.info(f"総ノーツ数表を読み込んだ: {len(total_map)} 件")
-    except Exception as e:
-        logging.warning(f"総ノーツ数表の読み込みに失敗: {e}")
-    _TOTAL_NOTES_MAP = total_map
-    return _TOTAL_NOTES_MAP
-
-
 def derive_difficulty_by_total_notes(title, total_notes):
-    """曲名と判定カウント合計から難易度を逆引きする。一意に決まらなければ None。"""
-    if not title or not total_notes:
-        return None
-    matched = [
-        difficulty
-        for difficulty, notes in load_total_notes_map().get(title, {}).items()
-        if notes == total_notes
-    ]
-    return matched[0] if len(matched) == 1 else None
+    """曲名と判定カウント合計から難易度を逆引きする。一意に決まらなければ None。
+
+    実体は difficulty_resolve（単体テスト可能な形に切り出し済み）。
+    レベルは認識・保存せず、表示・送信時にマスターデータから引く。
+    """
+    return _derive_difficulty_by_total_notes(
+        title, total_notes, load_total_notes_map()
+    )
 
 
 _PRONUNCIATION_DATA = None
@@ -764,12 +705,8 @@ def handle_versus_screen(img):
     score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
 
     # 難易度も表示されないため、総ノーツ数から逆引きする
-    song_difficulty = None
-    song_level = None
-    if song_title:
-        song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
-        if song_difficulty:
-            song_level = load_level_map().get((song_title, song_difficulty))
+    # （レベルは認識・保存せず、表示・送信時にマスターデータから引く）
+    song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
 
     logging.info(
         f"対戦画面を認識: {song_title} {song_difficulty} {values} score={score}"
@@ -779,7 +716,6 @@ def handle_versus_screen(img):
             {
                 "song_difficulty": song_difficulty,
                 "song_title": song_title,
-                "song_level": song_level,
                 "player": 1,
                 "perfect": perfect_val,
                 "great": great_val,
@@ -878,12 +814,8 @@ def handle_blur_fallback(img, song_title):
         return None
     perfect_val, great_val, good_val, bad_val, miss_val = values
     score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
-    song_difficulty = None
-    song_level = None
-    if song_title:
-        song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
-        if song_difficulty:
-            song_level = load_level_map().get((song_title, song_difficulty))
+    # 難易度は総ノーツ数から逆引きする（レベルは出さない）
+    song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
     logging.info(
         f"ぼけフォールバックで認識: {song_title} {song_difficulty} {values} score={score}"
     )
@@ -892,7 +824,6 @@ def handle_blur_fallback(img, song_title):
             {
                 "song_difficulty": song_difficulty,
                 "song_title": song_title,
-                "song_level": song_level,
                 "player": 1,
                 "perfect": perfect_val,
                 "great": great_val,
@@ -1050,14 +981,14 @@ def ocr_endpoint():
         # x_local を基準に song_3top_block を右端まで切り抜く
         song_3top_block = song_3top_block[:, x_global:]
 
-    # 日本語 + 英語モードで song_3top_block を OCR し、3つのラベル（難易度・レベル値・曲名）を抽出
+    # 日本語 + 英語モードで song_3top_block を OCR し、難易度ラベルと曲名を抽出
+    # （レベル数字は認識しない。レベルは表示・送信時にマスターデータから引く）
     reader_jp_en = get_jp_en_reader()
     results_full = reader_jp_en.readtext(song_3top_block)
 
     target_labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
 
     difficulty_info = None
-    numeric_candidates = []
     other_texts = []
 
     for bbox, text, conf in results_full:
@@ -1066,30 +997,20 @@ def ocr_endpoint():
 
         if text_up in target_labels:
             difficulty_info = (text_up, y_center, bbox)
-        else:
-            # 数字ラベル候補
-            if re.fullmatch(r"\d+(\.\d+)?", text.strip()):
-                numeric_candidates.append((text.strip(), y_center, bbox))
-            else:
-                other_texts.append((text.strip(), y_center, bbox))
+        elif not re.fullmatch(r"\d+(\.\d+)?", text.strip()):
+            # 数字だけのテキスト（レベル表示等）は曲名候補から外す
+            other_texts.append((text.strip(), y_center, bbox))
 
-    song_difficulty = None
-    song_level = None
+    # 画面上部の難易度ラベル。1人リザルトではこれを優先するが、マルチでは
+    # 誰の難易度か分からないので使わず、プレイヤーごとに総ノーツ数で
+    # 逆引きする（判定読み取り後の resolve_difficulties で確定）。
+    label_difficulty = None
     song_title = None
     target = None
-    # 難易度ラベル自体が読めたかどうか（レベル逆引き由来は総ノーツ数で上書き可）
-    difficulty_from_label = difficulty_info is not None
 
     if difficulty_info:
         _, diff_y, _ = difficulty_info
-        song_difficulty = difficulty_info[0]
-
-        # レベル（数字）は難易度と最も y が近いもの
-        if numeric_candidates:
-            numeric_candidates.sort(key=lambda x: abs(x[1] - diff_y))
-            numeric_text = numeric_candidates[0][0]
-            numbers = re.findall(r"\d+", numeric_text)
-            song_level = numbers[-1] if numbers else None
+        label_difficulty = difficulty_info[0]
 
         # 曲名候補は難易度と最も y が遠いもの
         if other_texts:
@@ -1109,31 +1030,6 @@ def ocr_endpoint():
     # ジャケット照合が成功していれば、そちらを正とする
     if jacket_title:
         song_title = jacket_title
-
-    # 難易度が読めなかった場合、曲名とレベル数字から逆引きする
-    # （その曲のレベル表で、読めた数字に一致する難易度が1つだけのときのみ）
-    if song_title and not song_difficulty and numeric_candidates:
-        level_values = set()
-        for text, _, _ in numeric_candidates:
-            for num in re.findall(r"\d+", text):
-                level_values.add(int(num))
-        matched = {
-            d
-            for lv in level_values
-            for (t, d), play_level in load_level_map().items()
-            if t == song_title and play_level == lv
-        }
-        if len(matched) == 1:
-            song_difficulty = matched.pop()
-            logging.info(f"難易度をレベルから逆引き: {song_difficulty}")
-
-    # レベルはマスターデータから引く（数字OCRは不安定なため、引けたらそちらを正とする）
-    if song_title and song_difficulty:
-        master_level = load_level_map().get((song_title, song_difficulty))
-        if master_level is not None:
-            song_level = master_level
-    if isinstance(song_level, str) and song_level.isdigit():
-        song_level = int(song_level)
 
     # 画像のアスペクト比を調整して中央切り抜き
     h, w = img.shape[:2]
@@ -1286,9 +1182,9 @@ def ocr_endpoint():
 
                     all_player_scores.append(
                         {
-                            "song_difficulty": song_difficulty,
+                            # 難易度は読み取り後にプレイヤーごとに確定
+                            "song_difficulty": None,
                             "song_title": song_title,
-                            "song_level": song_level,
                             "player": player_number,
                             "perfect": perfect_val,
                             "great": great_val,
@@ -1324,9 +1220,8 @@ def ocr_endpoint():
                 )
                 all_player_scores.append(
                     {
-                        "song_difficulty": song_difficulty,
+                        "song_difficulty": None,
                         "song_title": song_title,
-                        "song_level": song_level,
                         "player": player_number,
                         "perfect": perfect_val,
                         "great": great_val,
@@ -1354,9 +1249,8 @@ def ocr_endpoint():
                 ocr_success = True
                 all_player_scores.append(
                     {
-                        "song_difficulty": song_difficulty,
+                        "song_difficulty": None,
                         "song_title": song_title,
-                        "song_level": song_level,
                         "player": player_number,
                         "perfect": 0,
                         "great": 0,
@@ -1402,28 +1296,31 @@ def ocr_endpoint():
         if blur_result is not None:
             return jsonify(blur_result)
 
-    # 難易度が読めなかった場合（またはレベル逆引き由来の場合）、
-    # 判定カウント合計（総ノーツ数）から逆引きして確定する
-    if song_title and (song_difficulty is None or not difficulty_from_label):
-        for player_score in all_player_scores:
-            if "perfect" not in player_score:
-                continue
-            total_notes = sum(
-                player_score[key]
-                for key in ("perfect", "great", "good", "bad", "miss")
-            )
-            derived = derive_difficulty_by_total_notes(song_title, total_notes)
-            if derived and derived != song_difficulty:
-                song_difficulty = derived
-                song_level = load_level_map().get((song_title, derived))
-                for ps in all_player_scores:
-                    if "perfect" in ps:
-                        ps["song_difficulty"] = song_difficulty
-                        ps["song_level"] = song_level
-                logging.info(
-                    f"総ノーツ数 {total_notes} から難易度を特定: {derived}"
-                )
-            break
+    # 難易度をプレイヤーごとに確定する。マルチでは画面上部のラベルを
+    # 全員にコピーせず、各人の判定合計（総ノーツ数）から個別に逆引き
+    # する（切断・逆引き不能は None）。1人ではラベルを優先し、読めて
+    # いなければ総ノーツ数で逆引きする。
+    player_totals = [
+        sum(ps[key] for key in ("perfect", "great", "good", "bad", "miss"))
+        if "perfect" in ps
+        else None
+        for ps in all_player_scores
+    ]
+    difficulties = resolve_difficulties(
+        song_title,
+        player_totals,
+        load_total_notes_map(),
+        is_multi=is_multi,
+        label_difficulty=label_difficulty,
+    )
+    for ps, difficulty in zip(all_player_scores, difficulties):
+        if "perfect" in ps:
+            ps["song_difficulty"] = difficulty
+    if all_player_scores:
+        logging.info(
+            f"難易度確定: 曲名={song_title} ラベル={label_difficulty} "
+            f"マルチ={is_multi} 結果={difficulties}"
+        )
 
     response = {"results": all_player_scores}
     if debug and label_regions:

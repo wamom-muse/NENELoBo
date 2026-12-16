@@ -18,7 +18,7 @@ LABEL_COUNTS = {"perfect": 310, "great": 3, "good": 0, "bad": 0, "miss": 0}
 def prediction(fmt="single", message_id="msg1", channel_id="ch1"):
     return {
         "results": [dict(COUNTS, score=922, song_title="予測曲",
-                          song_difficulty="MASTER", song_level=32)],
+                          song_difficulty="MASTER")],
         "discord": {
             "channel_id": channel_id,
             "message_id": message_id,
@@ -29,6 +29,14 @@ def prediction(fmt="single", message_id="msg1", channel_id="ch1"):
 
 
 def label():
+    return {
+        "players": [dict(LABEL_COUNTS, difficulty="APPEND")],
+        "song_title": "ラベル曲",
+    }
+
+
+def old_label():
+    # 旧形式（トップ difficulty/level）も読めることの確認用
     return {
         "players": [dict(LABEL_COUNTS)],
         "song_title": "ラベル曲",
@@ -103,6 +111,8 @@ class MigrateCardsTest(unittest.TestCase):
                          ["prediction", "label", "label"])
         self.assertEqual(targets[1]["counts"]["perfect"], 310)
         self.assertEqual(targets[1]["song_title"], "ラベル曲")
+        self.assertEqual(targets[1]["difficulty"], "APPEND")
+        self.assertNotIn("level", targets[1])
         self.assertEqual(skips["failedでラベル無し"], 1)
         self.assertEqual(skips["カード化済み（single-card）"], 1)
         self.assertEqual(skips["メッセージID未記録"], 2)
@@ -135,6 +145,8 @@ class MigrateCardsTest(unittest.TestCase):
         payload = self.render_calls[-1]
         self.assertEqual(payload["players"][0]["perfect"], 310)
         self.assertEqual(payload["players"][0]["song_title"], "ラベル曲")
+        self.assertEqual(payload["players"][0]["song_difficulty"], "APPEND")
+        self.assertNotIn("song_level", payload["players"][0])
         # format 更新と状態ファイル書き込み
         saved = json.loads((self.dir / "a.png.ocr.json").read_text())
         self.assertEqual(saved["discord"]["format"], "single-card")
@@ -166,6 +178,24 @@ class MigrateCardsTest(unittest.TestCase):
         self.assertEqual(stats["targets"], 3)
         self.assertEqual(stats["attempted"], 2)
         self.assertEqual(len(self.edit_calls), 2)
+
+    def test_old_format_label_and_prediction(self):
+        # 旧ラベル・旧予測（song_level 入り）でもカード化でき、
+        # payload に song_level は含めない
+        pred = prediction("single", "m1")
+        pred["results"][0]["song_level"] = 32
+        self.write("a.png", pred, old_label())
+        pred2 = prediction("single", "m2")
+        pred2["results"][0]["song_level"] = 32
+        self.write("b.png", pred2)
+        stats = self.run_migrate(execute=True)
+        self.assertEqual(stats["succeeded"], 2)
+        for payload in self.render_calls:
+            self.assertNotIn("song_level", payload["players"][0])
+        self.assertEqual(
+            self.render_calls[0]["players"][0]["song_difficulty"], "APPEND")
+        self.assertEqual(
+            self.render_calls[1]["players"][0]["song_difficulty"], "MASTER")
 
 
 if __name__ == "__main__":

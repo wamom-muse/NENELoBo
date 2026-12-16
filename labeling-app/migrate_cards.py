@@ -27,6 +27,7 @@ from collections import Counter
 from pathlib import Path
 
 import discord_edit
+import label_format
 
 DEFAULT_DIR = Path(
     os.environ.get(
@@ -45,19 +46,22 @@ def _load_json(path):
 
 
 def _extract(prediction, label):
-    """カード化に使う (counts, song_title, difficulty, level, source)。
+    """カード化に使う (counts, song_title, difficulty, source)。
 
-    使えるデータが無ければ None。
+    使えるデータが無ければ None。旧形式ラベル（トップ difficulty/level）
+    も読める（複数人は判定合計から逆引き、できなければ None）。
+    カード payload に song_level は含めない。
     """
     if label is not None:
-        rows = label.get("players") or []
+        normalized = label_format.normalize_label(
+            label, label_format.default_total_notes_map())
+        rows = normalized.get("players") or []
         if not rows or not isinstance(rows[0], dict):
             return None
         return (
             rows[0],
-            label.get("song_title"),
-            label.get("difficulty"),
-            label.get("level"),
+            normalized.get("song_title"),
+            rows[0].get("difficulty"),
             "label",
         )
     rows = prediction.get("results") or []
@@ -68,7 +72,6 @@ def _extract(prediction, label):
         r0,
         r0.get("song_title"),
         r0.get("song_difficulty"),
-        r0.get("song_level"),
         "prediction",
     )
 
@@ -77,7 +80,7 @@ def collect(images_dir, force=False):
     """対象とスキップを仕分ける。(targets, skips) を返す。
 
     targets: dict のリスト（path / name / prediction / label / format /
-    counts / song_title / difficulty / level / source）
+    counts / song_title / difficulty / source）
     skips: スキップ理由 -> 件数 の Counter
     """
     targets = []
@@ -128,7 +131,7 @@ def collect(images_dir, force=False):
         if extracted is None:
             skips["使える判定データ無し"] += 1
             continue
-        counts, song_title, difficulty, level, source = extracted
+        counts, song_title, difficulty, source = extracted
         targets.append(
             {
                 "path": ocr_path,
@@ -139,7 +142,6 @@ def collect(images_dir, force=False):
                 "counts": counts,
                 "song_title": song_title,
                 "difficulty": difficulty,
-                "level": level,
                 "source": source,
             }
         )
@@ -200,7 +202,7 @@ def run(images_dir, execute=False, force=False, limit=None, interval=1.0,
         try:
             ok, status = discord_edit.sync_card_message(
                 discord_info, t["counts"], t["song_title"],
-                t["difficulty"], t["level"],
+                t["difficulty"],
             )
         except Exception as e:  # 1件の失敗で全体を止めない
             ok, status = False, f"{type(e).__name__}: {e}"

@@ -18,6 +18,16 @@ original_message_id）を使い、メッセージ本文をラベルの内容で�
 original_message_id が無い過去分はリアクション同期をスキップする。
 
 DISCORD_TOKEN が無い環境では何もしない（skipped）。
+
+難易度はプレイヤーごと（新ラベル形式 players[].difficulty）。レベルは
+保存しないため、カード payload に song_level は含めない（描画側が
+曲名×難易度からマスターデータで引く）。Embed の難易度表示もレベル無し
+（bot 側にマスターが無いため）。旧形式ラベル（トップ difficulty/level）・
+旧 card-state（song_level 入り）も読める。
+
+マルチ（team）・メドレーの統合メッセージは同期対象外（現行範囲）。
+bot は team-card 等の format も .ocr.json に記録するが、ラベル修正を
+そのメッセージへ反映する経路は現行に無いため、ここでも扱わない。
 """
 import json
 import os
@@ -28,6 +38,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+import label_format
 
 API_BASE = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
@@ -114,8 +126,12 @@ def _proportion_bar(value, total):
     return "█" * filled + "░" * (10 - filled)
 
 
-def render_single_embed(counts, song_title, difficulty, level=None):
-    """bot の buildSingleResultEmbed と同じ書式の Embed dict を返す。"""
+def render_single_embed(counts, song_title, difficulty):
+    """bot の buildSingleResultEmbed と同じ書式の Embed dict を返す。
+
+    難易度表示にレベルは付けない（レベルは保存せず、bot 側にも
+    マスターデータが無いため）。
+    """
     values = {key: _count(counts, key) for key, _, _, _ in _JUDGEMENTS}
     total = sum(values.values())
     score = sum(values[key] * points for key, _, points, _ in _JUDGEMENTS)
@@ -130,11 +146,7 @@ def render_single_embed(counts, song_title, difficulty, level=None):
     if not diff:
         description = f"**{title}** ・ 難易度不明"
     else:
-        level_text = ""
-        if level is not None and str(level).strip() != "":
-            plus = "+" if diff == "APPEND" and "+" not in str(level) else ""
-            level_text = f" Lv.{level}{plus}"
-        description = f"**{title}** ・ {diff}{level_text}"
+        description = f"**{title}** ・ {diff}"
 
     fields = []
     for key, label, _, _ in _JUDGEMENTS:
@@ -274,11 +286,11 @@ def rate_toggle_components(rate_mode):
     return result_components(rate_mode)
 
 
-def card_payload(counts, song_title, difficulty, level=None, rate_mode="100"):
+def card_payload(counts, song_title, difficulty, rate_mode="100"):
+    # song_level は含めない（描画側が曲名×難易度からマスターで引く）
     player = {
         "song_title": song_title,
         "song_difficulty": difficulty,
-        "song_level": level,
     }
     for key, _label, _points, _weight in _JUDGEMENTS:
         player[key] = _count(counts, key)
@@ -320,7 +332,8 @@ def save_card_state(message_id, payload, channel_id=None):
     """
     try:
         existing = load_card_state(message_id) or {}
-        state = dict(payload)
+        # 旧 payload が渡されても song_level は保存しない
+        state = label_format.strip_song_level(dict(payload))
         channel = channel_id or existing.get("channel_id") \
             or state.get("channel_id")
         if channel:
@@ -343,7 +356,11 @@ def save_card_state(message_id, payload, channel_id=None):
 
 
 def render_card_png(payload):
-    """result-calc の /render-card で PNG を生成する。失敗時は None。"""
+    """result-calc の /render-card で PNG を生成する。失敗時は None。
+
+    旧カード状態由来の payload でも song_level を送らないよう除去する。
+    """
+    payload = label_format.strip_song_level(payload)
     req = urllib.request.Request(
         RENDER_CARD_URL,
         data=json.dumps(payload).encode("utf-8"),
@@ -402,12 +419,12 @@ def edit_message_card(channel_id, message_id, png, rate_mode, content="",
     return False, f"HTTP {status}: {resp}" if status else str(resp)
 
 
-def sync_card_message(discord_info, counts, song_title, difficulty, level):
+def sync_card_message(discord_info, counts, song_title, difficulty):
     """カードを再生成して差し替える。rate_mode は状態ファイルから維持する。"""
     message_id = discord_info.get("message_id")
     state = load_card_state(message_id) or {}
     rate_mode = state.get("rate_mode") if state.get("rate_mode") in ("100", "101") else "100"
-    payload = card_payload(counts, song_title, difficulty, level, rate_mode)
+    payload = card_payload(counts, song_title, difficulty, rate_mode)
     png = render_card_png(payload)
     if not png:
         return False, "card render failed"
@@ -596,15 +613,20 @@ def sync_message(prediction, label):
         return "skipped"
     fmt = d.get("format")
     if label is not None:
-        rows = label.get("players") or []
+        # 旧形式ラベルも読めるよう正規化する（複数人は判定合計から
+        # 逆引き、できなければ null。level は捨てる）
+        normalized = label_format.normalize_label(
+            label, label_format.default_total_notes_map())
+        rows = normalized.get("players") or []
         if not rows:
             return "skipped"
+        row0 = rows[0]
         if fmt in ("single-card", "failed"):
             # 画像カードをラベル内容で再生成して差し替える
             # （failed 形式はこのとき初めてカード化される）
             ok, status = sync_card_message(
-                d, rows[0], label.get("song_title"),
-                label.get("difficulty"), label.get("level"),
+                d, row0, normalized.get("song_title"),
+                row0.get("difficulty"),
             )
         else:
             ok, status = edit_message(
@@ -612,10 +634,9 @@ def sync_message(prediction, label):
                 d.get("message_id"),
                 RESULT_FORMULA_CONTENT,
                 [render_single_embed(
-                    rows[0],
-                    label.get("song_title"),
-                    label.get("difficulty"),
-                    label.get("level"),
+                    row0,
+                    normalized.get("song_title"),
+                    row0.get("difficulty"),
                 )],
             )
     elif fmt == "failed":
@@ -635,8 +656,7 @@ def sync_message(prediction, label):
             return "skipped"
         r0 = rows[0]
         ok, status = sync_card_message(
-            d, r0, r0.get("song_title"),
-            r0.get("song_difficulty"), r0.get("song_level"),
+            d, r0, r0.get("song_title"), r0.get("song_difficulty"),
         )
     else:
         rows = prediction.get("results") or []
@@ -651,7 +671,6 @@ def sync_message(prediction, label):
                 r0,
                 r0.get("song_title"),
                 r0.get("song_difficulty"),
-                r0.get("song_level"),
             )],
         )
     result = "ok" if ok else f"failed: {status}"
