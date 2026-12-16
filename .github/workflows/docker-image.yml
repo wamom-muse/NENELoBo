@@ -33,6 +33,8 @@ jobs:
               - 'assetdata-downloader/**'
             labeling-app:
               - 'labeling-app/**'
+            dashboard:
+              - 'dashboard/**'
             song-pronu:
               - 'song-pronu/**'
 
