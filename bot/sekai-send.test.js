@@ -1,0 +1,238 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac } from 'crypto';
+import { mkdtempSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import {
+  buildConfirmMessage,
+  fetchSekaiRegistered,
+  handleSekaiSendInteraction,
+  internalSecret,
+  parseSendCustomId,
+} from './sekai-send.js';
+import { loadCardState, saveCardState } from './result-card.js';
+
+const USER = '111111111111111111';
+const OTHER = '222222222222222222';
+const ENV = { DASHBOARD_SESSION_SECRET: 'session-secret-for-test' };
+
+const soloEntry = {
+  key: 'img:solo.png',
+  kind: 'solo',
+  song_title: 'ジェヘナ',
+  difficulty: 'APPEND',
+  level: 31,
+  players: [{ name: 'Player_1', perfect: 1614, great: 19, good: 0, bad: 0, miss: 0 }],
+  status: 'pending',
+  sent_saved: false,
+  locked: false,
+  complete: true,
+};
+
+function fakeFetch(routes) {
+  const calls = [];
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url, options });
+    for (const [pattern, data] of routes) {
+      if (url.includes(pattern)) {
+        return { json: async () => data };
+      }
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  return { fetchImpl, calls };
+}
+
+function fakeInteraction({ customId, userId = USER, values = [], messageId = '20' }) {
+  const replies = [];
+  const interaction = {
+    customId,
+    user: { id: userId },
+    values,
+    message: { id: messageId },
+    channel: {
+      messages: {
+        fetch: async () => interaction.originalMessage,
+      },
+    },
+    originalMessage: {
+      edits: [],
+      async edit(payload) { this.edits.push(payload); },
+    },
+    isButton: () => !customId.includes('select') && !values.length,
+    isStringSelectMenu: () => values.length > 0,
+    async deferReply(payload) { replies.push({ deferReply: payload }); },
+    async deferUpdate() { replies.push({ deferUpdate: true }); },
+    async editReply(payload) { replies.push(payload); },
+    async update(payload) { replies.push(payload); },
+    replies,
+  };
+  return interaction;
+}
+
+test('internalSecret は明示指定を優先し、無ければセッション鍵から導出する', () => {
+  assert.equal(internalSecret({ DASHBOARD_INTERNAL_SECRET: 'explicit' }), 'explicit');
+  assert.equal(internalSecret({}), null);
+  const expected = createHmac('sha256', 'session-secret-for-test')
+    .update('nenelobo-dashboard-internal-v1')
+    .digest('hex');
+  assert.equal(internalSecret(ENV), expected);
+});
+
+test('parseSendCustomId は各アクションを解釈する', () => {
+  assert.deepEqual(parseSendCustomId('sekai-send'), { action: 'open' });
+  assert.deepEqual(parseSendCustomId('sekai-send-cancel'), { action: 'cancel' });
+  assert.deepEqual(parseSendCustomId('sekai-send-entry:20'),
+    { action: 'select-entry', messageId: '20' });
+  assert.deepEqual(
+    parseSendCustomId('sekai-send-player:20:card%3A30'),
+    { action: 'select-player', messageId: '20', entryKey: 'card:30' });
+  assert.deepEqual(
+    parseSendCustomId('sekai-send-confirm:20:1:img%3Asolo.png'),
+    { action: 'confirm', messageId: '20', playerIndex: 1, entryKey: 'img:solo.png' });
+  assert.equal(parseSendCustomId('result-card-rate:101'), null);
+});
+
+test('fetchSekaiRegistered は登録状態を返し、失敗時は false', async () => {
+  const { fetchImpl, calls } = fakeFetch([
+    ['/internal/registered', { registered: true }],
+  ]);
+  assert.equal(await fetchSekaiRegistered(USER, { fetchImpl, env: ENV }), true);
+  assert.equal(
+    calls[0].options.headers['X-Internal-Secret'], internalSecret(ENV));
+  const failing = async () => { throw new Error('down'); };
+  assert.equal(
+    await fetchSekaiRegistered(USER, { fetchImpl: failing, env: ENV }), false);
+  // シークレット未設定なら呼ばずに false
+  assert.equal(await fetchSekaiRegistered(USER, { fetchImpl, env: {} }), false);
+});
+
+test('確認画面に曲・判定・ダッシュボード案内が入る', () => {
+  const msg = buildConfirmMessage(soloEntry, 0, '20', 'https://example.com');
+  assert.match(msg.content, /この内容でプロセカレートへ送信しますか？/);
+  assert.match(msg.content, /ジェヘナ/);
+  assert.match(msg.content, /PERFECT 1614/);
+  assert.match(msg.content, /違う場合はダッシュボードで修正してください: https:\/\/example\.com/);
+  const buttons = msg.components[0].toJSON().components;
+  assert.equal(buttons[0].label, '送信する');
+  assert.equal(buttons[0].custom_id, 'sekai-send-confirm:20:0:img%3Asolo.png');
+  assert.equal(buttons[1].label, 'やめる');
+});
+
+test('ソロ: ボタン押下で確認画面、送信で結果表示とボタン無効化', async () => {
+  process.env.CARD_STATE_DIR = mkdtempSync(join(tmpdir(), 'card-states-'));
+  await saveCardState('20', { type: 'single', rate_mode: '100', players: [] },
+    '10', { author_id: USER, sekai_send_button: true });
+  const entriesData = { author_id: USER, has_token: true, entries: [soloEntry] };
+  const lockedData = {
+    author_id: USER, has_token: true,
+    entries: [{ ...soloEntry, locked: true, sent_saved: true }],
+  };
+  let byMessageCalls = 0;
+  const { fetchImpl } = fakeFetch([
+    ['/internal/send', {
+      ok: true, saved: true, locked: true, error_code: null,
+      message: 'SEKAI rec に送信しました。自己ベスト更新として保存されました。',
+      problems: [],
+    }],
+  ]);
+  const countingFetch = async (url, options) => {
+    if (url.includes('/internal/entries/by-message')) {
+      byMessageCalls += 1;
+      const data = byMessageCalls === 1 ? entriesData : lockedData;
+      return { json: async () => data };
+    }
+    return fetchImpl(url, options);
+  };
+  const deps = { fetchImpl: countingFetch, env: ENV, dashboardUrl: 'https://example.com' };
+
+  const open = fakeInteraction({ customId: 'sekai-send' });
+  assert.equal(await handleSekaiSendInteraction(open, deps), true);
+  const confirmScreen = open.replies.at(-1);
+  assert.match(confirmScreen.content, /送信しますか？/);
+
+  const confirm = fakeInteraction({
+    customId: 'sekai-send-confirm:20:0:img%3Asolo.png',
+  });
+  assert.equal(await handleSekaiSendInteraction(confirm, deps), true);
+  assert.match(confirm.replies.at(-1).content, /自己ベスト更新として保存/);
+  // 元メッセージのボタンが「送信済み」で無効化され、状態にも記録される
+  const edit = confirm.originalMessage.edits.at(-1);
+  const buttons = edit.components[0].toJSON().components;
+  assert.equal(buttons[1].label, '送信済み');
+  assert.equal(buttons[1].disabled, true);
+  const state = await loadCardState('20');
+  assert.equal(state.sekai_sent, true);
+  assert.equal(state.author_id, USER);
+});
+
+test('他人が押したら投稿者本人のみと返す', async () => {
+  const { fetchImpl } = fakeFetch([
+    ['/internal/entries/by-message',
+      { author_id: USER, has_token: false, entries: [] }],
+  ]);
+  const interaction = fakeInteraction({ customId: 'sekai-send', userId: OTHER });
+  await handleSekaiSendInteraction(interaction,
+    { fetchImpl, env: ENV, dashboardUrl: 'https://example.com' });
+  assert.equal(interaction.replies.at(-1).content, '投稿者本人のみ送信できます。');
+});
+
+test('マルチは行選択、メドレーは曲選択を出す', async () => {
+  const multi = {
+    ...soloEntry,
+    key: 'card:30',
+    kind: 'multi',
+    players: [
+      { name: 'Alice', perfect: 1614, great: 19, good: 0, bad: 0, miss: 0 },
+      { name: 'Bob', perfect: 1600, great: 30, good: 3, bad: 0, miss: 0 },
+    ],
+  };
+  const { fetchImpl } = fakeFetch([
+    ['/internal/entries/by-message',
+      { author_id: USER, has_token: true, entries: [multi] }],
+  ]);
+  const deps = { fetchImpl, env: ENV, dashboardUrl: 'https://example.com' };
+  const open = fakeInteraction({ customId: 'sekai-send', messageId: '30' });
+  await handleSekaiSendInteraction(open, deps);
+  const selectScreen = open.replies.at(-1);
+  assert.match(selectScreen.content, /あなたはどれですか？/);
+  const menu = selectScreen.components[0].toJSON().components[0];
+  assert.equal(menu.custom_id, 'sekai-send-player:30:card%3A30');
+  assert.equal(menu.options.length, 2);
+
+  const medleyEntries = [
+    { ...soloEntry, kind: 'medley' },
+    { ...soloEntry, key: 'img:m2.png', kind: 'medley', song_title: 'テトリス' },
+  ];
+  const { fetchImpl: fetch2 } = fakeFetch([
+    ['/internal/entries/by-message',
+      { author_id: USER, has_token: true, entries: medleyEntries }],
+  ]);
+  const open2 = fakeInteraction({ customId: 'sekai-send', messageId: '50' });
+  await handleSekaiSendInteraction(open2,
+    { fetchImpl: fetch2, env: ENV, dashboardUrl: 'https://example.com' });
+  const entrySelect = open2.replies.at(-1);
+  assert.match(entrySelect.content, /曲ごとに分けて送信/);
+  const menu2 = entrySelect.components[0].toJSON().components[0];
+  assert.equal(menu2.custom_id, 'sekai-send-entry:50');
+  assert.equal(menu2.options.length, 2);
+  assert.match(menu2.options[1].label, /テトリス/);
+});
+
+test('saved:false はボタンを無効化しない', async () => {
+  const { fetchImpl } = fakeFetch([
+    ['/internal/send', {
+      ok: true, saved: false, locked: false, error_code: null,
+      message: 'SEKAI rec に送信しました。自己ベスト更新ではなかったため保存はされていません（正常です）。',
+      problems: [],
+    }],
+  ]);
+  const confirm = fakeInteraction({
+    customId: 'sekai-send-confirm:20:0:img%3Asolo.png',
+  });
+  await handleSekaiSendInteraction(confirm,
+    { fetchImpl, env: ENV, dashboardUrl: 'https://example.com' });
+  assert.match(confirm.replies.at(-1).content, /保存はされていません/);
+  assert.equal(confirm.originalMessage.edits.length, 0);
+});
