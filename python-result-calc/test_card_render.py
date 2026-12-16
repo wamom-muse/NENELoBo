@@ -34,7 +34,7 @@ class RenderCardTest(unittest.TestCase):
     def test_single(self):
         self.assertEqual(
             png_size(render_card({"type": "single", "players": [SAMPLE]})),
-            (920, 760),
+            (1280, 720),
         )
 
     def test_single_unknown_song_and_difficulty(self):
@@ -46,14 +46,21 @@ class RenderCardTest(unittest.TestCase):
         player = {**SAMPLE, "song_title": "とても長い曲名" * 12}
         png_size(render_card({"type": "single", "players": [player]}))
 
-    def test_team_height_scales(self):
+    def test_team_fits_720(self):
         players = [dict(SAMPLE, name=f"Player_{i}") for i in range(1, 6)]
-        width, height5 = png_size(
-            render_card({"type": "team", "players": players}))
-        _, height2 = png_size(
-            render_card({"type": "team", "players": players[:2]}))
-        self.assertEqual(width, 920)
-        self.assertGreater(height5, height2)
+        self.assertEqual(
+            png_size(render_card({"type": "team", "players": players})),
+            (1280, 720))
+        self.assertEqual(
+            png_size(render_card({"type": "team", "players": players[:2]})),
+            (1280, 720))
+
+    def test_team_long_name(self):
+        players = [dict(SAMPLE, name="とても長いプレイヤー名" * 8),
+                   dict(SAMPLE, name="B")]
+        self.assertEqual(
+            png_size(render_card({"type": "team", "players": players})),
+            (1280, 720))
 
     def test_team_tie_ranking(self):
         # 完全同点は同率、次の順位は飛ぶ（result-embed.js と同じ）
@@ -70,7 +77,16 @@ class RenderCardTest(unittest.TestCase):
     def test_medley_variable_songs(self):
         for count in (2, 3, 5):
             players = [dict(SAMPLE) for _ in range(count)]
-            png_size(render_card({"type": "medley", "players": players}))
+            self.assertEqual(
+                png_size(render_card({"type": "medley", "players": players})),
+                (1280, 720))
+
+    def test_medley_many_songs_extends_height(self):
+        players = [dict(SAMPLE) for _ in range(6)]
+        width, height = png_size(
+            render_card({"type": "medley", "players": players}))
+        self.assertEqual(width, 1280)
+        self.assertGreater(height, 720)
 
     def test_invalid_payloads(self):
         bad_payloads = [

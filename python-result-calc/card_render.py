@@ -29,28 +29,37 @@ from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 
-# フォント候補（上から順に探す）。コンテナには fonts-ipaexfont-gothic を
-# 入れる想定で、開発環境の Noto Sans CJK でも同じ見た目になるよう並べる。
+# フォント候補（上から順に探す）。本番コンテナには M PLUS 1 の
+# 可変フォント（wght 100-900）を Dockerfile で取得して入れる。
+# 通常=Medium(500)、太字=Bold(700) を variation で指定する。
+# 開発環境など M PLUS 1 が無い場合は Noto Sans CJK 等で代用する。
+_MPLUS1_PATH = "/usr/share/fonts/truetype/mplus1/MPLUS1-wght.ttf"
 _FONT_CANDIDATES = {
     False: [
+        _MPLUS1_PATH,
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/ipaexfont-gothic/ipaexg.ttf",
         "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ],
     True: [
+        _MPLUS1_PATH,
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        # IPAexゴシックに太字ウェイトは無いので通常ウェイトで代用し、
-        # その場合は stroke で太らせて見た目を寄せる（_font 参照）
         "/usr/share/fonts/opentype/ipaexfont-gothic/ipaexg.ttf",
         "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ],
 }
+# M PLUS 1 のウェイト指定（通常=Medium、太字=Bold）
+_FONT_WEIGHTS = {False: 500, True: 700}
 _font_path_cache = {}
 
 
 def _font_path(bold):
+    # CARD_FONT_PATH で明示指定できる（ローカル確認用）
+    override = os.environ.get("CARD_FONT_PATH")
+    if override and os.path.exists(override):
+        return override
     if bold not in _font_path_cache:
         _font_path_cache[bold] = next(
             (p for p in _FONT_CANDIDATES[bold] if os.path.exists(p)), None
@@ -59,13 +68,23 @@ def _font_path(bold):
 
 
 def _font(size, bold=False):
-    """(フォント, stroke_width) を返す。太字フォントが無い環境では
-    通常ウェイト＋stroke で太字らしく見せる。"""
+    """(フォント, stroke_width) を返す。
+
+    M PLUS 1 のような可変フォントでは wght を Medium/Bold に指定する
+    （既定値が Thin(100) なので指定は必須）。可変フォントでない
+    代用フォントでは variation 指定をスキップし、太字ファイルが無く
+    通常ウェイトで代用する場合だけ stroke で太らせて見た目を寄せる。
+    """
     path = _font_path(bold)
     if path is None:
         return ImageFont.load_default(), 0
     # Noto Sans CJK の TTC は index 0 が JP
     font = ImageFont.truetype(path, size, index=0)
+    try:
+        font.set_variation_by_axes([_FONT_WEIGHTS[bold]])
+        return font, 0
+    except (OSError, AttributeError):
+        pass
     stroke = 1 if bold and path == _font_path(False) else 0
     return font, stroke
 
@@ -93,7 +112,8 @@ POINTS = {"perfect": 3, "great": 2, "good": 1, "bad": 0, "miss": 0}
 KEYS = ["perfect", "great", "good", "bad", "miss"]
 LABELS = [k.upper() for k in KEYS]
 
-WIDTH = 920
+WIDTH = 1280
+HEIGHT = 720
 LEFT = 56
 RIGHT = WIDTH - 56
 MAX_PLAYERS = 10
@@ -248,54 +268,85 @@ def _stacked_bar(img, x, y, w, h, counts):
     img.paste(bar, (x, y), mask)
 
 
-def _base(height, title, subtitle):
+def _base(height, title, subtitle=None):
     img = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle([24, 24, WIDTH - 24, height - 24], 24, fill=CARD)
-    _draw_text(draw, (LEFT, 48), title, 40, TEXT, bold=True,
+    _draw_text(draw, (LEFT, 44), title, 40, TEXT, bold=True,
                max_width=RIGHT - LEFT)
-    _draw_text(draw, (LEFT, 108), subtitle, 28, MUTED,
-               max_width=RIGHT - LEFT)
+    if subtitle:
+        _draw_text(draw, (LEFT, 100), subtitle, 27, MUTED,
+                   max_width=RIGHT - LEFT)
     return img, draw
+
+
+def _wrap_lines(draw, text, size, max_width, bold=False, max_lines=2):
+    """text を max_width で折り返す。(font, stroke, [行]) を返す。
+    max_lines に収まらなければフォントを縮め、それでも駄目なら省略する。"""
+    while size >= 20:
+        font, stroke = _font(size, bold)
+        lines, line = [], ""
+        for ch in text:
+            if line and _text_width(draw, line + ch, font, stroke) > max_width:
+                lines.append(line)
+                line = ch
+            else:
+                line += ch
+        if line:
+            lines.append(line)
+        if len(lines) <= max_lines:
+            return font, stroke, lines
+        size -= 2
+    font, stroke, fitted = _fit_font(draw, text, 20, max_width, bold)
+    return font, stroke, [fitted]
 
 
 def _render_single(player, rate_mode="100"):
     counts, total, score, rate = _stats(player, rate_mode)
-    img, draw = _base(760, "スコア・達成率", _song_text(player))
-    y = 180
+    img, draw = _base(HEIGHT, "スコア・達成率")
+    # 左カラム: 曲名・難易度・SCORE・RATE
+    title = player.get("song_title") or "曲名不明"
+    font, stroke, lines = _wrap_lines(draw, title, 30, 508, bold=True)
+    y = 104
+    for line in lines:
+        draw.text((LEFT, y), line, font=font, fill=TEXT, stroke_width=stroke)
+        y += 42
+    _draw_text(draw, (LEFT, y + 8), _difficulty_text(player), 27, MUTED,
+               max_width=508)
+    draw.line([(620, 56), (620, HEIGHT - 56)], fill=TRACK, width=2)
+    _draw_text(draw, (LEFT, 300), "SCORE", 26, MUTED, bold=True)
+    _draw_text(draw, (LEFT, 336), f"{score:,}", 64, TEXT, bold=True,
+               max_width=508)
+    max_score = total * 3
+    score_pct = score / max_score * 100 if max_score else 0.0
+    _draw_text(draw, (LEFT, 416), f"/ {max_score:,} ({score_pct:.2f}%)",
+               26, MUTED)
+    _draw_text(draw, (LEFT, 486), "RATE", 26, MUTED, bold=True)
+    _draw_text(draw, (LEFT, 522), format_rate(rate, rate_mode), 64, GOLD,
+               bold=True, max_width=380)
+    _draw_text(draw, (564, 548), f"最大 {int(_rate_max(rate_mode))}%",
+               24, MUTED, anchor="ra")
+    _gradient_bar(img, LEFT, 612, 508, 16, rate / _rate_max(rate_mode))
+    draw = ImageDraw.Draw(img)
+    _draw_text(draw, (564, 640), f"NOTES {total:,}", 23, MUTED,
+               bold=True, anchor="ra")
+    # 右カラム: 判定内訳
+    y = 64
     for key, label in zip(KEYS, LABELS):
         if label == "PERFECT":
-            _gradient_text(img, (LEFT, y), label, 30)
+            _gradient_text(img, (664, y), label, 30)
             draw = ImageDraw.Draw(img)
         else:
-            _draw_text(draw, (LEFT, y), label, 30, COLORS[label], bold=True)
-        _draw_text(draw, (330, y - 6), f"{counts[key]:,}", 40, TEXT,
+            _draw_text(draw, (664, y), label, 30, COLORS[label], bold=True)
+        _draw_text(draw, (1010, y - 8), f"{counts[key]:,}", 42, TEXT,
                    bold=True, anchor="ra")
         pct = counts[key] / total * 100 if total else 0.0
-        _draw_text(draw, (360, y + 2), f"{pct:.1f}%", 26, MUTED)
-        _gradient_bar(img, 520, y + 6, 344, 16,
+        _draw_text(draw, (RIGHT, y + 2), f"{pct:.1f}%", 26, MUTED,
+                   anchor="ra")
+        _gradient_bar(img, 664, y + 52, RIGHT - 664, 14,
                       counts[key] / total if total else 0)
         draw = ImageDraw.Draw(img)
-        y += 62
-    draw.line([(LEFT, y + 6), (RIGHT, y + 6)], fill=TRACK, width=2)
-    y += 36
-    max_score = total * 3
-    _draw_text(draw, (LEFT, y), "SCORE", 28, MUTED, bold=True)
-    _draw_text(draw, (230, y - 8), f"{score:,}", 44, TEXT, bold=True)
-    score_pct = score / max_score * 100 if max_score else 0.0
-    _draw_text(draw, (RIGHT, y + 4), f"/ {max_score:,} ({score_pct:.2f}%)",
-               26, MUTED, anchor="ra")
-    y += 72
-    _draw_text(draw, (LEFT, y), "RATE", 28, MUTED, bold=True)
-    _draw_text(draw, (230, y - 8), format_rate(rate, rate_mode), 44, GOLD,
-               bold=True)
-    _draw_text(draw, (RIGHT, y + 4), f"最大 {int(_rate_max(rate_mode))}%",
-               26, MUTED, anchor="ra")
-    y += 72
-    _gradient_bar(img, LEFT, y, RIGHT - LEFT, 18, rate / _rate_max(rate_mode))
-    draw = ImageDraw.Draw(img)
-    _draw_text(draw, (RIGHT, y + 30), f"NOTES {total:,}", 24, MUTED,
-               bold=True, anchor="ra")
+        y += 122
     return img
 
 
@@ -333,29 +384,32 @@ def _render_team(players, rate_mode="100"):
         for p in players
     }
     subtitle = _song_text(players[0]) if len(songs) == 1 else "複数曲"
-    height = 176 + len(ranked) * 110 + 154
+    n = len(ranked)
+    if n <= 5:
+        height = HEIGHT
+        row_h = min(140, (HEIGHT - 156 - 56) // n)
+    else:
+        row_h = 98
+        height = 156 + n * row_h + 56
     img, draw = _base(height, "スコア・達成率（チーム）", subtitle)
-    y = 176
-    for idx, (rank, tied, name, _player, counts, _total, score, rate) in enumerate(ranked):
-        score_text = f"{score:,}  /  {format_rate(rate, rate_mode)}"
-        score_font, score_stroke = _font(32, bold=True)
-        score_width = _text_width(draw, score_text, score_font, score_stroke)
+    y = 156
+    for rank, tied, name, _player, counts, _total, score, rate in ranked:
         label = f"{rank}位  {name}" + ("（同率）" if tied else "")
-        _draw_text(draw, (LEFT, y), label, 32, TEXT, bold=True,
-                   max_width=RIGHT - LEFT - score_width - 24)
-        _draw_text(draw, (RIGHT, y), score_text, 32, GOLD, bold=True,
+        _draw_text(draw, (LEFT, y), label, 30, TEXT, bold=True,
+                   max_width=600)
+        _draw_text(draw, (760, y - 4), f"{score:,}", 34, TEXT, bold=True,
                    anchor="ra")
-        y += 48
-        _draw_text(draw, (LEFT, y),
-                   " - ".join(str(counts[k]) for k in KEYS), 26, MUTED)
-        _stacked_bar(img, 420, y + 6, RIGHT - 420, 14, counts)
+        _draw_text(draw, (960, y), format_rate(rate, rate_mode), 28, GOLD,
+                   bold=True, anchor="ra")
+        _draw_text(draw, (RIGHT, y + 4),
+                   " - ".join(str(counts[k]) for k in KEYS), 25, MUTED,
+                   anchor="ra")
+        _stacked_bar(img, LEFT, y + 52, RIGHT - LEFT, 13, counts)
         draw = ImageDraw.Draw(img)
-        y += 62
-        if idx < len(ranked) - 1:
-            draw.line([(LEFT, y - 14), (RIGHT, y - 14)], fill=TRACK, width=2)
-    _draw_text(draw, (LEFT, y + 6),
+        y += row_h
+    _draw_text(draw, (LEFT, y + 2),
                "左から PERFECT / GREAT / GOOD / BAD / MISS の割合",
-               24, MUTED, max_width=RIGHT - LEFT)
+               23, MUTED, max_width=RIGHT - LEFT)
     return img
 
 
@@ -368,36 +422,65 @@ def _render_medley(players, rate_mode="100"):
     total = sum(total_counts.values())
     score = sum(total_counts[k] * POINTS[k] for k in KEYS)
     rate = rate_from_counts(total_counts, rate_mode)
-    height = 316 + len(players) * 112 + 168
-    img, draw = _base(height, f"{len(players)}曲メドレースコア",
-                      "合計スコアと達成率（総ノーツ加重）")
-    _draw_text(draw, (LEFT, 168), f"{score:,}", 64, TEXT, bold=True)
-    _draw_text(draw, (RIGHT, 190), f"RATE {format_rate(rate, rate_mode)}", 36, GOLD,
-               bold=True, anchor="ra")
-    _gradient_bar(img, LEFT, 256, RIGHT - LEFT, 18, rate / _rate_max(rate_mode))
+    n = len(players)
+    if n <= 5:
+        height = HEIGHT
+        row_h = min(196, (HEIGHT - 72 - 40) // n)
+    else:
+        row_h = 121
+        height = 72 + n * row_h + 40
+    img, draw = _base(height, f"{n}曲メドレースコア")
+    _draw_text(draw, (LEFT, 110), "合計スコアと達成率", 26, MUTED)
+    _draw_text(draw, (LEFT, 146), "（総ノーツ加重）", 26, MUTED)
+    draw.line([(540, 56), (540, height - 56)], fill=TRACK, width=2)
+    # 左カラム: 合計（高さが伸びた場合は中央寄せ）
+    score_y = max(300, height // 2 - 60)
+    _draw_text(draw, (LEFT, score_y), "SCORE", 26, MUTED, bold=True)
+    _draw_text(draw, (LEFT, score_y + 36), f"{score:,}", 64, TEXT,
+               bold=True, max_width=428)
+    _draw_text(draw, (LEFT, score_y + 186), "RATE", 26, MUTED, bold=True)
+    _draw_text(draw, (LEFT, score_y + 222), format_rate(rate, rate_mode),
+               64, GOLD, bold=True, max_width=428)
+    _gradient_bar(img, LEFT, score_y + 312, 428, 16,
+                  rate / _rate_max(rate_mode))
     draw = ImageDraw.Draw(img)
-    y = 316
+    _draw_text(draw, (484, score_y + 340), f"NOTES {total:,}", 23, MUTED,
+               bold=True, anchor="ra")
+    # 右カラム: 曲別リスト
+    compact = row_h < 170
+    y = 72
     for i, player in enumerate(players, 1):
         counts, _total, song_score, song_rate = _stats(player, rate_mode)
         diff_text = _difficulty_text(player)
-        diff_font, diff_stroke = _font(24)
-        diff_width = _text_width(draw, diff_text, diff_font, diff_stroke)
         title = player.get("song_title") or "曲名不明"
-        _draw_text(draw, (LEFT, y), f"{i}曲目  {title}", 30, TEXT,
-                   bold=True, max_width=RIGHT - LEFT - diff_width - 24)
-        _draw_text(draw, (RIGHT, y + 4), diff_text, 24, MUTED, anchor="ra")
-        y += 46
-        _draw_text(
-            draw, (LEFT, y),
-            f"{song_score:,}  /  {format_rate(song_rate, rate_mode)}   "
-            + " - ".join(str(counts[k]) for k in KEYS),
-            26, MUTED, max_width=540 - LEFT,
-        )
-        _stacked_bar(img, 560, y + 6, RIGHT - 560, 14, counts)
+        title_size = 26 if compact else 29
+        _draw_text(draw, (584, y), f"{i}曲目  {title}", title_size, TEXT,
+                   bold=True, max_width=RIGHT - 584)
+        counts_text = " - ".join(str(counts[k]) for k in KEYS)
+        if compact:
+            _draw_text(
+                draw, (584, y + 40),
+                f"{song_score:,}  /  {format_rate(song_rate, rate_mode)}",
+                26, GOLD, bold=True)
+            _draw_text(draw, (RIGHT, y + 44), diff_text, 23, MUTED,
+                       anchor="ra")
+            _draw_text(draw, (584, y + 82), counts_text, 24, MUTED)
+            _stacked_bar(img, 900, y + 88, RIGHT - 900, 13, counts)
+        else:
+            _draw_text(draw, (RIGHT, y + 42), diff_text, 24, MUTED,
+                       anchor="ra")
+            _draw_text(
+                draw, (584, y + 48),
+                f"{song_score:,}  /  {format_rate(song_rate, rate_mode)}",
+                28, GOLD, bold=True)
+            _draw_text(draw, (584, y + 96), counts_text, 25, MUTED)
+            _stacked_bar(img, 900, y + 102, RIGHT - 900, 13, counts)
         draw = ImageDraw.Draw(img)
-        y += 66
-        if i < len(players):
-            draw.line([(LEFT, y - 16), (RIGHT, y - 16)], fill=TRACK, width=2)
+        y += row_h
+        if i < n:
+            draw.line([(584, y - 28 if not compact else y - 14),
+                       (RIGHT, y - 28 if not compact else y - 14)],
+                      fill=TRACK, width=2)
     return img
 
 

@@ -8,14 +8,28 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         tesseract-ocr \
         libtesseract5 \
-        # リザルト画像カード（/render-card）の日本語描画用。
-        # fonts-noto-cjk は数百MBあるので、数MBの IPAexゴシックで代用する
-        fonts-ipaexfont-gothic \
         # tesseractが依存する可能性のある主要なライブラリ (状況に応じて調整)
         libleptonica-dev \
         # numpy/torchがビルドを必要とする場合（通常は不要だが、エラーが出る場合のみ追加）
         # build-essential \
     && rm -rf /var/lib/apt/lists/*
+
+# リザルト画像カード（/render-card）の日本語描画用フォント M PLUS 1。
+# fonts-noto-cjk は apt パッケージが数百MBでイメージが肥大化するため、
+# 約4MBの可変フォント1ファイル（wght 100-900、Medium/Bold を
+# card_render.py が variation で指定）を google/fonts から取得する。
+# コミット固定＋SHA256検証（ADD --checksum、BuildKit必須）で、
+# 取得内容が変わったらビルドが失敗するようにしてある。
+# ライセンスは SIL Open Font License 1.1 で、OFL.txt も同梱する。
+ADD --checksum=sha256:32dab296a06c3e87841ecd2bc9912434a964ad541e22ea19f764969dae93fced \
+    https://raw.githubusercontent.com/google/fonts/badb95c58fccad31fa1c5c29c5dcbced87d695ec/ofl/mplus1/MPLUS1%5Bwght%5D.ttf \
+    /usr/share/fonts/truetype/mplus1/MPLUS1-wght.ttf
+ADD --checksum=sha256:04971e3fcee60b247395150d93b3616f6a0b092572332c96187b472976553abc \
+    https://raw.githubusercontent.com/google/fonts/badb95c58fccad31fa1c5c29c5dcbced87d695ec/ofl/mplus1/OFL.txt \
+    /usr/share/fonts/truetype/mplus1/OFL.txt
+# リモートADDのファイルは権限600になるため、読み取り可能にしておく
+RUN chmod 644 /usr/share/fonts/truetype/mplus1/MPLUS1-wght.ttf \
+              /usr/share/fonts/truetype/mplus1/OFL.txt
 
 WORKDIR /usr/src/app
 COPY requirements.txt .
