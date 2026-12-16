@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import label_format  # noqa: E402
 from evaluation import evaluate_pairs, load_pairs, replay_pairs  # noqa: E402
 
 DEFAULT_URL = os.environ.get("RESULT_CALC_URL", "http://python-result-calc:53744/ocr")
@@ -31,7 +32,9 @@ def print_report(m, mode):
           f"（予測なし: {m['without_prediction']}）")
     t, d = m["title"], m["difficulty"]
     print(f"曲名      : {pct(t['rate'])}  ({t['match']}/{t['total']}, 予測 null: {t['null_predictions']}件)")
-    print(f"難易度    : {pct(d['rate'])}  ({d['match']}/{d['total']}, 予測 null: {d['null_predictions']}件)")
+    cov = d["coverage"]
+    print(f"難易度    : {pct(d['rate'])}  ({d['match']}/{d['total']}人, 予測 null: {d['null_predictions']}人, "
+          f"真値不明: {d['unknown_truth']}人, カバー率: {pct(cov['rate'])} ({cov['match']}/{cov['total']}人))")
     c = m["counts"]
     counts_str = "  ".join(f"{k.upper()} {pct(c[k]['rate'])}" for k in ("perfect", "great", "good", "bad", "miss"))
     print(f"判定数    : {counts_str}")
@@ -45,8 +48,9 @@ def print_report(m, mode):
             parts = []
             if not x["title"]["ok"]:
                 parts.append(f"曲名 pred={x['title']['pred']!r} truth={x['title']['truth']!r}")
-            if not x["difficulty"]["ok"]:
-                parts.append(f"難易度 pred={x['difficulty']['pred']!r} truth={x['difficulty']['truth']!r}")
+            for dp in x["difficulty"]["players"]:
+                if dp["ok"] is False:
+                    parts.append(f"P{dp['player']} 難易度 pred={dp['pred']!r} truth={dp['truth']!r}")
             for pd in x["player_diffs"]:
                 diffs = ", ".join(f"{k}: {v[0]!r}→{v[1]!r}" for k, v in pd["diffs"].items())
                 parts.append(f"P{pd['player']} {diffs}")
@@ -61,10 +65,14 @@ def main():
     ap.add_argument("--replay", action="store_true", help="現在の result-calc で予測を取り直す")
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--assets-dir", default=None,
+                    help="マスターデータのディレクトリ（既定: /app/assets、"
+                         "旧形式ラベル・旧予測の難易度逆引き用）")
     args = ap.parse_args()
 
     images_dir = Path(args.data_dir) / "images"
-    pairs = load_pairs(images_dir)
+    total_notes_map = label_format.default_total_notes_map(args.assets_dir)
+    pairs = load_pairs(images_dir, total_notes_map)
     mode = "保存済み予測"
     if args.replay:
         pairs = replay_pairs(images_dir, pairs, args.url)
