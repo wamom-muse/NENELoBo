@@ -237,22 +237,41 @@ def edit_message(channel_id, message_id, content, embeds=None,
 
 
 
-def rate_toggle_components(rate_mode):
-    """最大100%/101%切替ボタンの components（bot/result-card.js と同じ）。"""
+def result_components(rate_mode, state=None):
+    """リザルトメッセージのボタン行（bot/result-card.js の resultComponents と同じ）。
+
+    最大100%/101%切替ボタンに加え、カード状態に sekai_send_button が
+    あれば「プロセカレートへ送信」ボタンも付け直す（sekai_sent なら
+    「送信済み」で無効化）。ラベル修正のカード再生成でボタンが
+    消えないようにするため。
+    """
     next_mode = "100" if rate_mode == "101" else "101"
-    return [
+    components = [
         {
-            "type": 1,
-            "components": [
-                {
-                    "type": 2,
-                    "style": 2,
-                    "label": f"最大{next_mode}%で見る",
-                    "custom_id": f"result-card-rate:{next_mode}",
-                }
-            ],
+            "type": 2,
+            "style": 2,
+            "label": f"最大{next_mode}%で見る",
+            "custom_id": f"result-card-rate:{next_mode}",
         }
     ]
+    state = state or {}
+    if state.get("sekai_send_button"):
+        sent = bool(state.get("sekai_sent"))
+        button = {
+            "type": 2,
+            "style": 2 if sent else 1,
+            "label": "送信済み" if sent else "プロセカレートへ送信",
+            "custom_id": "sekai-send",
+        }
+        if sent:
+            button["disabled"] = True
+        components.append(button)
+    return [{"type": 1, "components": components}]
+
+
+def rate_toggle_components(rate_mode):
+    """最大100%/101%切替ボタンの components（後方互換用）。"""
+    return result_components(rate_mode)
 
 
 def card_payload(counts, song_title, difficulty, level=None, rate_mode="100"):
@@ -279,11 +298,25 @@ def load_card_state(message_id):
         return None
 
 
+# bot がカード状態に記録する付帯情報（投稿者帰属・送信ボタン状態）。
+# カード再生成時の再保存でも消えないよう引き継ぐ
+CARD_STATE_META_FIELDS = (
+    "author_id",
+    "posted_at",
+    "original_message_id",
+    "guild_id",
+    "image_names",
+    "sekai_send_button",
+    "sekai_sent",
+)
+
+
 def save_card_state(message_id, payload, channel_id=None):
     """カード状態を保存する。
 
     channel_id / created_at は掃除スクリプト（cleanup_cards.py）が
     ボタン除去と経過日数判定に使うため、既存の値があれば引き継ぐ。
+    投稿者帰属・送信ボタン状態の付帯情報も同様に引き継ぐ。
     """
     try:
         existing = load_card_state(message_id) or {}
@@ -292,6 +325,12 @@ def save_card_state(message_id, payload, channel_id=None):
             or state.get("channel_id")
         if channel:
             state["channel_id"] = str(channel)
+        for field in CARD_STATE_META_FIELDS:
+            value = state.get(field)
+            if value is None:
+                value = existing.get(field)
+            if value is not None:
+                state[field] = value
         state["created_at"] = existing.get("created_at") \
             or state.get("created_at") or datetime.now(
                 timezone(timedelta(hours=9))).isoformat(timespec="seconds")
@@ -373,7 +412,8 @@ def sync_card_message(discord_info, counts, song_title, difficulty, level):
     if not png:
         return False, "card render failed"
     ok, status = edit_message_card(
-        discord_info.get("channel_id"), message_id, png, rate_mode
+        discord_info.get("channel_id"), message_id, png, rate_mode,
+        components=result_components(rate_mode, state),
     )
     if ok:
         save_card_state(message_id, payload,
