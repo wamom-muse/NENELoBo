@@ -9,6 +9,7 @@ import {
   buildCommands,
   checkBackend,
   decideAutoLeave,
+  formatIntervalSeconds,
   formatPingLines,
   helpLines,
   intEnv,
@@ -57,6 +58,15 @@ test('helpLines は現行コマンドをすべて含む', () => {
     assert.ok(text.includes(word), word);
   }
   assert.ok(!text.includes('report'));
+  // レート制限（既定2分に1回）も案内する
+  assert.ok(text.includes('2分に1回'));
+  assert.ok(helpLines(null, 90).join('\n').includes('90秒に1回'));
+});
+
+test('formatIntervalSeconds', () => {
+  assert.equal(formatIntervalSeconds(120), '2分');
+  assert.equal(formatIntervalSeconds(60), '1分');
+  assert.equal(formatIntervalSeconds(90), '90秒');
 });
 
 test('RateLimiter: 上限を超えたら待ち時間を返す', () => {
@@ -71,6 +81,32 @@ test('RateLimiter: 上限を超えたら待ち時間を返す', () => {
   assert.equal(limiter.check('u2', t0 + 2000).ok, true);
   // ウィンドウが過ぎれば再び通る
   assert.equal(limiter.check('u1', t0 + 60_001).ok, true);
+});
+
+test('RateLimiter: 2分に1回（ユーザー制限の既定形）', () => {
+  const limiter = new RateLimiter({ limit: 1, windowMs: 120_000 });
+  const t0 = 1_000_000;
+  assert.equal(limiter.check('u1', t0).ok, true);
+  const blocked = limiter.check('u1', t0 + 60_000);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.retryAfterMs, 60_000);
+  assert.equal(limiter.check('u1', t0 + 120_001).ok, true);
+});
+
+test('RateLimiter.refund で未処理分を取り消せる', () => {
+  const limiter = new RateLimiter({ limit: 1, windowMs: 120_000 });
+  const t0 = 1_000_000;
+  const first = limiter.check('u1', t0);
+  assert.equal(first.ok, true);
+  assert.equal(limiter.check('u1', t0 + 1000).ok, false);
+  // 混雑・エラーで処理されなかったら戻してすぐ再送できる
+  limiter.refund('u1', first.at);
+  const retry = limiter.check('u1', t0 + 2000);
+  assert.equal(retry.ok, true);
+  // 関係ない時刻・キーの refund は無害
+  limiter.refund('u1', 12345);
+  limiter.refund('nobody', retry.at);
+  assert.equal(limiter.check('u1', t0 + 3000).ok, false);
 });
 
 test('RateLimiter.prune で古いキーが消える', () => {
