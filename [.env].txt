@@ -161,8 +161,9 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # MINI_LEAVE_EXEMPT_GUILD_IDS=
 # watch未設定のまま放置されたサーバーから退出するまでの日数（0=しない、既定0）
 # MINI_AUTO_LEAVE_UNCONFIGURED_DAYS=0
-# レート制限: ユーザー単位（既定6/分）と watchチャンネルのギルド単位（既定12/分）
-# MINI_RATE_LIMIT_PER_MINUTE=6
+# レート制限: ユーザー単位で1回/この秒数（既定120）と
+# watchチャンネルのギルド単位（既定12/分）
+# MINI_RATE_INTERVAL_SECONDS=120
 # MINI_WATCH_RATE_LIMIT_PER_MINUTE=12
 # 自動計算チャンネル設定の保存先（既定は共有データボリューム内）
 # MINI_WATCH_STORE_PATH=/app/data/mini-watch-channels.json
