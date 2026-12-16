@@ -86,5 +86,19 @@ services:
       - botnet
     restart: always
 
+  dashboard:
+    image: ghcr.io/wamom-question/nenelobo/dashboard:latest
+    volumes:
+      - /mnt/hdd1/services/nenelobo-data:/app/data
+      - /mnt/hdd1/services/nenelobo-assets:/app/assets
+    ports:
+      # Cloudflare Tunnel からだけ届くよう localhost に閉じる
+      - "127.0.0.1:53751:53751"
+    env_file:
+      - .env
+    networks:
+      - botnet
+    restart: always
+
 networks:
   botnet:
