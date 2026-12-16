@@ -6,7 +6,7 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template_string, request, send_from_directory
 
 from evaluation import evaluate_pairs, load_pairs, replay_pairs
-from discord_edit import sync_message
+from discord_edit import sync_card_state_edit, sync_message
 import label_format
 
 app = Flask(__name__)
@@ -198,7 +198,7 @@ def save_label(name):
     with open(sidecar_path(name), "w", encoding="utf-8") as f:
         json.dump(label, f, ensure_ascii=False, indent=2)
     # Discord の認識結果メッセージにも修正を反映する（失敗しても保存は成立）
-    discord_status = sync_message(pred, label)
+    discord_status = sync_message(pred, label, image_name=name)
     return jsonify({"ok": True, "label": label, "discord_edit": discord_status})
 
 
@@ -210,8 +210,71 @@ def delete_label(name):
     if sc.exists():
         sc.unlink()
     # ラベルが消えたら Discord のメッセージも元の予測表示に戻す
-    discord_status = sync_message(load_prediction(name), None)
+    discord_status = sync_message(load_prediction(name), None,
+                                  image_name=name)
     return jsonify({"ok": True, "discord_edit": discord_status})
+
+
+@app.route("/api/sync-card-state/<message_id>", methods=["POST"])
+def sync_card_state(message_id):
+    """card-state だけがあるエントリ（dashboard）の編集を Discord へ反映する。
+
+    画像・予測が無いエントリでも、card-state の channel_id / players を
+    使ってカードを再生成できる。labeling-app の他APIと同じく認証なし
+    （docker ネットワーク内・LAN 前提の既存構成に合わせる）。
+    body: {song_title, players: [{difficulty, 判定...}],
+           image_name?, medley_index?}
+    """
+    if not message_id.isdigit():
+        return jsonify({"ok": False,
+                        "discord_edit": "failed: message_id が不正です"}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    players_in = body.get("players")
+    if not isinstance(players_in, list) or not (1 <= len(players_in) <= 5):
+        return jsonify({"ok": False,
+                        "discord_edit": "failed: players は1〜5件で"
+                                        "指定してください"}), 400
+    players = []
+    for row in players_in:
+        if not isinstance(row, dict):
+            return jsonify({"ok": False,
+                            "discord_edit": "failed: players の各行は"
+                                            "オブジェクトで指定してください"}), 400
+        raw_difficulty = row.get("difficulty")
+        if raw_difficulty is None or str(raw_difficulty).strip() == "":
+            difficulty = None
+        else:
+            difficulty = label_format.normalize_difficulty(raw_difficulty)
+            if difficulty is None:
+                return jsonify({"ok": False,
+                                "discord_edit": "failed: difficulty が"
+                                                "不正です"}), 400
+        player = {"difficulty": difficulty}
+        for key in ("perfect", "great", "good", "bad", "miss"):
+            try:
+                value = int(row.get(key))
+            except (TypeError, ValueError):
+                return jsonify({"ok": False,
+                                "discord_edit": f"failed: {key} が数値では"
+                                                "ありません"}), 400
+            if value < 0:
+                return jsonify({"ok": False,
+                                "discord_edit": f"failed: {key} が負数です"}), 400
+            player[key] = value
+        players.append(player)
+    medley_index = body.get("medley_index")
+    if medley_index is not None and not isinstance(medley_index, int):
+        return jsonify({"ok": False,
+                        "discord_edit": "failed: medley_index が不正です"}), 400
+    status = sync_card_state_edit(
+        message_id,
+        str(body.get("song_title", "")).strip(),
+        players,
+        image_name=body.get("image_name"),
+        medley_index=medley_index,
+    )
+    http_status = 404 if "card-state が見つかりません" in status else 200
+    return jsonify({"ok": status == "ok", "discord_edit": status}), http_status
 
 
 @app.route("/api/export")
@@ -618,7 +681,8 @@ async function submit(source) {
   if (!r.ok) { document.getElementById('msg').textContent = 'エラー: ' + (j.error || r.status); return; }
   let msg = '保存したよ';
   if (j.discord_edit === 'ok') msg += '（Discord のメッセージも更新したよ）';
-  else if (j.discord_edit && j.discord_edit.startsWith('failed')) msg += '（Discord 更新は失敗: ' + j.discord_edit + '）';
+  else if (j.discord_edit && j.discord_edit.startsWith('ok')) msg += '（Discord のメッセージは更新したけど注意あり: ' + j.discord_edit + '）';
+  else if (j.discord_edit) msg += '（Discord のメッセージは更新できてないよ: ' + j.discord_edit + '）';
   document.getElementById('msg').textContent = msg;
   const data = await refresh();
   const next = data.images.find(i => !i.labeled);
@@ -631,6 +695,7 @@ document.getElementById('unlabel').onclick = async () => {
   const j = await r.json();
   await select(current);
   if (j.discord_edit === 'ok') document.getElementById('msg').textContent = 'ラベルを消して、Discord のメッセージも元の表示に戻したよ';
+  else if (j.discord_edit) document.getElementById('msg').textContent = 'ラベルは消したけど、Discord のメッセージは戻せてないよ: ' + j.discord_edit;
 };
 document.getElementById('discard').onclick = async () => {
   await fetch('/api/discard/' + encodeURIComponent(current), { method: 'POST' });
