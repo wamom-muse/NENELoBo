@@ -34,6 +34,14 @@ const PLAYER_FIELDS = [
 ];
 
 /** OCR API の URL（.../ocr）から描画エンドポイント（.../render-card）を導出する。 */
+/**
+ * OCR APIキー用ヘッダー。OCR_API_KEY が設定されている場合のみ付ける
+ * （python-result-calc 側で認証を有効化した場合に必要。docs/api.md）。
+ */
+export function ocrApiKeyHeaders(env = process.env) {
+  return env.OCR_API_KEY ? { 'X-API-Key': env.OCR_API_KEY } : {};
+}
+
 export function renderCardUrl(ocrApiUrl) {
   return String(ocrApiUrl).replace(/\/ocr\/?$/, '/render-card');
 }
@@ -95,7 +103,7 @@ export async function fetchCardAttachment(ocrApiUrl, payload) {
   try {
     const res = await fetch(renderCardUrl(ocrApiUrl), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...ocrApiKeyHeaders() },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15000),
     });
