@@ -113,8 +113,14 @@ export function buildCommands() {
   ];
 }
 
+/** 秒数を「2分」「90秒」のような表示にする。 */
+export function formatIntervalSeconds(seconds) {
+  const s = Math.max(1, Math.round(seconds));
+  return s % 60 === 0 ? `${s / 60}分` : `${s}秒`;
+}
+
 /** /help の本文（コマンド追加時はここも揃える）。 */
-export function helpLines(dashboardUrl) {
+export function helpLines(dashboardUrl, rateIntervalSeconds = 120) {
   return [
     '**NENELoBo mini の使い方**',
     'プロセカのリザルト画面を送ると、スコアと達成率を計算して返します。',
@@ -129,6 +135,7 @@ export function helpLines(dashboardUrl) {
     '`/ping` … 疎通状況',
     '`/help` … この説明',
     '※ 送られた画像は、認識精度の向上のために保存されます。',
+    `※ 計算は1人${formatIntervalSeconds(rateIntervalSeconds)}に1回までです（混雑やエラーで処理されなかった分は数えません）。`,
     ...(dashboardUrl ? ['', `ダッシュボード: ${dashboardUrl}`] : []),
   ];
 }
@@ -145,7 +152,10 @@ export class RateLimiter {
     this.hits = new Map();
   }
 
-  /** 実行してよければ記録して { ok: true }、駄目なら { ok: false, retryAfterMs }。 */
+  /**
+   * 実行してよければ記録して { ok: true, at }、駄目なら { ok: false, retryAfterMs }。
+   * 処理が実行されなかった場合は refund(key, at) で記録を取り消せる。
+   */
   check(key, now = Date.now()) {
     const cutoff = now - this.windowMs;
     const list = (this.hits.get(key) || []).filter((t) => t > cutoff);
@@ -155,7 +165,18 @@ export class RateLimiter {
     }
     list.push(now);
     this.hits.set(key, list);
-    return { ok: true, retryAfterMs: 0 };
+    return { ok: true, retryAfterMs: 0, at: now };
+  }
+
+  /** check で記録した1回分を取り消す（混雑・エラーで未処理だった場合用）。 */
+  refund(key, at) {
+    const list = this.hits.get(key);
+    if (!list) return;
+    const idx = list.indexOf(at);
+    if (idx === -1) return;
+    list.splice(idx, 1);
+    if (list.length === 0) this.hits.delete(key);
+    else this.hits.set(key, list);
   }
 
   /** 古いキーを掃除する（長時間稼働で Map が膨らまないように）。 */
