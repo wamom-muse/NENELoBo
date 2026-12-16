@@ -602,53 +602,298 @@ def _parse_correction_form(form, entry):
 
 
 _BASE_CSS = """
+  :root {
+    color-scheme: light;
+    --bg: #f2f3f7;
+    --surface: #ffffff;
+    --surface-2: #eef0f5;
+    --text: #1c1e26;
+    --muted: #5b6070;
+    --border: #d8dbe4;
+    --accent: #5865f2;
+    --accent-hover: #4752c4;
+    --accent-text: #ffffff;
+    --danger: #c62828;
+    --danger-border: #e3a3a3;
+    --danger-bg: #fdf0f0;
+    --ok-bg: #e6f4ea;
+    --ok-text: #1e6b34;
+    --ok-border: #a8d5b5;
+    --err-bg: #fdecec;
+    --err-text: #a31d1d;
+    --err-border: #f0b4b4;
+    --warn-bg: #fff4e0;
+    --warn-text: #8a5a00;
+    --warn-border: #ecc987;
+    --chip-bg: #eceef4;
+    --chip-text: #3c4152;
+    --shadow: 0 1px 3px rgba(20, 22, 40, .08);
+    --j-perfect: #0e9bb5;
+    --j-great: #d63384;
+    --j-good: #1e7fd9;
+    --j-bad: #1d9e57;
+    --j-miss: #7a7f8f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #16171d;
+      --surface: #21232d;
+      --surface-2: #2a2d3a;
+      --text: #eceef4;
+      --muted: #a6abbd;
+      --border: #383c4d;
+      --accent: #6b78ff;
+      --accent-hover: #7d89ff;
+      --accent-text: #ffffff;
+      --danger: #ff8a8a;
+      --danger-border: #7a3b3b;
+      --danger-bg: #37232a;
+      --ok-bg: #1d3325;
+      --ok-text: #8fd6a4;
+      --ok-border: #2f5c3d;
+      --err-bg: #3a2226;
+      --err-text: #ffa3a3;
+      --err-border: #6e353c;
+      --warn-bg: #3a2f1a;
+      --warn-text: #f2c979;
+      --warn-border: #6b5526;
+      --chip-bg: #2c2f3e;
+      --chip-text: #c9cede;
+      --shadow: 0 1px 3px rgba(0, 0, 0, .45);
+      --j-perfect: #4fd8ee;
+      --j-great: #ff7ab8;
+      --j-good: #6db9f5;
+      --j-bad: #5fd68f;
+      --j-miss: #a6abbd;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #16171d;
+    --surface: #21232d;
+    --surface-2: #2a2d3a;
+    --text: #eceef4;
+    --muted: #a6abbd;
+    --border: #383c4d;
+    --accent: #6b78ff;
+    --accent-hover: #7d89ff;
+    --accent-text: #ffffff;
+    --danger: #ff8a8a;
+    --danger-border: #7a3b3b;
+    --danger-bg: #37232a;
+    --ok-bg: #1d3325;
+    --ok-text: #8fd6a4;
+    --ok-border: #2f5c3d;
+    --err-bg: #3a2226;
+    --err-text: #ffa3a3;
+    --err-border: #6e353c;
+    --warn-bg: #3a2f1a;
+    --warn-text: #f2c979;
+    --warn-border: #6b5526;
+    --chip-bg: #2c2f3e;
+    --chip-text: #c9cede;
+    --shadow: 0 1px 3px rgba(0, 0, 0, .45);
+    --j-perfect: #4fd8ee;
+    --j-great: #ff7ab8;
+    --j-good: #6db9f5;
+    --j-bad: #5fd68f;
+    --j-miss: #a6abbd;
+  }
   * { box-sizing: border-box; }
-  body { font-family: sans-serif; margin: 0; background: #f6f6f8; color: #222; }
-  header { display:flex; gap:12px; align-items:center; flex-wrap:wrap;
-           padding:10px 16px; background:#fff; border-bottom:1px solid #ddd; }
-  header h1 { font-size:17px; margin:0; }
-  main { max-width: 880px; margin: 0 auto; padding: 14px; }
-  .card { background:#fff; border:1px solid #ddd; border-radius:10px;
-          padding:12px 14px; margin-bottom:12px; }
-  .flash { padding:10px 14px; border-radius:8px; margin-bottom:10px;
-           background:#e8f5e9; border:1px solid #a5d6a7; }
-  .flash.error { background:#ffebee; border-color:#ef9a9a; }
-  button { padding:7px 14px; border-radius:8px; border:1px solid #bbb;
-           background:#fff; cursor:pointer; font-size:14px; }
-  button.primary { background:#5865f2; color:#fff; border-color:#5865f2; }
-  button.danger { color:#b71c1c; border-color:#ef9a9a; }
-  input, select { padding:6px 8px; border:1px solid #bbb; border-radius:6px;
-                  font-size:14px; }
-  .entry-head { display:flex; gap:14px; flex-wrap:wrap; }
-  .entry-head img { width:220px; max-width:100%; border-radius:8px; }
-  .meta { font-size:13px; color:#555; }
-  .chip { display:inline-block; padding:2px 8px; border-radius:999px;
-          background:#eceff1; font-size:12px; margin-right:6px; }
-  .chip.sent { background:#e8f5e9; }
-  .chip.error { background:#ffebee; }
-  table.counts { border-collapse:collapse; font-size:13px; margin:6px 0; }
-  table.counts td, table.counts th { border:1px solid #ddd; padding:3px 8px;
-                                     text-align:right; }
-  table.counts th { background:#fafafa; text-align:left; }
-  .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
-  .correction { display:none; margin-top:12px; border-top:1px dashed #ccc;
-                padding-top:12px; }
-  .correction.open { display:block; }
-  .field { display:flex; gap:8px; align-items:center; margin-bottom:8px;
-           flex-wrap:wrap; }
-  .field label { width:70px; font-size:13px; color:#555; }
-  .count-input { width:76px; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans",
+                 "Noto Sans JP", sans-serif;
+    margin: 0; background: var(--bg); color: var(--text);
+    line-height: 1.55; font-size: 15px;
+  }
+  a { color: var(--accent); }
+  header {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    padding: 10px 16px; background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { font-size: 17px; margin: 0; }
+  header .spacer { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  main { max-width: 920px; margin: 0 auto; padding: 16px 14px 40px; }
+  h2.section { font-size: 16px; margin: 22px 0 10px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px; margin-bottom: 14px;
+    box-shadow: var(--shadow);
+  }
+  .card h2 { font-size: 15px; margin: 0 0 8px; }
+  .card p { margin: 6px 0; }
+  .login-card { max-width: 480px; margin: 48px auto 0; text-align: center;
+                padding: 28px 22px; }
+  .login-card .lead { color: var(--muted); margin-bottom: 18px; }
+  .flash { padding: 10px 14px; border-radius: 10px; margin-bottom: 12px;
+           background: var(--ok-bg); color: var(--ok-text);
+           border: 1px solid var(--ok-border); }
+  .flash.error { background: var(--err-bg); color: var(--err-text);
+                 border-color: var(--err-border); }
+  button {
+    min-height: 42px; padding: 8px 16px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text); cursor: pointer; font-size: 14px; font-weight: 600;
+  }
+  button:hover { filter: brightness(1.04); }
+  button.primary { background: var(--accent); color: var(--accent-text);
+                   border-color: var(--accent); }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { color: var(--danger); border-color: var(--danger-border);
+                  background: var(--danger-bg); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button:focus-visible, a:focus-visible, input:focus-visible,
+  select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #theme-toggle { min-height: 36px; padding: 5px 12px; font-size: 13px; }
+  input, select {
+    min-height: 40px; padding: 7px 10px; border: 1px solid var(--border);
+    border-radius: 8px; font-size: 15px; background: var(--surface);
+    color: var(--text); max-width: 100%;
+  }
+  input[type="radio"] { min-height: auto; accent-color: var(--accent); }
+  .token-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .token-row input { flex: 1 1 260px; }
+  .entry-head { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; }
+  .entry-head > div { min-width: 0; }
+  .entry-head img {
+    width: 240px; max-width: 100%; aspect-ratio: 16 / 9; object-fit: cover;
+    border-radius: 10px; border: 1px solid var(--border); display: block;
+  }
+  .entry-title { font-size: 17px; font-weight: 700; display: flex;
+                 gap: 8px; align-items: center; flex-wrap: wrap; }
+  .meta { font-size: 13px; color: var(--muted); }
+  .meta-row { margin-top: 4px; display: flex; gap: 6px; flex-wrap: wrap;
+              align-items: center; }
+  .chip {
+    display: inline-block; padding: 2px 10px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--chip-text);
+    font-size: 12px; font-weight: 600; border: 1px solid transparent;
+  }
+  .chip.sent { background: var(--ok-bg); color: var(--ok-text);
+               border-color: var(--ok-border); }
+  .chip.confirmed { background: var(--warn-bg); color: var(--warn-text);
+                    border-color: var(--warn-border); }
+  .chip.error { background: var(--err-bg); color: var(--err-text);
+                border-color: var(--err-border); }
+  .chip.expiry { background: var(--warn-bg); color: var(--warn-text);
+                 border-color: var(--warn-border); }
+  .diff {
+    display: inline-block; padding: 2px 10px; border-radius: 6px;
+    font-size: 12px; font-weight: 800; letter-spacing: .04em; color: #fff;
+  }
+  .diff-easy { background: #2e9e5b; }
+  .diff-normal { background: #1e7fd9; }
+  .diff-hard { background: #e08a00; }
+  .diff-expert { background: #d63a3a; }
+  .diff-master { background: #8e44c9; }
+  .diff-append { background: linear-gradient(90deg, #b06ee8, #ef7ac0); }
+  .diff-unknown { background: var(--chip-bg); color: var(--chip-text); }
+  .counts-wrap { overflow-x: auto; margin-top: 10px; max-width: 100%; }
+  table.counts { border-collapse: collapse; font-size: 13px;
+                 font-variant-numeric: tabular-nums; }
+  table.counts td, table.counts th {
+    border: 1px solid var(--border); padding: 4px 10px; text-align: right;
+    white-space: nowrap;
+  }
+  table.counts th { background: var(--surface-2); text-align: left;
+                    font-weight: 700; }
+  table.counts th.j-perfect { color: var(--j-perfect); }
+  table.counts th.j-great { color: var(--j-great); }
+  table.counts th.j-good { color: var(--j-good); }
+  table.counts th.j-bad { color: var(--j-bad); }
+  table.counts th.j-miss { color: var(--j-miss); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;
+             align-items: center; }
+  .correction { display: none; margin-top: 14px;
+                border-top: 1px dashed var(--border); padding-top: 14px; }
+  .correction.open { display: block; }
+  .field { display: flex; gap: 8px; align-items: center; margin-bottom: 10px;
+           flex-wrap: wrap; }
+  .field > label { width: 64px; font-size: 13px; color: var(--muted);
+                   font-weight: 600; }
+  .field .song-input { flex: 1 1 220px; }
+  .count-grid { display: flex; gap: 10px; flex-wrap: wrap; }
+  .count-field { display: flex; flex-direction: column; gap: 2px; }
+  .count-field span { font-size: 11px; font-weight: 800; letter-spacing: .03em; }
+  .count-field .j-perfect { color: var(--j-perfect); }
+  .count-field .j-great { color: var(--j-great); }
+  .count-field .j-good { color: var(--j-good); }
+  .count-field .j-bad { color: var(--j-bad); }
+  .count-field .j-miss { color: var(--j-miss); }
+  .count-input { width: 84px; }
+  .player-option {
+    display: flex; gap: 10px; align-items: center; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; margin-bottom: 8px; background: var(--surface);
+  }
+  .player-option:has(input:checked) {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent) inset;
+    background: var(--surface-2);
+  }
+  @media (max-width: 640px) {
+    main { padding: 12px 10px 32px; }
+    .card { padding: 13px; border-radius: 12px; }
+    .entry-head { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    table.counts { font-size: 12px; width: 100%; }
+    table.counts td, table.counts th { padding: 4px 5px; }
+    .entry-head img { width: 100%; }
+    .actions button { flex: 1 1 auto; }
+    .field > label { width: 100%; }
+    .count-input { width: 72px; }
+    header h1 { font-size: 15px; }
+    .login-card { margin-top: 24px; }
+  }
 """
+
+_THEME_JS = """
+<script>
+(function () {
+  var saved = null;
+  try { saved = localStorage.getItem('nenelobo-theme'); } catch (e) {}
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.dataset.theme = saved;
+  }
+})();
+function currentThemeMode() {
+  try { return localStorage.getItem('nenelobo-theme') || 'auto'; }
+  catch (e) { return 'auto'; }
+}
+function renderThemeToggle() {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  var labels = { auto: 'テーマ: 自動', light: 'テーマ: ライト', dark: 'テーマ: ダーク' };
+  btn.textContent = labels[currentThemeMode()] || labels.auto;
+}
+function cycleTheme() {
+  var order = ['auto', 'light', 'dark'];
+  var next = order[(order.indexOf(currentThemeMode()) + 1) % order.length];
+  try {
+    if (next === 'auto') localStorage.removeItem('nenelobo-theme');
+    else localStorage.setItem('nenelobo-theme', next);
+  } catch (e) {}
+  if (next === 'auto') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = next;
+  renderThemeToggle();
+}
+document.addEventListener('DOMContentLoaded', renderThemeToggle);
+</script>
+"""
+
+_THEME_TOGGLE = '<button type="button" id="theme-toggle" onclick="cycleTheme()">テーマ: 自動</button>'
 
 LOGIN_HTML = """<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
-<body><header><h1>NENELoBo ダッシュボード</h1></header>
+""" + _THEME_JS + """<title>NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
+<body><header><h1>NENELoBo ダッシュボード</h1><span class="spacer">""" + _THEME_TOGGLE + """</span></header>
 <main>
 {% for f in flashes %}<div class="flash {{ f.kind }}">{{ f.message }}</div>{% endfor %}
-<div class="card">
-  <p>自分が投稿したリザルトを確認・修正して、SEKAI rec へ送信するためのページです。</p>
+<div class="card login-card">
+  <p class="lead">自分が投稿したリザルトを確認・修正して、SEKAI rec へ送信するためのページです。</p>
   {% if oauth_ready %}
   <p><a href="{{ url_for('login') }}"><button class="primary">Discordでログイン</button></a></p>
   {% else %}
@@ -661,21 +906,22 @@ LOGIN_HTML = """<!DOCTYPE html>
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
+""" + _THEME_JS + """<title>NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
 <body>
 <header>
   <h1>NENELoBo ダッシュボード</h1>
   <span class="meta">{{ user.username }} さん</span>
-  <form method="post" action="{{ url_for('logout') }}" style="margin-left:auto">
+  <span class="spacer">""" + _THEME_TOGGLE + """
+  <form method="post" action="{{ url_for('logout') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
     <button type="submit">ログアウト</button>
-  </form>
+  </form></span>
 </header>
 <main>
 {% for f in flashes %}<div class="flash {{ f.kind }}">{{ f.message }}</div>{% endfor %}
 
 <div class="card">
-  <h2 style="font-size:15px;margin-top:0">SEKAI rec 連携トークン</h2>
+  <h2>SEKAI rec 連携トークン</h2>
   {% if not token_cipher_ready %}
   <p>サーバー側の暗号化鍵が未設定のため、トークン登録は現在無効です。管理者に連絡してください。</p>
   {% elif has_token %}
@@ -687,16 +933,16 @@ INDEX_HTML = """<!DOCTYPE html>
   </form>
   {% else %}
   <p>SEKAI rec の連携トークンを登録してください。暗号化して保存し、再表示はしません。</p>
-  <form method="post" action="{{ url_for('save_token') }}">
+  <form method="post" action="{{ url_for('save_token') }}" class="token-row">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
     <input type="password" name="token" autocomplete="off" required
-           placeholder="連携トークン" style="width:min(420px,100%)">
+           placeholder="連携トークン">
     <button type="submit" class="primary">保存</button>
   </form>
   {% endif %}
 </div>
 
-<h2 style="font-size:16px">あなたのリザルト（投稿から30日以内）</h2>
+<h2 class="section">あなたのリザルト（投稿から30日以内）</h2>
 {% if not entries %}
 <div class="card"><p>表示できるリザルトがありません。Discordにリザルト画像を投稿するとここに並びます。</p></div>
 {% endif %}
@@ -709,23 +955,27 @@ INDEX_HTML = """<!DOCTYPE html>
     <img src="{{ url_for('entry_image', key=entry.key) }}" alt="リザルト画像">
     {% endif %}
     <div>
-      <div>
-        <strong>{{ entry.song_title or '曲名不明' }}</strong>
-        {{ entry.difficulty or '難易度不明' }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}
+      <div class="entry-title">
+        <span>{{ entry.song_title or '曲名不明' }}</span>
+        {% if entry.difficulty %}
+        <span class="diff diff-{{ entry.difficulty|lower }}">{{ entry.difficulty }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}</span>
+        {% else %}
+        <span class="diff diff-unknown">難易度不明</span>
+        {% endif %}
       </div>
-      <div class="meta">
-        {{ entry.posted_at_text }}
-        ・{% if entry.kind == 'multi' %}マルチ{% elif entry.kind == 'medley' %}メドレー（曲別）{% else %}ソロ{% endif %}
-        ・あと{{ entry.days_left }}日で一覧から削除
-        {% if entry.discord_url %}・<a href="{{ entry.discord_url }}" target="_blank" rel="noopener">Discordの投稿</a>{% endif %}
+      <div class="meta meta-row">
+        <span>{{ entry.posted_at_text }}</span>
+        <span>{% if entry.kind == 'multi' %}マルチ{% elif entry.kind == 'medley' %}メドレー（曲別）{% else %}ソロ{% endif %}</span>
+        {% if entry.days_left <= 3 %}<span class="chip expiry">あと{{ entry.days_left }}日で一覧から削除</span>{% else %}<span>あと{{ entry.days_left }}日で一覧から削除</span>{% endif %}
+        {% if entry.discord_url %}<a href="{{ entry.discord_url }}" target="_blank" rel="noopener">Discordの投稿</a>{% endif %}
       </div>
-      <div style="margin-top:6px">
+      <div class="meta-row">
         {% if entry.status == 'sent' and state.get('sent_saved') %}
           <span class="chip sent">送信済み・記録更新</span>
         {% elif entry.status == 'sent' %}
           <span class="chip sent">送信済み・更新なし</span>
         {% elif entry.status == 'confirmed' %}
-          <span class="chip">確定済み・未送信</span>
+          <span class="chip confirmed">確定済み・未送信</span>
         {% elif entry.status == 'send_error' %}
           <span class="chip error">送信エラー: {{ state.get('last_error') }}</span>
         {% elif entry.status == 'not_result' %}
@@ -735,15 +985,15 @@ INDEX_HTML = """<!DOCTYPE html>
         {% endif %}
         {% if entry.has_label %}<span class="chip">ラベル確定済み</span>{% endif %}
       </div>
-      <table class="counts">
-        <tr><th></th>{% for k in count_keys %}<th>{{ k.upper() }}</th>{% endfor %}</tr>
+      <div class="counts-wrap"><table class="counts">
+        <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
         {% for player in entry.players %}
         <tr>
           <th>{{ player.name or ('Player_' ~ loop.index) }}</th>
           {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
         </tr>
         {% endfor %}
-      </table>
+      </table></div>
     </div>
   </div>
 
@@ -769,7 +1019,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <input type="hidden" name="csrf_token" value="{{ csrf }}">
       <div class="field"><label>曲名</label>
         <input type="text" name="song_title" list="song-titles" required
-               value="{{ entry.song_title or '' }}" style="width:min(360px,100%)">
+               class="song-input" value="{{ entry.song_title or '' }}">
       </div>
       <div class="field"><label>難易度</label>
         <select name="difficulty">
@@ -777,7 +1027,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <option value="{{ d }}" {% if entry.difficulty == d %}selected{% endif %}>{{ d }}</option>
           {% endfor %}
         </select>
-        <label style="width:auto">Lv.</label>
+        <label>Lv.</label>
         <input type="number" name="level" min="1" max="40" class="count-input"
                value="{{ entry.level if entry.level is not none else '' }}">
       </div>
@@ -786,11 +1036,13 @@ INDEX_HTML = """<!DOCTYPE html>
       <div class="field">
         <label>{{ player.name or ('Player_' ~ loop.index) }}</label>
         <input type="hidden" name="p{{ pi }}_name" value="{{ player.name or '' }}">
+        <span class="count-grid">
         {% for k in count_keys %}
-        <span class="meta">{{ k.upper() }}</span>
+        <span class="count-field"><span class="j-{{ k }}">{{ k.upper() }}</span>
         <input type="number" name="p{{ pi }}_{{ k }}" min="0" required class="count-input"
-               value="{{ player[k] if player[k] is not none else '' }}">
+               value="{{ player[k] if player[k] is not none else '' }}"></span>
         {% endfor %}
+        </span>
       </div>
       {% endfor %}
       <div class="actions">
@@ -799,7 +1051,7 @@ INDEX_HTML = """<!DOCTYPE html>
     </form>
     <form method="post" action="{{ url_for('not_result', key=entry.key) }}"
           onsubmit="return confirm('リザルトではないものとして一覧から外しますか？')"
-          style="margin-top:8px">
+          class="actions">
       <input type="hidden" name="csrf_token" value="{{ csrf }}">
       <button type="submit" class="danger">これはリザルトではありません</button>
     </form>
@@ -824,23 +1076,25 @@ function toggleCorrection(button) {
 CONFIRM_HTML = """<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>送信確認 - NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
+""" + _THEME_JS + """<title>送信確認 - NENELoBo ダッシュボード</title><style>""" + _BASE_CSS + """</style></head>
 <body>
 <header><h1>NENELoBo ダッシュボード</h1>
-<span class="meta">{{ user.username }} さん</span></header>
+<span class="meta">{{ user.username }} さん</span>
+<span class="spacer">""" + _THEME_TOGGLE + """</span></header>
 <main>
 {% for f in flashes %}<div class="flash {{ f.kind }}">{{ f.message }}</div>{% endfor %}
 <div class="card">
-  <p><strong>{{ entry.song_title or '曲名不明' }}</strong>
-     {{ entry.difficulty or '難易度不明' }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}</p>
-  <table class="counts">
-    <tr><th></th>{% for k in count_keys %}<th>{{ k.upper() }}</th>{% endfor %}</tr>
+  <div class="entry-title"><span>{{ entry.song_title or '曲名不明' }}</span>
+    {% if entry.difficulty %}<span class="diff diff-{{ entry.difficulty|lower }}">{{ entry.difficulty }}{% if entry.level %} Lv.{{ entry.level }}{% endif %}</span>
+    {% else %}<span class="diff diff-unknown">難易度不明</span>{% endif %}</div>
+  <div class="counts-wrap"><table class="counts">
+    <tr><th></th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
     {% for player in entry.players %}
     <tr><th>{{ player.name or ('Player_' ~ loop.index) }}</th>
       {% for k in count_keys %}<td>{{ player[k] if player[k] is not none else '?' }}</td>{% endfor %}
     </tr>
     {% endfor %}
-  </table>
+  </table></div>
   {% if not has_token %}
   <p>SEKAI rec 連携トークンが未登録です。先に一覧画面で登録してください。</p>
   {% endif %}
@@ -849,12 +1103,12 @@ CONFIRM_HTML = """<!DOCTYPE html>
     {% if entry.kind == 'multi' %}
     <p><strong>あなたはどれですか？</strong></p>
     {% for player in entry.players %}
-    <p><label>
+    <label class="player-option">
       <input type="radio" name="player_index" value="{{ loop.index0 }}" required
              {% if (entry.state or {}).get('selected_player') == loop.index0 %}checked{% endif %}>
-      {{ player.name or ('Player_' ~ loop.index) }}
-      （{% for k in count_keys %}{{ k.upper() }} {{ player[k] }}{% if not loop.last %} / {% endif %}{% endfor %}）
-    </label></p>
+      <span><strong>{{ player.name or ('Player_' ~ loop.index) }}</strong><br>
+      <span class="meta">{% for k in count_keys %}{{ k.upper() }} {{ player[k] }}{% if not loop.last %} / {% endif %}{% endfor %}</span></span>
+    </label>
     {% endfor %}
     {% else %}
     <input type="hidden" name="player_index" value="0">
