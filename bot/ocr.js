@@ -123,6 +123,28 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
  * labeling-app でラベルが確定・修正されたとき、そのメッセージを
  * 編集して内容を同期するために使う（1人リザルト形式のみ）。
  */
+/**
+ * ダッシュボードの投稿者帰属・一覧表示に使う付帯情報。
+ * 元投稿（リザルト画像を貼ったメッセージ）から取る。
+ */
+function discordMeta(originalMessage, imageNames = null) {
+  const meta = {};
+  if (originalMessage) {
+    if (originalMessage.author?.id) meta.author_id = String(originalMessage.author.id);
+    if (originalMessage.createdAt) meta.posted_at = originalMessage.createdAt.toISOString();
+    if (originalMessage.id) meta.original_message_id = String(originalMessage.id);
+    if (originalMessage.guildId) meta.guild_id = String(originalMessage.guildId);
+  }
+  if (imageNames && imageNames.length) meta.image_names = imageNames;
+  return meta;
+}
+
+function savedImageNames(attachmentUrls) {
+  return (attachmentUrls || [])
+    .map(url => savedImageByUrl.get(url))
+    .filter(Boolean);
+}
+
 async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, format = 'single-card') {
   try {
     const savedImageName = savedImageByUrl.get(attachmentUrl);
@@ -136,6 +158,10 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, form
       // スコア絵文字リアクションは元の投稿に付くので、ラベル修正時に
       // labeling-app がリアクションを同期できるよう元の投稿IDも記録する
       original_message_id: originalMessage ? originalMessage.id : null,
+      // ダッシュボードの投稿者帰属・投稿日時・Discordリンク用
+      author_id: originalMessage?.author?.id ? String(originalMessage.author.id) : null,
+      posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
+      guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
       format,
     };
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
@@ -168,6 +194,9 @@ async function recordDiscordFailure(attachmentUrl, failMsg, originalContent, ori
       message_id: failMsg.id,
       // エラー絵文字リアクションは元の投稿に付く（recordDiscordReply と同じ理由）
       original_message_id: originalMessage ? originalMessage.id : null,
+      author_id: originalMessage?.author?.id ? String(originalMessage.author.id) : null,
+      posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
+      guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
       format: 'failed',
       original_content: originalContent,
     };
@@ -223,7 +252,7 @@ function aggregateOCRResults(ocrResults) {
  * 戻り値は { replyMsg, format }（.ocr.json 記録用。画像は single-card、
  * Embed フォールバック時は single-embed で labeling-app 同期対象になる）。
  */
-async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null) {
+async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null, attachmentUrl = null) {
   const card = await fetchResultCard(OCR_API_URL, 'single', [player]);
   const replyMsg = card
     ? await message.reply({ files: [card], components: [rateToggleButton()] })
@@ -233,7 +262,12 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
       });
   const format = card ? 'single-card' : 'single-embed';
   if (card) {
-    await saveCardState(replyMsg.id, buildCardPayload('single', [player]), replyMsg.channel.id);
+    await saveCardState(
+      replyMsg.id,
+      buildCardPayload('single', [player]),
+      replyMsg.channel.id,
+      discordMeta(message, savedImageNames([attachmentUrl])),
+    );
   }
 
   // スコア絵文字リアクション
@@ -265,20 +299,26 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
  * 複数人（チーム）リザルト用の画像カード。順位付けは描画側
  * （card_render.py、result-embed.js と同じロジック）。
  */
-async function sendMultiPlayerResponse(message, players) {
+async function sendMultiPlayerResponse(message, players, attachmentUrls = []) {
   const card = await fetchResultCard(OCR_API_URL, 'team', players);
   if (card) {
     const replyMsg = await message.reply({
       files: [card],
       components: [rateToggleButton()],
     });
-    await saveCardState(replyMsg.id, buildCardPayload('team', players), replyMsg.channel.id);
-    return replyMsg;
+    await saveCardState(
+      replyMsg.id,
+      buildCardPayload('team', players),
+      replyMsg.channel.id,
+      discordMeta(message, savedImageNames(attachmentUrls)),
+    );
+    return { replyMsg, format: 'team-card' };
   }
-  return message.reply({
+  const replyMsg = await message.reply({
     content: RESULT_FORMULA_CONTENT,
     embeds: [buildTeamResultEmbed(players)],
   });
+  return { replyMsg, format: 'team-embed' };
 }
 
 /**
@@ -330,7 +370,7 @@ async function sendDebugImages(message, ocrResult) {
  * 合計スコア・合計達成率（総ノーツ加重）と曲別の画像カードを返す。
  * 投稿者へのメンションは画像内では通知にならないため本文に置く。
  */
-async function handleMedleyCalculation(message, allPlayers, ocrResults) {
+async function handleMedleyCalculation(message, allPlayers, ocrResults, attachmentUrls = []) {
   // 各画像ごとにプレイヤー情報を整理
   const playersByImage = [];
   for (let i = 0; i < ocrResults.length; i++) {
@@ -347,13 +387,19 @@ async function handleMedleyCalculation(message, allPlayers, ocrResults) {
       files: [card],
       components: [rateToggleButton()],
     });
-    await saveCardState(replyMsg.id, buildCardPayload('medley', playersByImage), replyMsg.channel.id);
-  } else {
-    await message.reply({
-      content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
-      embeds: [buildMedleyResultEmbed(playersByImage)],
-    });
+    await saveCardState(
+      replyMsg.id,
+      buildCardPayload('medley', playersByImage),
+      replyMsg.channel.id,
+      discordMeta(message, savedImageNames(attachmentUrls)),
+    );
+    return { replyMsg, format: 'medley-card' };
   }
+  const replyMsg = await message.reply({
+    content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
+    embeds: [buildMedleyResultEmbed(playersByImage)],
+  });
+  return { replyMsg, format: 'medley-embed' };
 }
 
 /**
@@ -394,17 +440,24 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
       return;
     }
 
+    const attachmentUrls = imageAttachments.map(att => att.url);
     if (isMedley) {
       // メドレー計算用（複数枚・全て1人）
-      await handleMedleyCalculation(message, allPlayers, ocrResults);
+      const { replyMsg, format } = await handleMedleyCalculation(message, allPlayers, ocrResults, attachmentUrls);
+      for (const att of imageAttachments) {
+        await recordDiscordReply(att.url, replyMsg, message, format);
+      }
     } else if (allPlayers.length === 1) {
       // 1人のみ
-      const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex]);
       const att = imageAttachments[allPlayers[0].imageIndex];
+      const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex], att?.url);
       if (att) await recordDiscordReply(att.url, replyMsg, message, format);
     } else {
       // 複数人
-      await sendMultiPlayerResponse(message, allPlayers);
+      const { replyMsg, format } = await sendMultiPlayerResponse(message, allPlayers, attachmentUrls);
+      for (const att of imageAttachments) {
+        await recordDiscordReply(att.url, replyMsg, message, format);
+      }
     }
 
   } catch (err) {
@@ -460,9 +513,13 @@ client.on('messageCreate', async (message) => {
           result && result.results && result.results.length === 1 && !result.results[0].error
         );
 
+      const attachmentUrls = imageAttachments.map(att => att.url);
       if (isMedley) {
         // メドレー計算用
-        await handleMedleyCalculation(message, null, ocrResults);
+        const { replyMsg, format } = await handleMedleyCalculation(message, null, ocrResults, attachmentUrls);
+        for (const att of imageAttachments) {
+          await recordDiscordReply(att.url, replyMsg, message, format);
+        }
       } else {
         // 通常のOCR処理（複数人リザルトやエラーが含まれている）
         const { allPlayers } = aggregateOCRResults(ocrResults);
@@ -480,12 +537,15 @@ client.on('messageCreate', async (message) => {
 
         if (allPlayers.length === 1) {
           // 1人のみ
-          const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex]);
           const att = imageAttachments[allPlayers[0].imageIndex];
+          const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex], att?.url);
           if (att) await recordDiscordReply(att.url, replyMsg, message, format);
         } else {
           // 複数人
-          await sendMultiPlayerResponse(message, allPlayers);
+          const { replyMsg, format } = await sendMultiPlayerResponse(message, allPlayers, attachmentUrls);
+          for (const att of imageAttachments) {
+            await recordDiscordReply(att.url, replyMsg, message, format);
+          }
         }
       }
 
