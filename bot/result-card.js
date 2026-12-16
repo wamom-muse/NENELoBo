@@ -23,8 +23,8 @@ const PLAYER_FIELDS = [
   'name_image_base64',
   'disconnected',
   'song_title',
+  // 難易度はプレイヤーごと。レベルは送らず、描画側がマスターデータで引く
   'song_difficulty',
-  'song_level',
   'perfect',
   'great',
   'good',
@@ -57,7 +57,11 @@ export function buildCardPayload(type, players, rateMode = '100') {
 function playerSummary(player) {
   const { counts, score, rate } = resultStats(player);
   const title = player?.song_title || '曲名不明';
-  return `${title} ${difficultyLine(player)} スコア${score} ` +
+  // 難易度はプレイヤーごと。切断・逆引き不能（null）は表示なし
+  const difficulty = player?.disconnected || !player?.song_difficulty
+    ? ''
+    : `${difficultyLine(player)} `;
+  return `${title} ${difficulty}スコア${score} ` +
     `達成率${rate.toFixed(2)}% ` +
     `PERFECT ${counts.perfect} GREAT ${counts.great} GOOD ${counts.good} ` +
     `BAD ${counts.bad} MISS ${counts.miss}`;
@@ -189,6 +193,22 @@ const CARD_STATE_META_FIELDS = [
   'sekai_sent',
 ];
 
+/**
+ * 旧形式のカード状態に残る song_level を取り除く。
+ * レベルは認識・保存を廃止し、描画・表示・送信のときにマスターデータで引く。
+ */
+function stripSongLevel(payload) {
+  if (!payload || !Array.isArray(payload.players)) return payload;
+  return {
+    ...payload,
+    players: payload.players.map((player) => {
+      if (!player || !('song_level' in player)) return player;
+      const { song_level, ...rest } = player;
+      return rest;
+    }),
+  };
+}
+
 export async function saveCardState(messageId, payload, channelId = null, meta = null) {
   try {
     const dir = cardStateDir();
@@ -196,7 +216,7 @@ export async function saveCardState(messageId, payload, channelId = null, meta =
     // channel_id / created_at は掃除スクリプト（cleanup_cards.py）が
     // ボタン除去と経過日数判定に使う。切替時の再保存でも引き継ぐ。
     const existing = (await loadCardState(messageId)) || {};
-    const state = { ...payload };
+    const state = stripSongLevel({ ...payload });
     const channel = channelId || existing.channel_id || state.channel_id;
     if (channel) state.channel_id = String(channel);
     for (const field of CARD_STATE_META_FIELDS) {
@@ -218,7 +238,10 @@ export async function loadCardState(messageId) {
   try {
     const raw = await fs.readFile(`${cardStateDir()}/${messageId}.json`, 'utf8');
     const payload = JSON.parse(raw);
-    return payload && Array.isArray(payload.players) ? payload : null;
+    // 旧stateの song_level は読み飛ばす（再保存時にファイルからも消える）
+    return payload && Array.isArray(payload.players)
+      ? stripSongLevel(payload)
+      : null;
   } catch {
     return null;
   }
