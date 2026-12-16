@@ -51,11 +51,16 @@ class DiscordEditTest(unittest.TestCase):
         self.state_dir = state_dir
         self.message_reactions = []
         self.fail_get = False
+        self.auths = []  # Authorization ヘッダーの並び
+        self.message_author_id = None
+        self.bot_ids = {}  # token -> bot user id
+        self.patch_fail_tokens = set()  # PATCH が 403 になるトークン
         env = mock.patch.dict(os.environ, EMOJI_ENV)
         env.start()
         self.addCleanup(env.stop)
         for target, value in [
             ("TOKEN", "test-token"),
+            ("MINI_TOKEN", ""),
             ("REACTION_INTERVAL_SEC", 0),
         ]:
             p = mock.patch.object(discord_edit, target, value)
@@ -71,6 +76,15 @@ class DiscordEditTest(unittest.TestCase):
         method = req.get_method()
         url = req.full_url
         self.calls.append((method, url))
+        auth = req.headers.get("Authorization", "")
+        self.auths.append(auth)
+        token = auth.removeprefix("Bot ")
+        if url.endswith("/users/@me"):
+            body = json.dumps({"id": self.bot_ids.get(token, "0")}).encode()
+            return FakeResponse(200, body)
+        if method == "PATCH" and token in self.patch_fail_tokens:
+            raise urllib.error.HTTPError(
+                url, 403, "forbidden", None, io.BytesIO(b"forbidden"))
         if "render-card" in url:
             self.render_payloads.append(json.loads(req.data.decode("utf-8")))
             return FakeResponse(200, b"\x89PNG-fake")
@@ -86,9 +100,11 @@ class DiscordEditTest(unittest.TestCase):
                 raise urllib.error.HTTPError(
                     url, 500, "err", None, io.BytesIO(b"boom")
                 )
-            body = json.dumps(
-                {"reactions": self.message_reactions}
-            ).encode()
+            body = json.dumps({
+                "reactions": self.message_reactions,
+                "author": {"id": self.message_author_id},
+                "content": "既存本文",
+            }).encode()
             return FakeResponse(200, body)
         return FakeResponse(204)
 
@@ -443,23 +459,304 @@ class DiscordEditTest(unittest.TestCase):
         self.assertEqual(self.patch_bodies[-1]["embeds"][0]["description"],
                          "**曲** ・ 難易度不明")
 
-    def test_team_format_not_synced(self):
-        # マルチ（team）のラベル修正を Discord へ反映する経路は現行に無い
-        label = {
-            "players": [
-                {"difficulty": "MASTER", "perfect": 40, "great": 1,
-                 "good": 1, "bad": 0, "miss": 0},
-                {"difficulty": "EXPERT", "perfect": 30, "great": 2,
-                 "good": 0, "bad": 0, "miss": 1},
+    @staticmethod
+    def team_prediction(fmt="team-card", original_id="orig1"):
+        return {
+            "results": [
+                {"name": "Alice", "name_image_base64": "aGVsbG8=",
+                 "perfect": 1290, "great": 5, "good": 0, "bad": 0,
+                 "miss": 0, "score": 3880, "song_title": "Calc.",
+                 "song_difficulty": "MASTER"},
+                {"name": "Bob", "perfect": 1120, "great": 6, "good": 0,
+                 "bad": 0, "miss": 0, "score": 3372, "song_title": "Calc.",
+                 "song_difficulty": "EXPERT"},
+                {"name": "Carol", "disconnected": True,
+                 "perfect": 0, "great": 0, "good": 0, "bad": 0, "miss": 0,
+                 "score": 0, "song_title": "Calc.",
+                 "song_difficulty": None},
             ],
-            "song_title": "曲",
+            "discord": {
+                "channel_id": "ch1", "message_id": "msg1",
+                "original_message_id": original_id,
+                "author_id": "555", "format": fmt,
+            },
         }
-        for fmt in ("team-card", "team-embed", "medley-card"):
+
+    @staticmethod
+    def team_label():
+        return {
+            "song_title": "Calc.",
+            "players": [
+                {"difficulty": "MASTER", "perfect": 1294, "great": 1,
+                 "good": 0, "bad": 0, "miss": 0},
+                {"difficulty": "EXPERT", "perfect": 1100, "great": 20,
+                 "good": 6, "bad": 0, "miss": 0},
+                {"difficulty": None, "perfect": 0, "great": 0,
+                 "good": 0, "bad": 0, "miss": 0},
+            ],
+        }
+
+    def test_team_card_label_replaces_attachment(self):
+        discord_edit.save_card_state("msg1", {
+            "type": "team", "rate_mode": "101",
+            "players": [{"name": "Alice"}, {"name": "Bob"},
+                        {"name": "Carol"}],
+            "author_id": "555", "sekai_send_button": True,
+            "image_names": ["team.png"],
+        })
+        result = discord_edit.sync_message(
+            self.team_prediction(), self.team_label(),
+            image_name="team.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["type"], "team")
+        self.assertEqual(payload["rate_mode"], "101")
+        self.assertEqual(
+            [p["song_difficulty"] for p in payload["players"]],
+            ["MASTER", "EXPERT", None])
+        self.assertEqual(payload["players"][0]["perfect"], 1294)
+        # 名前・切り抜き・切断フラグは予測から引き継ぐ
+        self.assertEqual(payload["players"][0]["name"], "Alice")
+        self.assertEqual(payload["players"][0]["name_image_base64"],
+                         "aGVsbG8=")
+        self.assertTrue(payload["players"][2]["disconnected"])
+        # 添付差し替え＋ボタン維持、状態も更新
+        self.assertIn(b'name="files[0]"', self.patch_raws[-1])
+        state = discord_edit.load_card_state("msg1")
+        self.assertEqual(state["players"][1]["perfect"], 1100)
+        self.assertEqual(state["author_id"], "555")
+        self.assertTrue(state["sekai_send_button"])
+        self.assertEqual(state["rate_mode"], "101")
+        # team ではリアクション同期しない
+        self.assertEqual(self.reaction_calls(), [])
+
+    def test_team_card_label_delete_restores_prediction(self):
+        result = discord_edit.sync_message(
+            self.team_prediction(), None, image_name="team.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["type"], "team")
+        self.assertEqual(payload["players"][0]["perfect"], 1290)
+        self.assertEqual(payload["players"][1]["song_difficulty"], "EXPERT")
+
+    def test_team_embed_label_edits_embed(self):
+        result = discord_edit.sync_message(
+            self.team_prediction(fmt="team-embed"), self.team_label(),
+            image_name="team.png")
+        self.assertEqual(result, "ok")
+        body = self.patch_bodies[-1]
+        self.assertEqual(body["content"], discord_edit.RESULT_FORMULA_CONTENT)
+        embed = body["embeds"][0]
+        self.assertEqual(embed["title"], "スコア・達成率（チーム）")
+        self.assertEqual(embed["description"], "**Calc.**")
+        # 順位はスコア順（Alice MASTER 3884 > Bob EXPERT 3340 > Carol 0）
+        self.assertEqual(embed["fields"][0]["name"], "1位 Alice")
+        self.assertIn("MASTER", embed["fields"][0]["value"])
+        self.assertIn("EXPERT", embed["fields"][1]["value"])
+        # Embed 編集では components を送らない（送信ボタンを残す）
+        self.assertNotIn("components", body)
+        self.assertNotIn("attachments", body)
+
+    def test_team_embed_label_delete_restores_prediction(self):
+        result = discord_edit.sync_message(
+            self.team_prediction(fmt="team-embed"), None,
+            image_name="team.png")
+        self.assertEqual(result, "ok")
+        embed = self.patch_bodies[-1]["embeds"][0]
+        self.assertIn("3,880", embed["fields"][0]["value"])
+
+    @staticmethod
+    def medley_prediction(fmt="medley-card"):
+        return {
+            "results": [{
+                "perfect": 900, "great": 10, "good": 0, "bad": 0,
+                "miss": 0, "score": 2720, "song_title": "曲B",
+                "song_difficulty": "EXPERT",
+            }],
+            "discord": {
+                "channel_id": "ch1", "message_id": "msg1",
+                "original_message_id": "orig1", "author_id": "555",
+                "format": fmt,
+            },
+        }
+
+    def write_medley_state(self):
+        discord_edit.save_card_state("msg1", {
+            "type": "medley", "rate_mode": "100",
+            "players": [
+                {"song_title": "曲A", "song_difficulty": "MASTER",
+                 "perfect": 1000, "great": 0, "good": 0, "bad": 0,
+                 "miss": 0},
+                {"song_title": "曲B", "song_difficulty": "EXPERT",
+                 "perfect": 900, "great": 10, "good": 0, "bad": 0,
+                 "miss": 0},
+                {"song_title": "曲C", "song_difficulty": "APPEND",
+                 "perfect": 800, "great": 5, "good": 0, "bad": 0,
+                 "miss": 0},
+            ],
+            "author_id": "555", "sekai_send_button": True,
+            "image_names": ["a.png", "b.png", "c.png"],
+        }, channel_id="ch1")
+
+    def test_medley_card_label_replaces_only_target_song(self):
+        self.write_medley_state()
+        label = {"song_title": "曲B改", "players": [
+            {"difficulty": "MASTER", "perfect": 950, "great": 2,
+             "good": 0, "bad": 0, "miss": 0}]}
+        result = discord_edit.sync_message(
+            self.medley_prediction(), label, image_name="b.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["type"], "medley")
+        self.assertEqual(
+            [p["song_title"] for p in payload["players"]],
+            ["曲A", "曲B改", "曲C"])
+        self.assertEqual(payload["players"][1]["perfect"], 950)
+        self.assertEqual(payload["players"][1]["song_difficulty"], "MASTER")
+        # 他の曲は現在の表示のまま、本文のメンションも維持
+        self.assertEqual(payload["players"][0]["perfect"], 1000)
+        raw = self.patch_raws[-1]
+        body = json.loads(
+            raw.split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0])
+        self.assertEqual(body["content"], "<@555> の 3曲メドレースコア")
+        state = discord_edit.load_card_state("msg1")
+        self.assertEqual(state["players"][1]["song_title"], "曲B改")
+        self.assertTrue(state["sekai_send_button"])
+
+    def test_medley_card_label_delete_restores_target_song(self):
+        self.write_medley_state()
+        # 曲Bだけラベル修正済みの状態から削除 → 曲Bだけ予測に戻る
+        state = discord_edit.load_card_state("msg1")
+        state["players"][1]["perfect"] = 950
+        discord_edit.save_card_state("msg1", state)
+        result = discord_edit.sync_message(
+            self.medley_prediction(), None, image_name="b.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["players"][1]["perfect"], 900)
+        self.assertEqual(payload["players"][0]["perfect"], 1000)
+
+    def test_medley_card_unknown_image_fails_with_reason(self):
+        self.write_medley_state()
+        label = {"song_title": "曲B", "players": [
+            {"difficulty": "EXPERT", "perfect": 1, "great": 0,
+             "good": 0, "bad": 0, "miss": 0}]}
+        result = discord_edit.sync_message(
+            self.medley_prediction(), label, image_name="unknown.png")
+        self.assertTrue(result.startswith("failed:"), result)
+        self.assertIn("対象曲を特定できません", result)
+
+    def test_medley_embed_built_from_sibling_images(self):
+        # card-state が無い medley-embed は同メッセージの他画像から組む
+        import tempfile as _tempfile
+        images = _tempfile.mkdtemp(prefix="medley-images-")
+        p = mock.patch.object(discord_edit, "LABELING_IMAGES_DIR", images)
+        p.start()
+        self.addCleanup(p.stop)
+        for name, title, perfect in (
+                ("a.png", "曲A", 1000), ("b.png", "曲B", 900)):
+            pred = self.medley_prediction(fmt="medley-embed")
+            pred["results"][0]["song_title"] = title
+            pred["results"][0]["perfect"] = perfect
+            with open(os.path.join(images, name + ".ocr.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(pred, fh, ensure_ascii=False)
+        label = {"song_title": "曲B改", "players": [
+            {"difficulty": "MASTER", "perfect": 950, "great": 2,
+             "good": 0, "bad": 0, "miss": 0}]}
+        result = discord_edit.sync_message(
+            self.medley_prediction(fmt="medley-embed"), label,
+            image_name="b.png")
+        self.assertEqual(result, "ok")
+        body = self.patch_bodies[-1]
+        self.assertEqual(
+            body["content"],
+            "<@555> の 2曲メドレースコア\n"
+            + discord_edit.RESULT_FORMULA_CONTENT)
+        embed = body["embeds"][0]
+        self.assertEqual(embed["title"], "2曲メドレースコア")
+        self.assertEqual(embed["fields"][0]["name"], "1曲目 曲A")
+        self.assertEqual(embed["fields"][1]["name"], "2曲目 曲B改")
+        self.assertIn("MASTER", embed["fields"][1]["value"])
+
+    def test_mini_post_edited_with_mini_token(self):
+        # 記録に bot 種別が無い過去分: 投稿者botを特定して mini で編集
+        with mock.patch.object(discord_edit, "MINI_TOKEN", "mini-token"):
+            self.bot_ids = {"test-token": "111", "mini-token": "222"}
+            self.message_author_id = "222"
+            self.patch_fail_tokens = {"test-token"}
             result = discord_edit.sync_message(
-                self.prediction(fmt=fmt, original_id=None), label
-            )
-            self.assertEqual(result, "skipped", fmt)
-        self.assertEqual(self.calls, [])
+                self.team_prediction(), self.team_label(),
+                image_name="team.png")
+        self.assertEqual(result, "ok")
+        patch_auths = [
+            auth for (method, _url), auth in zip(self.calls, self.auths)
+            if method == "PATCH"]
+        self.assertEqual(patch_auths, ["Bot mini-token"])
+
+    def test_mini_record_bot_kind_preferred(self):
+        with mock.patch.object(discord_edit, "MINI_TOKEN", "mini-token"):
+            pred = self.prediction(fmt="single-embed", original_id=None)
+            pred["discord"]["bot"] = "mini"
+            label = {
+                "players": [{"difficulty": "MASTER", "perfect": 40,
+                             "great": 1, "good": 1, "bad": 0, "miss": 0}],
+                "song_title": "曲",
+            }
+            result = discord_edit.sync_message(pred, label)
+        self.assertEqual(result, "ok")
+        patch_auths = [
+            auth for (method, _url), auth in zip(self.calls, self.auths)
+            if method == "PATCH"]
+        self.assertEqual(patch_auths, ["Bot mini-token"])
+
+    def test_edit_retries_other_token_on_403(self):
+        # 投稿者特定ができない場合も 403 で次のトークンを試す
+        with mock.patch.object(discord_edit, "MINI_TOKEN", "mini-token"):
+            self.patch_fail_tokens = {"test-token"}
+            result = discord_edit.sync_message(
+                self.team_prediction(fmt="team-embed"), self.team_label(),
+                image_name="team.png")
+        self.assertEqual(result, "ok")
+        patch_auths = [
+            auth for (method, _url), auth in zip(self.calls, self.auths)
+            if method == "PATCH"]
+        self.assertEqual(patch_auths, ["Bot test-token", "Bot mini-token"])
+
+    def test_sync_card_state_edit_team_and_medley(self):
+        # dashboard の card-state のみエントリ経路
+        self.write_medley_state()
+        status = discord_edit.sync_card_state_edit(
+            "msg1", "曲C改",
+            [{"difficulty": "MASTER", "perfect": 810, "great": 1,
+              "good": 0, "bad": 0, "miss": 0}],
+            medley_index=2)
+        self.assertEqual(status, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(
+            [p["song_title"] for p in payload["players"]],
+            ["曲A", "曲B", "曲C改"])
+        # team は全行差し替え、名前は state から引き継ぐ
+        discord_edit.save_card_state("msg2", {
+            "type": "team", "rate_mode": "100", "channel_id": "ch2",
+            "players": [{"name": "Alice", "song_title": "Calc.",
+                         "song_difficulty": "MASTER", "perfect": 1,
+                         "great": 0, "good": 0, "bad": 0, "miss": 0}],
+            "author_id": "555",
+        })
+        status = discord_edit.sync_card_state_edit(
+            "msg2", "Calc.",
+            [{"difficulty": "EXPERT", "perfect": 1100, "great": 20,
+              "good": 6, "bad": 0, "miss": 0}])
+        self.assertEqual(status, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["players"][0]["name"], "Alice")
+        self.assertEqual(payload["players"][0]["song_difficulty"], "EXPERT")
+        # state が無ければ理由付きで失敗
+        status = discord_edit.sync_card_state_edit(
+            "nope", "曲", [{"difficulty": "MASTER", "perfect": 1,
+                            "great": 0, "good": 0, "bad": 0, "miss": 0}])
+        self.assertTrue(status.startswith("failed:"), status)
 
 
 if __name__ == "__main__":

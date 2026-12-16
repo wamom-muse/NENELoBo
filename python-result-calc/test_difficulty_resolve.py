@@ -60,6 +60,16 @@ class DeriveByTotalNotesTest(unittest.TestCase):
 
 
 class ResolveDifficultiesTest(unittest.TestCase):
+    def test_multi_pentatonic_case(self):
+        # ペンタトニック実例（2388x1668 マルチ5人）: MASTER 合計1103 /
+        # EXPERT 合計733。曲名さえ取れれば判定合計から全員付く
+        total_map = {TITLE: {"EXPERT": 733, "MASTER": 1103}}
+        result = resolve_difficulties(
+            TITLE, [1103, 1103, 733, 1103, 733], total_map,
+            is_multi=True, label_difficulty="MASTER")
+        self.assertEqual(
+            result, ["MASTER", "MASTER", "EXPERT", "MASTER", "EXPERT"])
+
     def test_multi_calc_case_with_disconnected(self):
         # MASTER / EXPERT 混在＋切断（合計0）。上部ラベルは全員に
         # コピーせず、プレイヤーごとに逆引きする

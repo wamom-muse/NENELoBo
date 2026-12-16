@@ -344,6 +344,7 @@ def _entries_from_card_state(message_id, state, song_table=None):
                 "key": f"card:{message_id}:{i}",
                 "kind": "medley",
                 "image_name": image_names[i] if i < len(image_names) else None,
+                "medley_index": i,
                 "song_title": raw.get("song_title"),
                 "players": [card_player(raw)],
             }, song_table))

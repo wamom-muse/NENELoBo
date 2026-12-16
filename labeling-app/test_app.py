@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 # app import 前にデータ・マスターの場所を一時ディレクトリへ向ける
@@ -161,6 +162,35 @@ class LabelingAppTest(unittest.TestCase):
             ["MASTER", "EXPERT", None])
         for row in results:
             self.assertNotIn("song_level", row)
+
+    def test_sync_card_state_endpoint(self):
+        # dashboard の card-state のみエントリ用同期エンドポイント
+        with mock.patch.object(
+                labeling_app, "sync_card_state_edit",
+                return_value="ok") as mocked:
+            resp = self.client.post("/api/sync-card-state/12345", json={
+                "song_title": "Calc.",
+                "players": [dict(COUNTS, difficulty="MASTER")],
+                "image_name": "b.png",
+                "medley_index": 1,
+            })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(),
+                         {"ok": True, "discord_edit": "ok"})
+        mocked.assert_called_once_with(
+            "12345", "Calc.",
+            [dict(COUNTS, difficulty="MASTER")],
+            image_name="b.png", medley_index=1)
+        # 不正な難易度・message_id は 400 で理由が見える
+        resp = self.client.post("/api/sync-card-state/12345", json={
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="ULTRA")]})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("difficulty", resp.get_json()["discord_edit"])
+        resp = self.client.post("/api/sync-card-state/abc", json={
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="MASTER")]})
+        self.assertEqual(resp.status_code, 400)
 
     def test_evaluate_endpoint_coverage(self):
         self.write_image(

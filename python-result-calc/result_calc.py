@@ -24,6 +24,7 @@ from difficulty_resolve import (
     derive_difficulty_by_total_notes as _derive_difficulty_by_total_notes,
 )
 from difficulty_resolve import load_total_notes_map, resolve_difficulties
+from jacket_crop import detect_jacket_crop
 from name_extract import extract_player_name
 
 logging.basicConfig(
@@ -299,35 +300,6 @@ def _jacket_hash_refresher():
         except Exception as e:
             logging.warning(f"ジャケットハッシュ構築失敗: {e}")
         time.sleep(3600)
-
-
-def detect_jacket_crop(img, x_range=(0.0, 0.19), y_range=(0.0, 0.20), mask_fn=None):
-    """ジャケットの枠を検出し、内側の画像を返す。
-
-    既定は標準リザルト画面の左上ピンク枠。対戦画面では上部中央の
-    マゼンタ枠を x_range / mask_fn で指定して使う。
-    """
-    h, w = img.shape[:2]
-    x_off, y_off = int(w * x_range[0]), int(h * y_range[0])
-    region = img[y_off : int(h * y_range[1]), x_off : int(w * x_range[1])]
-    b = region[:, :, 0].astype(int)
-    g = region[:, :, 1].astype(int)
-    r = region[:, :, 2].astype(int)
-    if mask_fn is None:
-        mask = (r > 200) & (g > 70) & (g < 180) & (b > 170)
-    else:
-        mask = mask_fn(r, g, b)
-    ys, xs = np.nonzero(mask)
-    if len(xs) < 100:
-        return None
-    x0, x1 = int(xs.min()) + x_off, int(xs.max()) + x_off
-    y0, y1 = int(ys.min()) + y_off, int(ys.max()) + y_off
-    bw, bh = x1 - x0 + 1, y1 - y0 + 1
-    if bw < 40 or bh < 40 or not (0.75 <= bw / bh <= 1.33):
-        return None
-    pad_x = int(bw * 0.06)
-    pad_y = int(bh * 0.06)
-    return img[y0 + pad_y : y1 + 1 - pad_y, x0 + pad_x : x1 + 1 - pad_x]
 
 
 def match_song_by_jacket(img, crop=None):

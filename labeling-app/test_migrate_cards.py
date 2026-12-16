@@ -61,7 +61,7 @@ class MigrateCardsTest(unittest.TestCase):
             self.addCleanup(p.stop)
         for target, fn in [
             ("render_card_png", self.fake_render),
-            ("edit_message_card", self.fake_edit),
+            ("_edit_message_card", self.fake_edit),
             ("sync_reactions", lambda *a: (True, "ok")),
         ]:
             p = mock.patch.object(discord_edit, target, fn)
@@ -74,11 +74,11 @@ class MigrateCardsTest(unittest.TestCase):
         return b"\x89PNG-fake"
 
     def fake_edit(self, channel_id, message_id, png, rate_mode, content="",
-                  components=None, token=None):
+                  components=None, token=None, tokens=None):
         self.edit_calls.append((channel_id, message_id, rate_mode))
         if message_id in self.fail_messages:
-            return False, "HTTP 404: Unknown Message"
-        return True, "ok"
+            return False, "HTTP 404: Unknown Message", token
+        return True, "ok", token
 
     def write(self, name, pred, lbl=None):
         (self.dir / (name + ".ocr.json")).write_text(
