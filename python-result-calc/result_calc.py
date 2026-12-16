@@ -31,6 +31,7 @@ from count_correction import (
 from difficulty_resolve import load_total_notes_map, resolve_difficulties
 from jacket_crop import detect_jacket_crop
 from name_extract import extract_player_name
+from priority_queue import PriorityGate, QueueFull, QueueTimeout
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,6 +39,37 @@ logging.basicConfig(
 )
 
 app = Flask(__name__)
+
+
+def _int_env(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# OCR の優先キュー。bot コンテナ由来を優先し、bot-mini / API 経由は
+# 後回しにする（priority_queue.py 参照）。同時実行数は既定2
+# （gunicorn 本番は workers=1 / threads=4 で、従来は最大4並列だったが
+# OCR は CPU・メモリを食うため少し絞る。環境変数で調整可）。
+OCR_GATE = PriorityGate(
+    max_concurrent=_int_env("OCR_MAX_CONCURRENT", 2),
+    max_waiting=_int_env("OCR_QUEUE_MAX", 20),
+    aging_seconds=_int_env("OCR_AGING_SECONDS", 60),
+    wait_timeout_seconds=_int_env("OCR_QUEUE_WAIT_SECONDS", 110),
+)
+
+
+def _ocr_priority():
+    """呼び出し元ヘッダから優先度を決める。bot 由来だけ高優先。
+
+    ヘッダは自己申告なので、/ocr を外部公開すると誰でも bot を
+    名乗れてしまう。内部ネットワーク（botnet）前提の仕組みであり、
+    /ocr をインターネットへ直接公開しないこと。
+    """
+    source = request.headers.get("X-Nenelobo-Source", "").strip().lower()
+    return "high" if source == "bot" else "low"
+
 for _ in range(3):
     try:
         reader = easyocr.Reader(["en"], gpu=False)
@@ -913,6 +945,12 @@ def get_jp_en_reader():
     return _reader_jp_en
 
 
+@app.route("/healthz", methods=["GET"])
+def healthz():
+    """疎通確認用。bot-mini の /ping がキューの待ち件数も含めて表示する。"""
+    return jsonify({"status": "ok", "queue": OCR_GATE.stats()})
+
+
 @app.route("/ocr", methods=["POST"])
 def ocr_endpoint():
     if "image" not in request.files:
@@ -954,6 +992,21 @@ def ocr_endpoint():
     # debug フラグはクエリ引数またはフォームから受け取れる（例: ?debug=1）
     debug_param = request.args.get("debug", request.form.get("debug", "0"))
     debug = str(debug_param).lower() in ("1")
+    # ここから先が重い処理。優先キューを通して同時実行数を絞る。
+    # 検証（MIME・サイズ・デコード）はキューに入る前に済ませてある。
+    try:
+        with OCR_GATE.acquire(_ocr_priority()):
+            return _ocr_process(img, debug)
+    except (QueueFull, QueueTimeout):
+        return jsonify({
+            "error": "busy",
+            "message": "OCRが混雑しています。しばらくしてから再度お試しください。",
+            "queue": OCR_GATE.stats(),
+        }), 503
+
+
+def _ocr_process(img, debug):
+    """OCR 本体。優先キューの実行枠の中で呼ばれる。"""
     # 対戦リザルト画面（WIN/LOSE ヘッダー）は専用経路で処理する。
     # 標準経路に流すと相手側の数値を投稿者のものとして返してしまう。
     if is_versus_screen(img):
