@@ -129,3 +129,70 @@ docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_card
 `--channel <チャンネルID>`（複数可）か環境変数 `OLD_CARD_CHANNEL_IDS`
 （カンマ区切り）で追加する。履歴取得は `--max-pages`（既定3ページ＝
 チャンネルごと最大300件）で調整できる。
+
+## bot-mini の外部公開
+
+bot-mini は外部サーバーへ招待して使ってもらう想定の軽量版。
+入口は4つ: DMへの画像送信、メンション＋画像、`/calc`（添付）、
+メッセージのコンテキストメニュー「リザルトを計算」。
+サーバー管理者は `/watch set` で、投稿画像をすべて自動計算する
+チャンネルを1サーバー1つ設定できる（解除 `/watch remove`、確認 `/watch status`）。
+
+### 開発者ポータルの設定（手作業）
+
+コード側は対応済みだが、以下は Discord 開発者ポータルでの設定が要る。
+
+1. mini のアプリケーション → **Installation** タブで、
+   **Guild Install** と **User Install** の両方を有効にする。
+   User Install を有効にすると、mini が入っていないサーバーや DM でも
+   `/calc`・「リザルトを計算」・`/help` 等がユーザーインストール経由で使える。
+   既定のインストール設定（Default Install Settings）では
+   Guild Install に `bot` と `applications.commands` スコープ、
+   Bot の権限は「メッセージを送信」「埋め込みリンク」「ファイルを添付」
+   「メッセージ履歴を読む」程度で足りる（管理権限は不要）。
+2. **Bot** タブで **Message Content Intent** が有効なことを確認する
+   （メンション判定・DM・watch チャンネルの画像検知に必要。従来通り）。
+   サーバー数が増えて Privileged Intent の審査対象（100サーバー）になる場合は
+   別途申請が要る。
+3. 招待リンクは Installation タブの Install Link を使う。
+
+### 自動退出とレート制限
+
+- watch 設定は共有データボリュームの `mini-watch-channels.json` に
+  guild_id / channel_id / last_ocr_at の3項目だけ保存する。
+- 最後に OCR してから `MINI_AUTO_LEAVE_DAYS`（既定7日）経つと、
+  1日前に watch チャンネルへ予告してから自動退出し、設定も削除する。
+  自分のサーバーなど退出させたくないギルドは
+  `MINI_LEAVE_EXEMPT_GUILD_IDS`（カンマ区切り）に入れること。
+- watch 未設定のまま放置されたサーバーからの退出は既定ではしない。
+  有効にする場合は `MINI_AUTO_LEAVE_UNCONFIGURED_DAYS` に日数を入れる
+  （メンション運用だけの自分のサーバーがある場合は免除リスト必須）。
+- レート制限はユーザー単位 `MINI_RATE_LIMIT_PER_MINUTE`（既定6/分）、
+  watch チャンネルはギルド単位でも `MINI_WATCH_RATE_LIMIT_PER_MINUTE`
+  （既定12/分）。
+
+### OCR 優先キュー
+
+python-result-calc の `/ocr` は同時実行数を絞り（`OCR_MAX_CONCURRENT`、
+既定2）、bot 本体由来（`X-Nenelobo-Source: bot`）を優先して
+bot-mini / labeling-app リプレイ等を後回しにする。低優先も
+`OCR_AGING_SECONDS`（既定60秒）待てば昇格するので飢餓にはならない。
+待ち行列（`OCR_QUEUE_MAX`、既定20）や待ち時間
+（`OCR_QUEUE_WAIT_SECONDS`、既定110秒）を超えたら 503 を返し、
+bot / bot-mini は「混雑中」と表示する。キューの状態は
+`/healthz` と bot-mini の `/ping` で見える。
+
+注意: 優先度ヘッダは自己申告なので、`/ocr` をインターネットへ
+直接公開すると誰でも bot 本体を名乗れてしまう。内部ネットワーク
+前提の仕組みとして扱い、公開する場合は手前でヘッダを落とすか
+認証を挟むこと。
+
+### 反映
+
+```bash
+cd ~/NENELoBo-live
+bash ./update.sh bot bot-mini python-result-calc labeling-app
+```
+
+（CI のビルド完了を待ってから。コマンド一覧は bot-mini 起動時に
+グローバル登録を上書きするので、旧 `report` はその時点で消える。）
