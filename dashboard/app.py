@@ -20,6 +20,8 @@ import json
 import os
 import secrets
 import shutil
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -50,6 +52,53 @@ def _env_bool(name, default=False):
     if raw is None:
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+class OneTimeRevealStore:
+    """発行直後のAPIキー平文を一度だけ表示するための短命ストア。
+
+    POSTで直接ページを返すと再読み込みでPOSTが再送され、キーが
+    繰り返し発行されてしまう。PRG（POST→リダイレクト→GET）にし、
+    平文はセッションcookieではなくこのサーバー側ストアに置いて、
+    リダイレクト先のGETで消費（即削除）する。
+
+    dashboardはgunicornワーカー1固定（Dockerfile参照）なので
+    プロセス内ストアで足りる。ワーカーを増やす場合は共有ストアが要る。
+    """
+
+    def __init__(self, ttl_seconds=120, clock=time.monotonic):
+        self.ttl_seconds = ttl_seconds
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._items = {}  # reveal_id -> (user_id, plaintext, expires_at)
+
+    def _purge_locked(self, now):
+        expired = [rid for rid, (_uid, _pt, exp) in self._items.items()
+                   if exp <= now]
+        for rid in expired:
+            del self._items[rid]
+
+    def put(self, user_id, plaintext):
+        reveal_id = secrets.token_urlsafe(32)
+        now = self.clock()
+        with self._lock:
+            self._purge_locked(now)
+            self._items[reveal_id] = (
+                str(user_id), plaintext, now + self.ttl_seconds)
+        return reveal_id
+
+    def pop(self, reveal_id, user_id):
+        """所有者が一致し期限内なら平文を返して即削除する。"""
+        if not reveal_id:
+            return None
+        now = self.clock()
+        with self._lock:
+            self._purge_locked(now)
+            item = self._items.get(reveal_id)
+            if item is None or item[0] != str(user_id):
+                return None
+            del self._items[reveal_id]
+            return item[1]
 
 
 # bot / bot-mini との内部API用シークレットの導出ラベル（bot/sekai-send.js と共通）
@@ -98,6 +147,9 @@ def create_app(config=None):
         # なり内部Botが止まるため、UIで警告するために見る
         "operator_key_set": bool(
             os.environ.get("OCR_API_KEY", "").strip()),
+        # 発行直後の平文表示の有効期限（秒）。リダイレクト直後に
+        # 消費される想定なので短くてよい
+        "api_key_reveal_ttl_seconds": 120,
         "labeling_app_url": os.environ.get(
             "LABELING_APP_URL", "http://labeling-app:53750"),
         "public_url": os.environ.get(
@@ -137,6 +189,9 @@ def create_app(config=None):
     app.config["STORE"] = store
     api_key_store = api_keys_mod.ApiKeyStore(cfg["api_keys_path"])
     app.config["API_KEY_STORE"] = api_key_store
+    reveal_store = OneTimeRevealStore(
+        ttl_seconds=cfg["api_key_reveal_ttl_seconds"])
+    app.config["API_KEY_REVEAL_STORE"] = reveal_store
     if not store.cipher.available:
         app.logger.warning(
             "DASHBOARD_TOKEN_ENCRYPTION_KEY 未設定/不正のため、"
@@ -501,7 +556,7 @@ def create_app(config=None):
     # ---- 画面 ----
     def render_index(user, new_api_key=None):
         titles, _table = song_data()
-        return render_template_string(
+        html = render_template_string(
             INDEX_HTML,
             user=user,
             flashes=pop_flashes(),
@@ -517,6 +572,12 @@ def create_app(config=None):
             new_api_key=new_api_key,
             operator_key_set=cfg["operator_key_set"],
         )
+        response = app.response_class(html)
+        if new_api_key:
+            # 平文を含むページをブラウザ／中間キャッシュに残さない
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+        return response
 
     @app.route("/")
     def index():
@@ -527,7 +588,11 @@ def create_app(config=None):
                 oauth_ready=bool(cfg["discord_client_id"]
                                  and cfg["discord_client_secret"]),
                 dev_login=cfg["dev_login"], csrf=csrf_token())
-        return render_index(user)
+        # 発行直後のリダイレクト先でのみ平文を一度だけ消費して表示。
+        # 再読み込みでは消費済みなので平文は出ず、再発行もされない
+        new_api_key = reveal_store.pop(
+            request.args.get("issued", ""), user["id"])
+        return render_index(user, new_api_key=new_api_key)
 
     @app.route("/api-keys", methods=["POST"])
     def issue_api_key():
@@ -539,10 +604,13 @@ def create_app(config=None):
         except api_keys_mod.ApiKeyLimitExceeded as exc:
             flash(str(exc), "error")
             return redirect(url_for("index"))
-        # 平文はこのレスポンスで一度だけ表示する。セッションや
-        # リダイレクト先には載せない（cookieに平文を残さないため）。
+        # PRG: 直接ページを返すと再読み込みでPOSTが再送され
+        # キーが繰り返し発行されるため、必ずリダイレクトする。
+        # 平文はcookieに載せず、短命の一度きりストア経由で
+        # リダイレクト先のGETで一度だけ表示する。
+        reveal_id = reveal_store.put(user["id"], plaintext)
         flash("APIキーを発行しました。この画面を離れると再表示できません。")
-        return render_index(user, new_api_key=plaintext)
+        return redirect(url_for("index", issued=reveal_id), code=303)
 
     @app.route("/api-keys/<key_id>/delete", methods=["POST"])
     def delete_api_key(key_id):
