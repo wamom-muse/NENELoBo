@@ -1,4 +1,4 @@
-FROM python:3.9-slim
+FROM python:3.15-slim
 
 # 1. OSパッケージのインストール (tesseract-ocrと依存ライブラリ)
 # tesseract-ocr 本体と、実行に必要な依存ライブラリをインストールします。
@@ -44,9 +44,9 @@ COPY requirements.txt .
 # pytorch の index から探しに行き、typing-extensions のホイール不整合から
 # sdist ビルドに落ちて flit_core が見つからず失敗する（2026-12-10 の CI 失敗）。
 # +cpu 版は pytorch の index にしか無いので、通常依存は PyPI から引かれる。
-RUN pip install --no-cache-dir numpy==1.26.4 && \
+RUN pip install --no-cache-dir numpy==2.5.5 && \
     pip install --no-cache-dir \
-        torch==2.1.2+cpu torchvision==0.16.2+cpu \
+        torch==2.15.0+cpu torchvision==0.29.2+cpu \
         --extra-index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r requirements.txt
 
