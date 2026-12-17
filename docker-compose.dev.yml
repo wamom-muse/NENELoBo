@@ -22,6 +22,12 @@ services:
       # ユーザーAPIキー（ダッシュボード発行）のレート制限。既定 15秒/200回
       - OCR_USER_KEY_MIN_INTERVAL_SECONDS=${OCR_USER_KEY_MIN_INTERVAL_SECONDS:-}
       - OCR_USER_KEY_DAILY_LIMIT=${OCR_USER_KEY_DAILY_LIMIT:-}
+      # 同時実行数の自動調整（初期2、範囲1〜3。docs/api.md）
+      - OCR_ADAPTIVE_CONCURRENCY=${OCR_ADAPTIVE_CONCURRENCY:-}
+      - OCR_MIN_CONCURRENT=${OCR_MIN_CONCURRENT:-}
+      - OCR_INITIAL_CONCURRENT=${OCR_INITIAL_CONCURRENT:-}
+      - OCR_MAX_CONCURRENT=${OCR_MAX_CONCURRENT:-}
+      - OCR_MEM_AVAILABLE_MIN_MB=${OCR_MEM_AVAILABLE_MIN_MB:-}
     volumes:
       - ./data:/app/data
       - ./assets:/app/assets
