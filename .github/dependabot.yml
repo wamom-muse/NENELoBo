@@ -9,3 +9,30 @@ updates:
       actions:
         patterns:
           - "*"
+  # Pythonサービスの依存とベースイメージの追随（週1回、サービスごとにまとめて1PR）
+  # requirements.txt の下限指定や Dockerfile の FROM タグが対象。
+  # torch/numpy の固定ピンは Dockerfile 内にあるため Dependabot では追随できない。
+  - package-ecosystem: pip
+    directories:
+      - /python-result-calc
+      - /song-pronu
+      - /dashboard
+      - /labeling-app
+    schedule:
+      interval: weekly
+    groups:
+      python-deps:
+        patterns:
+          - "*"
+  - package-ecosystem: docker
+    directories:
+      - /python-result-calc
+      - /song-pronu
+      - /dashboard
+      - /labeling-app
+    schedule:
+      interval: weekly
+    groups:
+      python-base:
+        patterns:
+          - "*"
