@@ -3,6 +3,8 @@ services:
     image: ghcr.io/wamom-question/nenelobo/bot:latest
     volumes:
       - /mnt/hdd1/services/nenelobo-data:/app/data
+      # /songpick 用の楽曲マスターデータとジャケット（読み取り専用）
+      - /mnt/hdd1/services/nenelobo-assets:/app/assets:ro
     env_file: .env
     depends_on:
       - python-result-calc
