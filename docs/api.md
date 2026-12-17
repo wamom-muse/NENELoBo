@@ -88,7 +88,7 @@
 |---|---|---|
 | アップロードサイズ | 10MB | `OCR_MAX_UPLOAD_MB` |
 | デコード後ピクセル数 | 40,000,000 | `OCR_MAX_PIXELS` |
-| OCR 同時実行数 | 2 | `OCR_MAX_CONCURRENT` |
+| OCR 同時実行数 | 初期2・自動調整1〜3 | 下記参照 |
 | OCR 待ち行列 | 20 | `OCR_QUEUE_MAX` |
 | 低優先の昇格待ち | 60秒 | `OCR_AGING_SECONDS` |
 | キュー待ち上限 | 110秒 | `OCR_QUEUE_WAIT_SECONDS` |
@@ -97,6 +97,16 @@
 - 待ち行列が満杯なら `429`（`code: "queue_full"`、Retry-After 付き）、
   待ち時間超過なら `503`（`code: "queue_timeout"`）。どちらも
   `{"error": "busy", "message": "...", "queue": {...}}` 形式。
+- 同時実行数は処理時間を見て自動調整される（初期2、範囲1〜3）。
+  人数で正規化した処理時間が単独実行時の基準より大きく伸びたら
+  上限を下げ、余裕が続いて待ち行列があるときだけ上げる。
+  メモリ空きが閾値を下回ると最小値に強制される。現在の上限と
+  直近処理時間は `GET /healthz` の `queue` で確認できる。
+  調整用環境変数: `OCR_ADAPTIVE_CONCURRENCY`（0で固定動作。
+  その場合の同時数は `OCR_MAX_CONCURRENT` になる）、
+  `OCR_MIN_CONCURRENT`（既定1）、`OCR_INITIAL_CONCURRENT`（既定2）、
+  `OCR_MAX_CONCURRENT`（自動調整の上限、既定3）、
+  `OCR_MEM_AVAILABLE_MIN_MB`（既定2048）。
 - 優先度: 運用者キーで認証され、かつ `X-Nenelobo-Source: bot` の
   リクエストだけを優先し、それ以外（bot-mini / labeling-app /
   ユーザーキー / 匿名）は後回し。ユーザーキーと匿名はヘッダーを
@@ -212,9 +222,23 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 {
   "status": "ok",
   "api_version": "1",
-  "queue": {"running": 0, "waiting_high": 0, "waiting_low": 0}
+  "queue": {
+    "running": 0, "waiting_high": 0, "waiting_low": 0,
+    "max_concurrent": 2, "max_waiting": 20,
+    "adaptive": {
+      "enabled": true, "limit": 2, "effective_limit": 2,
+      "min_concurrent": 1, "limit_max": 3,
+      "baseline_seconds": 7.1, "recent_seconds": 9.8,
+      "stretch": 1.38, "memory_forced": false,
+      "mem_available_mb": 22000, "completed_total": 123
+    }
+  }
 }
 ```
+
+`queue.max_concurrent` は現在の同時実行上限（自動調整で変動）。
+`queue.adaptive` に調整状態（基準・直近の正規化処理時間、その比
+`stretch`、メモリ強制の有無）が出る。
 
 ## エラー形式
 
@@ -239,6 +263,12 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 
 ## 変更履歴（直近の破壊的変更を含む）
 
+- 2026-12-17（同時実行数の自動調整）:
+  - OCR 同時実行数が固定2から自動調整（初期2、範囲1〜3）に変更。
+    `GET /healthz` の `queue` に `adaptive` 状態を追加（追加のみ）。
+    `OCR_MAX_CONCURRENT` の意味が「固定値」から「自動調整の上限
+    （既定3）」に変わった。従来の固定2に戻す場合は
+    `OCR_ADAPTIVE_CONCURRENCY=0` と `OCR_MAX_CONCURRENT=2` を設定
 - 2026-12-17（api_version "1" として明文化）:
   - レスポンスに `api_version` を追加（追加のみ、互換あり）
   - 任意の APIキー認証（`OCR_API_KEY`）を追加
