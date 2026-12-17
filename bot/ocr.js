@@ -21,6 +21,7 @@ import {
   fetchSekaiRegistered,
   handleSekaiSendInteraction,
 } from './sekai-send.js';
+import { classifyOCRResults, skippedImagesNote } from './result-classification.js';
 
 /**
  * =============================================================
@@ -31,11 +32,11 @@ import {
  * 
  * 処理フロー:
  *  1. 全画像をPromise.allで並列OCR処理
- *  2. 結果を集約（成功・エラー分離）
- *  3. 総プレイヤー数で表示形式を動的に切り替え
- *     - 1人: 画像カード（スコア・達成率）+ スコア絵文字リアクション
- *     - 複数人: 画像カード（チーム、順位順。リアクション不要）
- *     - メドレー: 画像カード（合計 + 曲別）
+ *  2. 画像ごとの結果で表示形式を判定（result-classification.js）
+ *     - 1人結果1枚: 画像カード（スコア・達成率）+ スコア絵文字リアクション
+ *     - 1人結果2枚以上: メドレー画像カード（合計 + 曲別）
+ *     - 複数人結果を含む: チーム画像カード（順位順。リアクション不要）
+ *     リザルトでない画像が混ざっても有効分だけで判定する
  *     描画に失敗したときは従来の Embed 表示にフォールバックする
  * =============================================================
  */
@@ -243,48 +244,23 @@ async function processMultipleOCR(attachmentUrls, options = {}) {
 }
 
 /**
- * 全OCR結果を集約して、プレイヤー情報を統合
- * 戻り値: { allPlayers: [{ imageIndex, playerIndex, ...playerData }], errors: [...] }
- */
-function aggregateOCRResults(ocrResults) {
-  const allPlayers = [];
-  const errors = [];
-
-  ocrResults.forEach((result, imageIndex) => {
-    if (!result || !result.results) {
-      errors.push({ imageIndex, type: 'no_results', message: 'APIレスポンスが無効です' });
-      return;
-    }
-
-    result.results.forEach((player, playerIndex) => {
-      if (player.error) {
-        errors.push({ imageIndex, playerIndex, type: 'player_error', message: player.error });
-      } else {
-        allPlayers.push({ imageIndex, playerIndex, ...player });
-      }
-    });
-  });
-
-  return { allPlayers, errors };
-}
-
-/**
  * 1人リザルト用の画像カードと絵文字リアクション。
  * 描画に失敗したら従来の Embed 表示にフォールバックする。
  * 戻り値は { replyMsg, format }（.ocr.json 記録用。画像は single-card、
  * Embed フォールバック時は single-embed で labeling-app 同期対象になる）。
  */
-async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null, attachmentUrl = null) {
+async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null, attachmentUrl = null, note = '') {
   const card = await fetchResultCard(OCR_API_URL, 'single', [player]);
   // SEKAI rec トークン登録済みの投稿者にだけ送信ボタンを付ける
   const registered = await fetchSekaiRegistered(message.author.id);
   const replyMsg = card
     ? await message.reply({
+        ...(note ? { content: note } : {}),
         files: [card],
         components: resultComponents('100', { sendButton: registered }),
       })
     : await message.reply({
-        content: RESULT_FORMULA_CONTENT,
+        content: note ? `${note}\n${RESULT_FORMULA_CONTENT}` : RESULT_FORMULA_CONTENT,
         embeds: [buildSingleResultEmbed(player)],
         components: registered ? sekaiSendButtonRow() : [],
       });
@@ -328,11 +304,12 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
  * 複数人（チーム）リザルト用の画像カード。順位付けは描画側
  * （card_render.py、result-embed.js と同じロジック）。
  */
-async function sendMultiPlayerResponse(message, players, attachmentUrls = []) {
+async function sendMultiPlayerResponse(message, players, attachmentUrls = [], note = '') {
   const card = await fetchResultCard(OCR_API_URL, 'team', players);
   const registered = await fetchSekaiRegistered(message.author.id);
   if (card) {
     const replyMsg = await message.reply({
+      ...(note ? { content: note } : {}),
       files: [card],
       components: resultComponents('100', { sendButton: registered }),
     });
@@ -346,7 +323,7 @@ async function sendMultiPlayerResponse(message, players, attachmentUrls = []) {
     return { replyMsg, format: 'team-card' };
   }
   const replyMsg = await message.reply({
-    content: RESULT_FORMULA_CONTENT,
+    content: note ? `${note}\n${RESULT_FORMULA_CONTENT}` : RESULT_FORMULA_CONTENT,
     embeds: [buildTeamResultEmbed(players)],
     components: registered ? sekaiSendButtonRow() : [],
   });
@@ -397,32 +374,26 @@ async function sendDebugImages(message, ocrResult) {
 }
 
 /**
- * ocrAlwaysChannel用：メドレー計算（複数枚・全て1人リザルト）
+ * メドレー計算（1人リザルト複数枚）。
  *
  * 合計スコア・合計達成率（総ノーツ加重）と曲別の画像カードを返す。
  * 投稿者へのメンションは画像内では通知にならないため本文に置く。
+ * players は画像順の1人結果、attachmentUrls は対応する有効画像のみ。
  */
-async function handleMedleyCalculation(message, allPlayers, ocrResults, attachmentUrls = []) {
-  // 各画像ごとにプレイヤー情報を整理
-  const playersByImage = [];
-  for (let i = 0; i < ocrResults.length; i++) {
-    const result = ocrResults[i];
-    if (result && result.results && result.results.length > 0) {
-      playersByImage.push(result.results[0]); // メドレーは各画像1人のみ
-    }
-  }
-
-  const card = await fetchResultCard(OCR_API_URL, 'medley', playersByImage);
+async function handleMedleyCalculation(message, players, attachmentUrls = [], note = '') {
+  const card = await fetchResultCard(OCR_API_URL, 'medley', players);
   const registered = await fetchSekaiRegistered(message.author.id);
+  const heading = `<@${message.author.id}> の ${players.length}曲メドレースコア`
+    + (note ? `\n${note}` : '');
   if (card) {
     const replyMsg = await message.reply({
-      content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア`,
+      content: heading,
       files: [card],
       components: resultComponents('100', { sendButton: registered }),
     });
     await saveCardState(
       replyMsg.id,
-      buildCardPayload('medley', playersByImage),
+      buildCardPayload('medley', players),
       replyMsg.channel.id,
       { ...discordMeta(message, savedImageNames(attachmentUrls)),
         sekai_send_button: registered },
@@ -430,39 +401,37 @@ async function handleMedleyCalculation(message, allPlayers, ocrResults, attachme
     return { replyMsg, format: 'medley-card' };
   }
   const replyMsg = await message.reply({
-    content: `<@${message.author.id}> の ${playersByImage.length}曲メドレースコア\n${RESULT_FORMULA_CONTENT}`,
-    embeds: [buildMedleyResultEmbed(playersByImage)],
+    content: `${heading}\n${RESULT_FORMULA_CONTENT}`,
+    embeds: [buildMedleyResultEmbed(players)],
     components: registered ? sekaiSendButtonRow() : [],
   });
   return { replyMsg, format: 'medley-embed' };
 }
 
 /**
- * 統合OCR処理ハンドラ（メンション + ocrAlwaysChannel両対応）
+ * 統合OCR処理ハンドラ（メンション + ocrAlwaysChannel両対応）。
+ * 表示形式は経路によらず classifyOCRResults で判定する:
+ * 1人結果2枚以上ならメドレー、複数人結果を含めばチーム、
+ * リザルトでない画像が混ざっても有効分だけで判定する。
  */
 async function handleOCRProcessing(message, imageAttachments, options = {}) {
-  const { isDebug = false, isMedley = false } = options;
+  const { isDebug = false } = options;
 
   if (imageAttachments.length === 0) return;
 
   try {
-    // ステップ1: 全画像を並列OCR処理
     const ocrResults = await processMultipleOCR(
       imageAttachments.map(att => att.url),
       { isDebug }
     );
 
-    // ステップ2: 結果を集約
-    const { allPlayers, errors } = aggregateOCRResults(ocrResults);
-
-    // エラーログ
-    if (errors.length > 0 && !isMedley) {
+    const { kind, players, validImageIndexes, skippedCount, errors } =
+      classifyOCRResults(ocrResults);
+    if (errors.length > 0) {
       console.warn('OCR処理中のエラー:', errors);
     }
 
-    // ステップ3: プレイヤー数に応じた処理分岐
-    if (allPlayers.length === 0) {
-      // 全て失敗
+    if (kind === 'failed') {
       await message.react('<:ocr_error_api:1389800393332101311>');
       const failText = ocrResults.some(r => r && r.busy)
         ? 'いまOCRが混雑しています。少し待ってからもう一度送ってください。'
@@ -477,22 +446,25 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
       return;
     }
 
-    const attachmentUrls = imageAttachments.map(att => att.url);
-    if (isMedley) {
-      // メドレー計算用（複数枚・全て1人）
-      const { replyMsg, format } = await handleMedleyCalculation(message, allPlayers, ocrResults, attachmentUrls);
-      for (const att of imageAttachments) {
+    // 返信の紐付け・カード状態の image_names は有効画像だけにする
+    // （除いた画像を混ぜると labeling-app の曲順対応がずれるため）
+    const validAttachments = validImageIndexes.map(i => imageAttachments[i]);
+    const validUrls = validAttachments.map(att => att.url);
+    const note = skippedImagesNote(skippedCount);
+
+    if (kind === 'medley') {
+      const { replyMsg, format } = await handleMedleyCalculation(message, players, validUrls, note);
+      for (const att of validAttachments) {
         await recordDiscordReply(att.url, replyMsg, message, format);
       }
-    } else if (allPlayers.length === 1) {
-      // 1人のみ
-      const att = imageAttachments[allPlayers[0].imageIndex];
-      const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], isDebug, ocrResults[allPlayers[0].imageIndex], att?.url);
+    } else if (kind === 'single') {
+      const att = imageAttachments[players[0].imageIndex];
+      const { replyMsg, format } = await sendSinglePlayerResponse(
+        message, players[0], isDebug, ocrResults[players[0].imageIndex], att?.url, note);
       if (att) await recordDiscordReply(att.url, replyMsg, message, format);
     } else {
-      // 複数人
-      const { replyMsg, format } = await sendMultiPlayerResponse(message, allPlayers, attachmentUrls);
-      for (const att of imageAttachments) {
+      const { replyMsg, format } = await sendMultiPlayerResponse(message, players, validUrls, note);
+      for (const att of validAttachments) {
         await recordDiscordReply(att.url, replyMsg, message, format);
       }
     }
@@ -504,17 +476,23 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
   }
 }
 
+function imageAttachmentsOf(message) {
+  return [...message.attachments.values()].filter(
+    att => att.contentType && att.contentType.startsWith('image')
+  );
+}
+
 /**
- * メンション + 画像の処理
+ * メンション + 画像の処理。
+ * ocrAlwaysChannel 内の投稿は自動処理側で受けるので二重に処理しない。
  */
 export function registerMentionOCRHandler(client) {
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
+  if (ocrAlwaysChannelIds.includes(message.channel.id)) return;
   if (message.mentions.has(client.user, { ignoreEveryone: true }) && message.attachments.size > 0) {
     const isDebug = message.content.toLowerCase().includes('debug');
-    const imageAttachments = [...message.attachments.values()].filter(
-      att => att.contentType && att.contentType.startsWith('image')
-    );
+    const imageAttachments = imageAttachmentsOf(message);
 
     if (imageAttachments.length > 0) {
       await handleOCRProcessing(message, imageAttachments, { isDebug });
@@ -524,75 +502,16 @@ client.on('messageCreate', async (message) => {
 }
 
 /**
- * ocrAlwaysChannel の処理（メドレー計算含む）
+ * ocrAlwaysChannel の処理（メドレー判定含む、メンション経路と共通）
  */
 export function registerOCRAlwaysHandler(client) {
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
   if (ocrAlwaysChannelIds.includes(message.channel.id) && message.attachments.size > 0) {
-    const imageAttachments = [...message.attachments.values()].filter(
-      att => att.contentType && att.contentType.startsWith('image')
-    );
-
+    const imageAttachments = imageAttachmentsOf(message);
     if (imageAttachments.length === 0) return;
-
-    try {
-      // 全てのOCR処理を実行
-      const ocrResults = await processMultipleOCR(
-        imageAttachments.map(att => att.url),
-        { isDebug: false }
-      );
-
-      // メドレー判定：複数枚かつ各画像が「ちょうど1人」のリザルトか
-      const isMedley = 
-        imageAttachments.length >= 2 &&
-        ocrResults.every(result => 
-          result && result.results && result.results.length === 1 && !result.results[0].error
-        );
-
-      const attachmentUrls = imageAttachments.map(att => att.url);
-      if (isMedley) {
-        // メドレー計算用
-        const { replyMsg, format } = await handleMedleyCalculation(message, null, ocrResults, attachmentUrls);
-        for (const att of imageAttachments) {
-          await recordDiscordReply(att.url, replyMsg, message, format);
-        }
-      } else {
-        // 通常のOCR処理（複数人リザルトやエラーが含まれている）
-        const { allPlayers } = aggregateOCRResults(ocrResults);
-        
-        if (allPlayers.length === 0) {
-          await message.react('<:ocr_error_api:1389800393332101311>');
-          const failText = ocrResults.some(r => r && r.busy)
-            ? 'いまOCRが混雑しています。少し待ってからもう一度送ってください。'
-            : `<@${mentionDeveloper}> OCR処理に失敗しました。`;
-          const failMsg = await message.channel.send(failText);
-          // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
-          if (imageAttachments.length === 1) {
-            await recordDiscordFailure(imageAttachments[0].url, failMsg, failText, message);
-          }
-          return; 
-        }
-
-        if (allPlayers.length === 1) {
-          // 1人のみ
-          const att = imageAttachments[allPlayers[0].imageIndex];
-          const { replyMsg, format } = await sendSinglePlayerResponse(message, allPlayers[0], false, ocrResults[allPlayers[0].imageIndex], att?.url);
-          if (att) await recordDiscordReply(att.url, replyMsg, message, format);
-        } else {
-          // 複数人
-          const { replyMsg, format } = await sendMultiPlayerResponse(message, allPlayers, attachmentUrls);
-          for (const att of imageAttachments) {
-            await recordDiscordReply(att.url, replyMsg, message, format);
-          }
-        }
-      }
-
-    } catch (err) {
-      await message.reply('OCRが起動していない可能性があります。しばらくしてから再度お試しください。');
-      await message.channel.send(`<@${mentionDeveloper}>`);
-      console.error(err);
-    }
+    const isDebug = message.content.toLowerCase().includes('debug');
+    await handleOCRProcessing(message, imageAttachments, { isDebug });
   }
 });
 }
