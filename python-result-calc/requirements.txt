@@ -3,7 +3,7 @@ discord.py
 opencv-python-headless
 easyocr
 pytesseract
-numpy<2
+numpy>=2,<3
 rapidfuzz
 gunicorn
 Pillow
