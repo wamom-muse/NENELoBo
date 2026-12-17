@@ -2,6 +2,7 @@ import json
 import os
 import re
 import threading
+import time
 import unicodedata
 from collections import Counter
 
@@ -19,11 +20,66 @@ API_KEY = os.getenv("SEKAI_UNIQUE_API_KEY")
 BASE_PATH = "/app/assets"
 MUSIC_JSON = os.path.join(BASE_PATH, "musics.json")
 ARTISTS_JSON = os.path.join(BASE_PATH, "musicArtists.json")
+# music_skip.json は削除曲用。削除曲（アサガオの散る頃に、どんな結末がお望みだい？等）は
+# マスターデータに通常の曲として残り、limitedTimeMusics.json にも載らないため、
+# ここで手動除外する。期間限定曲の除外は limitedTimeMusics.json 側で行う。
 SKIP_JSON = os.path.join(BASE_PATH, "music_skip.json")
+LIMITED_TIME_JSON = os.path.join(BASE_PATH, "limitedTimeMusics.json")
 OUTPUT_JSON = os.path.join(BASE_PATH, "song_pronunciation.json")
 
 
-def build_intermediate_data(music_data, artist_data):
+def limited_time_excluded_ids(entries, now_ms):
+    """公開期間外の期間限定曲の musicId 集合を返す。
+
+    entries は limitedTimeMusics.json の中身（startAt / endAt は epoch ミリ秒）。
+    同じ曲に複数の公開期間がある場合は、どれか1つでも期間内なら除外しない。
+    形式が壊れたエントリは無視する（壊れたデータで曲を落とさない）。
+    """
+    periods_by_music = {}
+    if not isinstance(entries, list):
+        return set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        music_id = entry.get("musicId")
+        start_at = entry.get("startAt")
+        end_at = entry.get("endAt")
+        if not isinstance(music_id, int):
+            continue
+        if not isinstance(start_at, (int, float)) or not isinstance(
+            end_at, (int, float)
+        ):
+            continue
+        periods_by_music.setdefault(music_id, []).append((start_at, end_at))
+
+    excluded = set()
+    for music_id, periods in periods_by_music.items():
+        if not any(start_at <= now_ms <= end_at for start_at, end_at in periods):
+            excluded.add(music_id)
+    return excluded
+
+
+def load_limited_time_excluded_ids(path=LIMITED_TIME_JSON, now_ms=None):
+    """limitedTimeMusics.json を読み、公開期間外の曲ID集合を返す。
+
+    ファイルが無い・読めない場合は警告を出して空集合を返す
+    （期間限定除外なしで従来通り生成を続ける）。
+    """
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    if not os.path.exists(path):
+        print(f"Warning: {path} not found. Limited-time exclusion is disabled.")
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            entries = json.load(f)
+    except Exception as e:
+        print(f"Warning: Failed to load limited-time musics: {e}")
+        return set()
+    return limited_time_excluded_ids(entries, now_ms)
+
+
+def build_intermediate_data(music_data, artist_data, limited_excluded_ids=None):
     # --- スキップリストの読み込み ---
     skip_ids = set()
     if os.path.exists(SKIP_JSON):
@@ -33,15 +89,23 @@ def build_intermediate_data(music_data, artist_data):
         except Exception as e:
             print(f"Warning: Failed to load skip list: {e}")
 
+    # --- 期間限定曲のうち公開期間外のものを除外 ---
+    if limited_excluded_ids is None:
+        limited_excluded_ids = load_limited_time_excluded_ids()
+
     # アーティスト検索用の辞書
     artists_by_id = {a["id"]: a["pronunciation"] for a in artist_data}
     artists_by_name = {a["name"]: a["pronunciation"] for a in artist_data}
 
     intermediate_list = []
+    excluded_limited = []
 
     for music in music_data:
         # --- スキップ判定 ---
         if music.get("id") in skip_ids:
+            continue
+        if music.get("id") in limited_excluded_ids:
+            excluded_limited.append(music)
             continue
 
         creator_pron = artists_by_id.get(music.get("creatorArtistId"), "")
@@ -59,6 +123,15 @@ def build_intermediate_data(music_data, artist_data):
             "arrangerPronunciation": arranger_pron,
         }
         intermediate_list.append(obj)
+
+    if excluded_limited:
+        titles = ", ".join(
+            f"{m.get('id')}:{m.get('title')}" for m in excluded_limited
+        )
+        print(
+            f"Excluded {len(excluded_limited)} limited-time songs "
+            f"outside their release period: {titles}"
+        )
 
     return intermediate_list
 
