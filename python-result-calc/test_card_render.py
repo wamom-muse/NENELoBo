@@ -15,13 +15,14 @@ from PIL import Image
 
 from card_render import (
     _difficulty_text,
+    _first_phrase,
     _ranked,
     _team_subtitle,
     format_rate,
     rate_from_counts,
     render_card,
 )
-from difficulty_resolve import ASSETS_DIR_ENV
+from difficulty_resolve import ASSETS_DIR_ENV, load_first_phrase_map
 
 # レベルは payload ではなくマスターデータから引くので、フィクスチャを
 # 環境変数で差し込む（APPEND Lv.31 / MASTER Lv.32 / EXPERT Lv.28）
@@ -47,6 +48,21 @@ def setUpModule():
             {"musicId": 1, "musicDifficulty": "expert",
              "playLevel": 28, "totalNoteCount": 1126},
         ], f)
+    with open(os.path.join(_fixture_dir, "song_pronunciation.json"), "w",
+              encoding="utf-8") as f:
+        json.dump([
+            {"id": 1, "title": "ミルククラウン・オン・ソーネチカ",
+             "songPronunciation": "みるくくらうんおんそーねちか",
+             "search_phrases": ["そーね", "ねちか"], "phrases_count": 3},
+            {"id": 2, "title": "Tell Your World",
+             "songPronunciation": "てるゆあわーるど",
+             "search_phrases": ["るゆ"], "phrases_count": 2},
+            # ユニークフレーズ無しのフォールバック（読み全文）は除かれる
+            {"id": 3, "title": "フォールバック曲",
+             "songPronunciation": "ふぉーるばっくきょく",
+             "search_phrases": ["ふぉーるばっくきょく"],
+             "phrases_count": 6},
+        ], f, ensure_ascii=False)
     _saved_assets_env = os.environ.get(ASSETS_DIR_ENV)
     os.environ[ASSETS_DIR_ENV] = _fixture_dir
 
@@ -210,6 +226,57 @@ class DifficultyTextTest(unittest.TestCase):
         self.assertEqual(
             _difficulty_text(dict(SAMPLE, song_difficulty=None)),
             "難易度不明")
+
+
+class FirstPhraseTest(unittest.TestCase):
+    def test_phrase_map_from_search_phrases_head(self):
+        phrase_map = load_first_phrase_map()
+        self.assertEqual(phrase_map["Tell Your World"], "るゆ")
+        self.assertEqual(
+            phrase_map["ミルククラウン・オン・ソーネチカ"], "そーね")
+        # 読み全文フォールバックはフレーズとして出さない
+        self.assertNotIn("フォールバック曲", phrase_map)
+
+    def test_first_phrase_lookup_and_override(self):
+        self.assertEqual(
+            _first_phrase(dict(SAMPLE, song_title="Tell Your World")),
+            "るゆ")
+        self.assertIsNone(
+            _first_phrase(dict(SAMPLE, song_title="表に無い曲")))
+        self.assertIsNone(_first_phrase(dict(SAMPLE, song_title=None)))
+        # payload 上書きが優先、空文字列は表示なし
+        self.assertEqual(
+            _first_phrase(dict(SAMPLE, first_phrase="かすたむ")), "かすたむ")
+        self.assertIsNone(_first_phrase(dict(SAMPLE, first_phrase="")))
+
+    def test_render_all_types_with_phrase(self):
+        tell = dict(SAMPLE, song_title="Tell Your World")
+        for card_type, players in [
+            ("single", [tell]),
+            ("team", [dict(tell, name="A"), dict(tell, name="B")]),
+            ("medley", [tell, SAMPLE]),
+        ]:
+            png_size(render_card({"type": card_type, "players": players}))
+
+    def test_phrase_actually_drawn(self):
+        # フレーズ有無で画像が変わる（描画されている）ことを確認
+        tell = dict(SAMPLE, song_title="Tell Your World")
+        with_phrase = render_card({"type": "single", "players": [tell]})
+        without = render_card(
+            {"type": "single",
+             "players": [dict(tell, first_phrase="")]})
+        self.assertNotEqual(with_phrase, without)
+
+    def test_long_title_and_phrase_do_not_break_layout(self):
+        player = dict(SAMPLE, song_title="とても長い曲名" * 12,
+                      first_phrase="ながいふれーず" * 4)
+        self.assertEqual(
+            png_size(render_card({"type": "single", "players": [player]})),
+            (1280, 720))
+        players = [dict(player, name="A"), dict(player, name="B")]
+        png_size(render_card({"type": "team", "players": players}))
+        png_size(render_card({"type": "medley",
+                              "players": [player, player]}))
 
 
 class RateMode101Test(unittest.TestCase):

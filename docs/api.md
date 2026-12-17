@@ -214,6 +214,10 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 - `players`: 1〜10件。`name` は team のみ（省略可）、`score` は
   省略時に判定から計算。レベルは送らない（描画側がマスターデータで
   引く。旧 payload の `song_level` は無視される）
+- 曲名の横には、その曲だけに現れる読みの断片（first_phrase）が
+  薄い文字で表示される。描画側が曲名から引くので送らなくてよい。
+  `first_phrase` 文字列を送るとその文字列を優先し、空文字列で
+  非表示にできる。曲名が長い等で入らない場合は自動で省略される
 - レスポンス: `200 image/png`。不正な payload は `400`
 
 ## GET /healthz

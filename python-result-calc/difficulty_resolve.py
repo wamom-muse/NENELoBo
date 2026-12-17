@@ -25,6 +25,7 @@ DEFAULT_ASSETS_DIR = "/app/assets"
 # ディレクトリごとのキャッシュ（プロセス生存中は読み直さない。従来通り）
 _level_map_cache = {}
 _total_notes_map_cache = {}
+_first_phrase_map_cache = {}
 
 
 def assets_dir():
@@ -88,6 +89,46 @@ def load_total_notes_map(directory=None):
         logging.info(f"総ノーツ数表を読み込んだ: {len(total_map)} 件 ({directory})")
         _total_notes_map_cache[directory] = total_map
     return _total_notes_map_cache[directory]
+
+
+def load_first_phrase_map(directory=None):
+    """曲名 -> first_phrase（search_phrases の先頭）の表。
+
+    song-pronu が生成する song_pronunciation.json（スプレッドシートへ
+    送信しているのと同じデータ）の各曲 search_phrases[0] を使う。
+    ユニークフレーズが見つからなかった曲は search_phrases に読み全文が
+    入るフォールバック仕様なので、6文字を超える読み全文はフレーズでは
+    ないものとして除く。ファイルが無ければ空表（表示なしで従来通り）。
+    """
+    directory = directory or assets_dir()
+    if directory not in _first_phrase_map_cache:
+        phrase_map = {}
+        try:
+            with open(
+                os.path.join(directory, "song_pronunciation.json"),
+                encoding="utf-8",
+            ) as f:
+                songs = json.load(f)
+            for song in songs:
+                title = song.get("title")
+                phrases = song.get("search_phrases") or []
+                if not title or not phrases:
+                    continue
+                phrase = phrases[0]
+                if not isinstance(phrase, str) or not phrase:
+                    continue
+                if (
+                    song.get("phrases_count") == 6
+                    and phrase == song.get("songPronunciation")
+                    and len(phrase) > 6
+                ):
+                    continue
+                phrase_map[title] = phrase
+        except Exception as e:
+            logging.warning(f"フレーズ表の読み込みに失敗 ({directory}): {e}")
+        logging.info(f"フレーズ表を読み込んだ: {len(phrase_map)} 件 ({directory})")
+        _first_phrase_map_cache[directory] = phrase_map
+    return _first_phrase_map_cache[directory]
 
 
 def derive_difficulty_by_total_notes(title, total_notes, total_notes_map):
