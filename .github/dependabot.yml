@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # SHA固定したGitHub Actionsの追随（週1回、まとめて1PR）
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
