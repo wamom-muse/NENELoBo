@@ -17,6 +17,8 @@ func main() {
         "https://raw.githubusercontent.com/Sekai-World/sekai-master-db-diff/refs/heads/main/musicDifficulties.json",
         "https://raw.githubusercontent.com/Sekai-World/sekai-master-db-diff/refs/heads/main/musicArtists.json",
         "https://raw.githubusercontent.com/Sekai-World/sekai-master-db-diff/refs/heads/main/limitedTimeMusics.json",
+        "https://raw.githubusercontent.com/Sekai-World/sekai-master-db-diff/refs/heads/main/musicTags.json",
+        "https://raw.githubusercontent.com/Sekai-World/sekai-master-db-diff/refs/heads/main/musicCollaborations.json",
     }
 
     dir := "/app/assets"
