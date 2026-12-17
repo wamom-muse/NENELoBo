@@ -20,6 +20,9 @@ API_KEY = os.getenv("SEKAI_UNIQUE_API_KEY")
 BASE_PATH = "/app/assets"
 MUSIC_JSON = os.path.join(BASE_PATH, "musics.json")
 ARTISTS_JSON = os.path.join(BASE_PATH, "musicArtists.json")
+# music_skip.json は削除曲用。削除曲（アサガオの散る頃に、どんな結末がお望みだい？等）は
+# マスターデータに通常の曲として残り、limitedTimeMusics.json にも載らないため、
+# ここで手動除外する。期間限定曲の除外は limitedTimeMusics.json 側で行う。
 SKIP_JSON = os.path.join(BASE_PATH, "music_skip.json")
 LIMITED_TIME_JSON = os.path.join(BASE_PATH, "limitedTimeMusics.json")
 OUTPUT_JSON = os.path.join(BASE_PATH, "song_pronunciation.json")
