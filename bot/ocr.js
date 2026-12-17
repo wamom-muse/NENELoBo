@@ -2,7 +2,7 @@ import fetch from 'node-fetch';
 import { promises as fs } from 'fs';
 import FormData from 'form-data';
 import sharp from 'sharp';
-import { OCR_API_URL, dashboardUrl, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
+import { OCR_API_KEY, OCR_API_URL, dashboardUrl, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
 import {
   RESULT_FORMULA_CONTENT,
   buildSingleResultEmbed,
@@ -103,7 +103,11 @@ async function fetchOCRResult(attachmentUrl, options = {}) {
     method: 'POST',
     body: form,
     // 優先キュー用。bot 本体由来は bot-mini / API 経由より優先される
-    headers: { ...form.getHeaders(), 'X-Nenelobo-Source': 'bot' }
+    headers: {
+      ...form.getHeaders(),
+      'X-Nenelobo-Source': 'bot',
+      ...(OCR_API_KEY ? { 'X-API-Key': OCR_API_KEY } : {}),
+    }
   });
   if (ocrRes.status === 503 || ocrRes.status === 429) {
     // キュー溢れ・待ち時間超過。教師データに未処理画像を残さない

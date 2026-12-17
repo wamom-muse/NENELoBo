@@ -17,6 +17,18 @@ services:
     image: ghcr.io/wamom-question/nenelobo/python-result-calc:latest
     environment:
       - GUNICORN_WORKERS=1
+      # 公開APIの認証・制限（docs/api.md）。未設定なら認証なし・既定値
+      - OCR_API_KEY=${OCR_API_KEY:-}
+      - OCR_ALLOW_DEBUG=${OCR_ALLOW_DEBUG:-}
+      - OCR_MAX_UPLOAD_MB=${OCR_MAX_UPLOAD_MB:-}
+      - OCR_MAX_PIXELS=${OCR_MAX_PIXELS:-}
+      # ユーザーAPIキー（ダッシュボード発行）のレート制限。既定 15秒/200回
+      - OCR_USER_KEY_MIN_INTERVAL_SECONDS=${OCR_USER_KEY_MIN_INTERVAL_SECONDS:-}
+      - OCR_USER_KEY_DAILY_LIMIT=${OCR_USER_KEY_DAILY_LIMIT:-}
+      - OCR_MAX_CONCURRENT=${OCR_MAX_CONCURRENT:-}
+      - OCR_QUEUE_MAX=${OCR_QUEUE_MAX:-}
+      - OCR_AGING_SECONDS=${OCR_AGING_SECONDS:-}
+      - OCR_QUEUE_WAIT_SECONDS=${OCR_QUEUE_WAIT_SECONDS:-}
     volumes:
       - /mnt/hdd1/services/nenelobo-data:/app/data
       - /mnt/hdd1/services/nenelobo-assets:/app/assets

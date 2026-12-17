@@ -20,6 +20,7 @@ prediction は bot が保存した OCR 結果（{"results": [...]} 形式）。
 ラベルの真値難易度は不明として扱う。
 """
 import json
+import os
 import unicodedata
 import urllib.error
 import urllib.request
@@ -253,6 +254,9 @@ def fetch_prediction(url, filename, data: bytes, timeout=180):
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             # 優先キュー用。リプレイは bot / bot-mini より後回しでよい
             "X-Nenelobo-Source": "labeling-app",
+            # OCR APIキー（設定時のみ。docs/api.md）
+            **({"X-API-Key": os.environ["OCR_API_KEY"]}
+               if os.environ.get("OCR_API_KEY") else {}),
         },
         method="POST",
     )

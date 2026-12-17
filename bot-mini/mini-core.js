@@ -318,10 +318,13 @@ export function parseIdList(raw) {
  * 表示用に返すのはサービス名・可否・応答ms・キュー件数だけで、
  * URLやホスト名は含めない（外部公開向け）。
  */
-export async function checkBackend(name, url, { fetchImpl, timeoutMs = 3000 } = {}) {
+export async function checkBackend(name, url, { fetchImpl, timeoutMs = 3000, headers } = {}) {
   const started = Date.now();
   try {
-    const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetchImpl(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      ...(headers ? { headers } : {}),
+    });
     const ms = Date.now() - started;
     let queue = null;
     try {

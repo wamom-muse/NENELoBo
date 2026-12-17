@@ -13,6 +13,15 @@ services:
     
   python-result-calc:
     build: python-result-calc/.
+    environment:
+      # 公開APIの認証・制限（docs/api.md）。未設定なら認証なし・既定値
+      - OCR_API_KEY=${OCR_API_KEY:-}
+      - OCR_ALLOW_DEBUG=${OCR_ALLOW_DEBUG:-}
+      - OCR_MAX_UPLOAD_MB=${OCR_MAX_UPLOAD_MB:-}
+      - OCR_MAX_PIXELS=${OCR_MAX_PIXELS:-}
+      # ユーザーAPIキー（ダッシュボード発行）のレート制限。既定 15秒/200回
+      - OCR_USER_KEY_MIN_INTERVAL_SECONDS=${OCR_USER_KEY_MIN_INTERVAL_SECONDS:-}
+      - OCR_USER_KEY_DAILY_LIMIT=${OCR_USER_KEY_DAILY_LIMIT:-}
     volumes:
       - ./data:/app/data
       - ./assets:/app/assets

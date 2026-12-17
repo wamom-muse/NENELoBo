@@ -7,6 +7,10 @@ services:
     environment:
       # 単体起動（botnet の外）では公開URLを使う。本番は prod compose 側で内部URLを指定する
       - OCR_API_URL=https://nenelobo-calc.wamom.f5.si/ocr
+      # 公開APIの認証キー。運用者キーか、ダッシュボード
+      # （nenelobo.wamom.f5.si）で発行した自分のユーザーキー
+      # （nlo_...）を .env の OCR_API_KEY に入れる。docs/api.md
+      - OCR_API_KEY=${OCR_API_KEY:-}
   #  depends_on:
   #    - python-result-calc
   #    - announce-fetcher
