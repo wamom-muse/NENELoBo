@@ -25,6 +25,11 @@ payload 形式:
 表示し、引けなければ難易度のみ表示する。旧 payload の song_level が
 あっても無視する。
 
+曲名の横には first_phrase（song-pronu の search_phrases 先頭）を
+薄い文字で表示する。これも描画時に曲名から引くので payload には
+含めなくてよい。player に "first_phrase" 文字列があればそれを優先し、
+空文字列なら表示しない（公開 API 利用者向けの上書き口）。
+
 不正な payload は ValueError を投げる（呼び出し側で 400 にする）。
 """
 
@@ -33,7 +38,7 @@ from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 
-from difficulty_resolve import load_level_map
+from difficulty_resolve import load_first_phrase_map, load_level_map
 
 # フォント候補（上から順に探す）。本番コンテナには M PLUS 1 の
 # 可変フォント（wght 100-900）を Dockerfile で取得して入れる。
@@ -100,6 +105,8 @@ CARD = (43, 49, 79)
 TRACK = (72, 78, 108)
 TEXT = (240, 242, 250)
 MUTED = (168, 175, 205)
+# 曲名横のフレーズ用。MUTED よりさらに薄くして曲名を邪魔しない
+PHRASE = (118, 126, 158)
 GOLD = (250, 215, 90)
 COLORS = {
     "PERFECT": (110, 220, 235),
@@ -190,6 +197,22 @@ def _difficulty_text(player):
     return f"{difficulty} Lv.{level}{plus}"
 
 
+def _first_phrase(player):
+    """曲名横に出すフレーズ。無ければ None。
+
+    payload の first_phrase（文字列）があれば優先し、空文字列は
+    「表示しない」の指定として扱う。無ければ song-pronu の
+    search_phrases 先頭を曲名から引く。曲名未確定・表に無い曲は None。
+    """
+    override = player.get("first_phrase")
+    if isinstance(override, str):
+        return override or None
+    title = player.get("song_title")
+    if not title:
+        return None
+    return load_first_phrase_map().get(title)
+
+
 def _team_subtitle(players):
     """チームカードの見出し。曲名のみ（難易度はプレイヤー行に出す）。"""
     titles = {p.get("song_title") or "" for p in players}
@@ -224,6 +247,30 @@ def _draw_text(draw, xy, text, size, fill, bold=False, anchor=None, max_width=No
         font, stroke = _font(size, bold)
     draw.text(xy, text, font=font, fill=fill, anchor=anchor, stroke_width=stroke)
     return text
+
+
+def _draw_phrase_after(draw, x, y, phrase, title_size, max_x):
+    """曲名の右横（x, y は曲名の描画位置）にフレーズを薄く描く。
+
+    曲名を優先し、フレーズは余った幅に入る場合だけ描く。入らなければ
+    フォントを少し縮め、それでも入らなければ描かない（省略記号で
+    切れたフレーズは意味が無いため）。描けたら True。
+    """
+    if not phrase:
+        return False
+    gap = 18
+    size = max(title_size - 6, 18)
+    while size >= 18:
+        font, stroke = _font(size)
+        if x + gap + _text_width(draw, phrase, font, stroke) <= max_x:
+            # 小さい文字を曲名のベースラインに寄せる
+            draw.text(
+                (x + gap, y + (title_size - size) - 2),
+                phrase, font=font, fill=PHRASE, stroke_width=stroke,
+            )
+            return True
+        size -= 2
+    return False
 
 
 def _gradient_image(width, height, c1=GRADIENT_FROM, c2=GRADIENT_TO):
@@ -283,15 +330,21 @@ def _stacked_bar(img, x, y, w, h, counts):
     img.paste(bar, (x, y), mask)
 
 
-def _base(height, title, subtitle=None):
+def _base(height, title, subtitle=None, subtitle_phrase=None):
     img = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle([24, 24, WIDTH - 24, height - 24], 24, fill=CARD)
     _draw_text(draw, (LEFT, 44), title, 40, TEXT, bold=True,
                max_width=RIGHT - LEFT)
     if subtitle:
-        _draw_text(draw, (LEFT, 100), subtitle, 27, MUTED,
-                   max_width=RIGHT - LEFT)
+        font, stroke, fitted = _fit_font(
+            draw, subtitle, 27, RIGHT - LEFT)
+        draw.text((LEFT, 100), fitted, font=font, fill=MUTED,
+                  stroke_width=stroke)
+        if fitted == subtitle:
+            _draw_phrase_after(
+                draw, LEFT + _text_width(draw, fitted, font, stroke),
+                100, subtitle_phrase, 27, RIGHT)
     return img, draw
 
 
@@ -326,6 +379,12 @@ def _render_single(player, rate_mode="100"):
     for line in lines:
         draw.text((LEFT, y), line, font=font, fill=TEXT, stroke_width=stroke)
         y += 42
+    # フレーズは曲名の最終行の右横へ。曲名が省略されていたら出さない
+    if lines and "…" not in lines[-1]:
+        _draw_phrase_after(
+            draw, LEFT + _text_width(draw, lines[-1], font, stroke),
+            y - 42, _first_phrase(player),
+            getattr(font, "size", 30), LEFT + 508)
     _draw_text(draw, (LEFT, y + 8), _difficulty_text(player), 27, MUTED,
                max_width=508)
     draw.line([(620, 56), (620, HEIGHT - 56)], fill=TRACK, width=2)
@@ -396,6 +455,11 @@ def _render_team(players, rate_mode="100"):
     ranked = _ranked(players, rate_mode)
     # 見出しは曲名のみ。難易度はプレイヤーごとに違うので各行に出す
     subtitle = _team_subtitle(players)
+    # 全員同じ曲のときだけ、見出しの曲名横にフレーズを出す
+    subtitle_phrase = (
+        _first_phrase(players[0])
+        if subtitle not in ("複数曲", "曲名不明") else None
+    )
     n = len(ranked)
     if n <= 5:
         height = HEIGHT
@@ -403,7 +467,8 @@ def _render_team(players, rate_mode="100"):
     else:
         row_h = 98
         height = 156 + n * row_h + 56
-    img, draw = _base(height, "スコア・達成率（チーム）", subtitle)
+    img, draw = _base(height, "スコア・達成率（チーム）", subtitle,
+                      subtitle_phrase)
     y = 156
     for rank, tied, name, player, counts, _total, score, rate in ranked:
         label = f"{rank}位  {name}" + ("（同率）" if tied else "")
@@ -469,8 +534,16 @@ def _render_medley(players, rate_mode="100"):
         diff_text = _difficulty_text(player)
         title = player.get("song_title") or "曲名不明"
         title_size = 26 if compact else 29
-        _draw_text(draw, (584, y), f"{i}曲目  {title}", title_size, TEXT,
-                   bold=True, max_width=RIGHT - 584)
+        title_text = f"{i}曲目  {title}"
+        font, stroke, fitted = _fit_font(
+            draw, title_text, title_size, RIGHT - 584, bold=True)
+        draw.text((584, y), fitted, font=font, fill=TEXT,
+                  stroke_width=stroke)
+        if fitted == title_text:
+            _draw_phrase_after(
+                draw, 584 + _text_width(draw, fitted, font, stroke),
+                y, _first_phrase(player),
+                getattr(font, "size", title_size), RIGHT)
         counts_text = " - ".join(str(counts[k]) for k in KEYS)
         if compact:
             _draw_text(
