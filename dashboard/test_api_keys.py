@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 
 import api_keys as api_keys_mod
 from api_keys import ApiKeyLimitExceeded, ApiKeyStore, hash_key
-from app import create_app
+from app import OneTimeRevealStore, create_app
 from store import TokenCipher
 
 USER = "111111111111111111"
@@ -72,6 +72,23 @@ class ApiKeyStoreTest(unittest.TestCase):
         self.assertEqual(listed[0]["last_used_at_text"], "2026/12/17 09:30")
 
 
+class OneTimeRevealStoreTest(unittest.TestCase):
+    def test_pop_once_owner_only_and_expiry(self):
+        now = [1000.0]
+        store = OneTimeRevealStore(ttl_seconds=120, clock=lambda: now[0])
+        reveal_id = store.put(USER, "nlo_secret")
+        self.assertGreaterEqual(len(reveal_id), 32)
+        # 他ユーザーは取れない（消費もされない）
+        self.assertIsNone(store.pop(reveal_id, OTHER))
+        # 本人は一度だけ取れる
+        self.assertEqual(store.pop(reveal_id, USER), "nlo_secret")
+        self.assertIsNone(store.pop(reveal_id, USER))
+        # 期限切れは取れない
+        reveal_id = store.put(USER, "nlo_secret2")
+        now[0] += 121
+        self.assertIsNone(store.pop(reveal_id, USER))
+
+
 class ApiKeyFlowTest(unittest.TestCase):
     """ダッシュボードUI経由の発行・一覧・失効。"""
 
@@ -106,21 +123,53 @@ class ApiKeyFlowTest(unittest.TestCase):
         html = self.client.get("/").get_data(as_text=True)
         return re.search(r'name="csrf_token" value="([^"]+)"', html).group(1)
 
+    def key_count(self):
+        path = self.root / "api-keys.json"
+        if not path.exists():
+            return 0
+        return len(json.loads(path.read_text(encoding="utf-8"))["keys"])
+
     def test_issue_shows_plaintext_once_then_prefix_only(self):
         resp = self.client.post("/api-keys", data={
             "csrf_token": self.csrf(), "label": "テスト用"})
+        # PRG: POSTでは直接ページを返さずリダイレクトする
+        # （再読み込みでPOSTが再送されて再発行されるのを防ぐ）
+        self.assertEqual(resp.status_code, 303)
+        location = resp.headers["Location"]
+        self.assertIn("issued=", location)
+        resp = self.client.get(location)
+        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
         html = resp.get_data(as_text=True)
         m = re.search(r'id="new-api-key" readonly value="(nlo_[^"]+)"', html)
         self.assertIsNotNone(m, "発行直後は平文が表示される")
         plaintext = m.group(1)
+        # 同じURLを再読み込みしても平文は再表示されず、キーも増えない
+        html = self.client.get(location).get_data(as_text=True)
+        self.assertNotIn(plaintext, html)
+        self.assertEqual(self.key_count(), 1)
         # 一覧を再表示しても平文は出ず、プレフィックスだけ
         html = self.client.get("/").get_data(as_text=True)
         self.assertNotIn(plaintext, html)
         self.assertIn(plaintext[:8] + "…", html)
         self.assertIn("テスト用", html)
+        self.assertEqual(self.key_count(), 1)
         # ファイルにも平文は無い
         raw = (self.root / "api-keys.json").read_text(encoding="utf-8")
         self.assertNotIn(plaintext, raw)
+
+    def test_reveal_id_not_usable_by_other_user(self):
+        resp = self.client.post("/api-keys", data={
+            "csrf_token": self.csrf()})
+        location = resp.headers["Location"]
+        # 他ユーザーで同じURLを開いても平文は取れない
+        self.client.get(f"/dev-login?user_id={OTHER}")
+        html = self.client.get(location).get_data(as_text=True)
+        self.assertNotIn('id="new-api-key"', html)
+        # 本人ならまだ一度だけ表示できる
+        self.client.get(f"/dev-login?user_id={USER}")
+        html = self.client.get(location).get_data(as_text=True)
+        self.assertIn('id="new-api-key"', html)
+        self.assertEqual(self.key_count(), 1)
 
     def test_issue_requires_login_and_csrf(self):
         self.client.post("/logout", data={"csrf_token": self.csrf()})
