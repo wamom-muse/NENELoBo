@@ -1,8 +1,13 @@
-import { REST, Routes, SlashCommandBuilder, EmbedBuilder, PermissionsBitField } from 'discord.js';
+import { REST, Routes, SlashCommandBuilder, EmbedBuilder, PermissionsBitField, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
 import { promises as fs } from 'fs';
 import { performSimpleGachaDraw, performGacha100, performGacha10, calculateCombinationProbability } from './gacha.js';
 import { resetSpoilerRoleAndChannel, setMysekaiChannel } from './events.js';
 import { token, clientId, guildIds, dashboardUrl } from './config.js';
+import {
+  loadCatalog, filterSongs, pickSongs, buildSongEmbed, describeConditions,
+  availableCollaborations, resolveCollaboration, encodeRerollId, decodeRerollId,
+  jacketPath, UNIT_LABELS,
+} from './songpick.js';
 
 // スラッシュコマンドの定義
 export const commands = [
@@ -44,6 +49,59 @@ export const commands = [
         .setRequired(true)
     )
     .toJSON(),
+  new SlashCommandBuilder()
+    .setName('songpick')
+    .setDescription('条件に合う楽曲をランダムに選びます。')
+    .addStringOption(option =>
+      option.setName('difficulty')
+        .setDescription('難易度（既定: MASTER）')
+        .addChoices(
+          { name: 'EASY', value: 'easy' },
+          { name: 'NORMAL', value: 'normal' },
+          { name: 'HARD', value: 'hard' },
+          { name: 'EXPERT', value: 'expert' },
+          { name: 'MASTER', value: 'master' },
+          { name: 'APPEND', value: 'append' },
+        )
+    )
+    .addIntegerOption(option =>
+      option.setName('level_min')
+        .setDescription('レベルの下限')
+        .setMinValue(5)
+        .setMaxValue(38)
+    )
+    .addIntegerOption(option =>
+      option.setName('level_max')
+        .setDescription('レベルの上限')
+        .setMinValue(5)
+        .setMaxValue(38)
+    )
+    .addStringOption(option =>
+      option.setName('unit')
+        .setDescription('ユニット')
+        .addChoices(
+          ...Object.entries(UNIT_LABELS).map(([value, name]) => ({ name, value })),
+        )
+    )
+    .addStringOption(option =>
+      option.setName('collab')
+        .setDescription('コラボ（今選べる曲があるものだけ表示）')
+        .setAutocomplete(true)
+    )
+    .addBooleanOption(option =>
+      option.setName('newly_written')
+        .setDescription('書き下ろし楽曲だけにする')
+    )
+    .addIntegerOption(option =>
+      option.setName('count')
+        .setDescription('選ぶ曲数（既定: 1曲）')
+        .addChoices(
+          { name: '1曲', value: 1 },
+          { name: '3曲', value: 3 },
+          { name: '5曲', value: 5 },
+        )
+    )
+    .toJSON(),
 ];
 
 // REST APIクライアントを作成してコマンド登録を実施
@@ -71,14 +129,158 @@ export async function registerCommands() {
 })();
 }
 
+// /songpick の返信（Embed・ジャケット添付・引き直しボタン）を組み立てる
+async function buildSongpickReply(conditions, count, userId) {
+  const catalog = await loadCatalog();
+  if (conditions.collaborationId != null && !conditions.collaborationLabel) {
+    conditions = {
+      ...conditions,
+      collaborationLabel: catalog.collaborationLabels.get(conditions.collaborationId) ?? null,
+    };
+  }
+  const candidates = filterSongs(catalog, conditions);
+  if (candidates.length === 0) {
+    return {
+      content: `条件（${describeConditions(conditions)}）に合う曲が見つからなかったよ。条件を緩めてみてね。`,
+      embeds: [],
+      files: [],
+      components: [],
+    };
+  }
+
+  const picked = pickSongs(candidates, count);
+  const embeds = [];
+  const files = [];
+  for (const song of picked) {
+    const embed = buildSongEmbed(song, conditions, candidates.length);
+    const jacket = jacketPath(song);
+    let jacketExists = false;
+    if (jacket) {
+      try {
+        await fs.access(jacket);
+        jacketExists = true;
+      } catch {
+        jacketExists = false;
+      }
+    }
+    if (jacketExists) {
+      files.push({ attachment: jacket, name: `jacket_${song.id}.png` });
+    } else {
+      delete embed.thumbnail;
+    }
+    embeds.push(embed);
+  }
+
+  const rerollButton = new ButtonBuilder()
+    .setCustomId(encodeRerollId(conditions, count, userId))
+    .setLabel('引き直す')
+    .setStyle(ButtonStyle.Secondary);
+
+  return {
+    content: '',
+    embeds,
+    files,
+    components: [new ActionRowBuilder().addComponents(rerollButton)],
+  };
+}
+
 // コマンド実行時の処理
 export async function handleInteraction(client, interaction) {  console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
+  // /songpick のコラボ候補。今選べる曲が1曲以上あるコラボだけを出す。
+  if (interaction.isAutocomplete()) {
+    if (interaction.commandName !== 'songpick') return;
+    const focused = interaction.options.getFocused(true);
+    if (focused.name !== 'collab') {
+      await interaction.respond([]);
+      return;
+    }
+    try {
+      const catalog = await loadCatalog();
+      const choices = availableCollaborations(catalog)
+        .filter(c => c.label.includes(focused.value))
+        .slice(0, 25)
+        .map(c => ({ name: `${c.label}（${c.count}曲）`, value: String(c.id) }));
+      await interaction.respond(choices);
+    } catch (err) {
+      console.error('songpick autocomplete error:', err);
+      await interaction.respond([]);
+    }
+    return;
+  }
+  // /songpick の引き直しボタン
+  if (interaction.isButton() && interaction.customId.startsWith('songpick|')) {
+    const decoded = decodeRerollId(interaction.customId);
+    if (!decoded) return;
+    if (interaction.user.id !== decoded.userId) {
+      await interaction.reply({
+        content: '引き直せるのは /songpick を実行した人だけだよ。',
+        ephemeral: true,
+      });
+      return;
+    }
+    await interaction.deferUpdate();
+    try {
+      const reply = await buildSongpickReply(
+        decoded.conditions, decoded.count, decoded.userId,
+      );
+      await interaction.editReply(reply);
+    } catch (err) {
+      console.error('songpick reroll error:', err);
+      await interaction.editReply({
+        content: '楽曲データを読み込めなかったよ。少し待ってから試してね。',
+        embeds: [],
+        files: [],
+        components: [],
+      });
+    }
+    return;
+  }
   if (interaction.isChatInputCommand()) {
   if (interaction.commandName === 'dashboard') {
     await interaction.reply({
       content: `リザルトの確認・修正とSEKAI recへの送信はこちらからどうぞ。\n${dashboardUrl}`,
       ephemeral: true,
     });
+  } else if (interaction.commandName === 'songpick') {
+    const levelMin = interaction.options.getInteger('level_min');
+    const levelMax = interaction.options.getInteger('level_max');
+    if (levelMin != null && levelMax != null && levelMin > levelMax) {
+      await interaction.reply({
+        content: 'レベルの下限が上限より大きいよ。指定を確認してね。',
+        ephemeral: true,
+      });
+      return;
+    }
+    await interaction.deferReply();
+    try {
+      const catalog = await loadCatalog();
+      const collabInput = interaction.options.getString('collab');
+      let collaboration = null;
+      if (collabInput) {
+        collaboration = resolveCollaboration(catalog, collabInput);
+        if (!collaboration) {
+          await interaction.editReply(
+            'そのコラボは今選べる曲が無いか、見つからなかったよ。候補から選んでみてね。',
+          );
+          return;
+        }
+      }
+      const conditions = {
+        difficulty: interaction.options.getString('difficulty') ?? 'master',
+        levelMin,
+        levelMax,
+        unit: interaction.options.getString('unit'),
+        collaborationId: collaboration?.id ?? null,
+        collaborationLabel: collaboration?.label ?? null,
+        newlyWrittenOnly: interaction.options.getBoolean('newly_written') ?? false,
+      };
+      const count = interaction.options.getInteger('count') ?? 1;
+      const reply = await buildSongpickReply(conditions, count, interaction.user.id);
+      await interaction.editReply(reply);
+    } catch (err) {
+      console.error('songpick error:', err);
+      await interaction.editReply('楽曲データを読み込めなかったよ。少し待ってから試してね。');
+    }
   } else if (interaction.commandName === 'nenelobo') {
       await interaction.deferReply({ ephemeral: true });
     const ping = client.ws.ping;
