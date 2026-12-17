@@ -3,6 +3,8 @@ services:
     build: bot/.
     volumes:
       - ./data:/app/data
+      # /songpick 用の楽曲マスターデータとジャケット（読み取り専用）
+      - ./assets:/app/assets:ro
     env_file: .env
     depends_on:
       - python-result-calc
