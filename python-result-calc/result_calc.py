@@ -88,12 +88,27 @@ def _int_env(name, default):
         return default
 
 
+def _bool_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 # OCR の優先キュー。bot コンテナ由来を優先し、bot-mini / API 経由は
-# 後回しにする（priority_queue.py 参照）。同時実行数は既定2
-# （gunicorn 本番は workers=1 / threads=4 で、従来は最大4並列だったが
-# OCR は CPU・メモリを食うため少し絞る。環境変数で調整可）。
+# 後回しにする（priority_queue.py 参照）。
+# 同時実行数は既定で自動調整（初期2、範囲1〜3）。実測では同時2で
+# CPU がほぼ飽和するため、狙いは他サービスが忙しいときに1へ
+# 落とすこと。OCR_ADAPTIVE_CONCURRENCY=0 で固定動作になり、
+# その場合の同時数は OCR_MAX_CONCURRENT（既定3）になるので、
+# 従来の固定2にしたい場合は OCR_MAX_CONCURRENT=2 も併せて設定する。
+# gunicorn 本番は workers=1 / threads=4。
 OCR_GATE = PriorityGate(
-    max_concurrent=_int_env("OCR_MAX_CONCURRENT", 2),
+    max_concurrent=_int_env("OCR_MAX_CONCURRENT", 3),
+    min_concurrent=_int_env("OCR_MIN_CONCURRENT", 1),
+    initial_concurrent=_int_env("OCR_INITIAL_CONCURRENT", 2),
+    adaptive=_bool_env("OCR_ADAPTIVE_CONCURRENCY", True),
+    mem_available_min_mb=_int_env("OCR_MEM_AVAILABLE_MIN_MB", 2048),
     max_waiting=_int_env("OCR_QUEUE_MAX", 20),
     aging_seconds=_int_env("OCR_AGING_SECONDS", 60),
     wait_timeout_seconds=_int_env("OCR_QUEUE_WAIT_SECONDS", 110),
@@ -1081,8 +1096,17 @@ def ocr_endpoint():
         except RateLimitExceeded as exc:
             return _rate_limited_response(exc)
     try:
-        with OCR_GATE.acquire(priority_for(auth, request.headers)):
-            return _ocr_process(img, debug)
+        with OCR_GATE.acquire(
+                priority_for(auth, request.headers)) as slot:
+            resp = _ocr_process(img, debug)
+            # 自動調整の正規化用に人数を伝える（ソロ1・マルチ最大5）。
+            # 認識失敗で results が空なら1人分として扱う。
+            try:
+                results = resp.get_json(silent=True).get("results") or []
+                slot.report_work(max(1, len(results)))
+            except Exception:
+                pass
+            return resp
     except QueueFull:
         resp = jsonify({
             "error": "busy",

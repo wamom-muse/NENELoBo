@@ -169,9 +169,17 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # MINI_WATCH_STORE_PATH=/app/data/mini-watch-channels.json
 
 # --- OCR 優先キュー（python-result-calc） ---
-# 同時実行数（既定2）、待ち行列の上限（既定20）、
-# 低優先が昇格するまでの待ち秒数（既定60）、待ち時間の上限秒数（既定110）
-# OCR_MAX_CONCURRENT=2
+# 同時実行数は処理時間を見て自動調整（初期2、範囲1〜3）。
+# OCR_ADAPTIVE_CONCURRENCY=0 で固定動作になり、その場合の同時数は
+# OCR_MAX_CONCURRENT になる（従来の固定2は両方設定）。
+# メモリ空きが OCR_MEM_AVAILABLE_MIN_MB を下回ると最小値に強制。
+# 待ち行列の上限（既定20）、低優先が昇格するまでの待ち秒数（既定60）、
+# 待ち時間の上限秒数（既定110）
+# OCR_ADAPTIVE_CONCURRENCY=1
+# OCR_MIN_CONCURRENT=1
+# OCR_INITIAL_CONCURRENT=2
+# OCR_MAX_CONCURRENT=3
+# OCR_MEM_AVAILABLE_MIN_MB=2048
 # OCR_QUEUE_MAX=20
 # OCR_AGING_SECONDS=60
 # OCR_QUEUE_WAIT_SECONDS=110

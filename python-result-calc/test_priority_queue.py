@@ -169,5 +169,125 @@ class TestPriorityGate(unittest.TestCase):
         self.assertEqual(order, ["first", "bot", "api"])
 
 
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+def make_adaptive_gate(clock, mem_mb=20000, **kwargs):
+    params = dict(
+        max_concurrent=3, min_concurrent=1, initial_concurrent=2,
+        max_waiting=20, aging_seconds=3600, wait_timeout_seconds=10000,
+        clock=clock, adaptive=True,
+        mem_available_min_mb=2048, mem_reader=lambda: mem_mb,
+    )
+    params.update(kwargs)
+    return PriorityGate(**params)
+
+
+def run_job(gate, clock, duration, work_units=1):
+    with gate.acquire("high") as slot:
+        slot.report_work(work_units)
+        clock.advance(duration)
+
+
+class TestAdaptiveConcurrency(unittest.TestCase):
+    def test_slow_jobs_lower_limit_to_one(self):
+        clock = FakeClock()
+        gate = make_adaptive_gate(clock)
+        # 単独実行で基準を作る（正規化10秒）
+        run_job(gate, clock, 10)
+        self.assertEqual(gate.stats()["adaptive"]["limit"], 2)
+        # 処理が2倍に伸びた状態が続くと 2 -> 1 に下がる
+        for _ in range(8):
+            clock.advance(31)  # 変更間隔を空ける
+            run_job(gate, clock, 20)
+        self.assertEqual(gate.stats()["adaptive"]["limit"], 1)
+        self.assertEqual(gate.stats()["max_concurrent"], 1)
+
+    def test_fast_jobs_with_demand_raise_limit(self):
+        clock = FakeClock()
+        gate = make_adaptive_gate(clock, initial_concurrent=1)
+        run_job(gate, clock, 10)  # 基準
+        # 需要（待ち行列）がある状態を模す
+        gate._waiting_peak_since_eval = 3
+        for _ in range(16):
+            clock.advance(31)
+            gate._waiting_peak_since_eval = max(
+                gate._waiting_peak_since_eval, 1)
+            run_job(gate, clock, 10)
+        self.assertEqual(gate.stats()["adaptive"]["limit"], 3)
+
+    def test_no_demand_no_raise(self):
+        clock = FakeClock()
+        gate = make_adaptive_gate(clock, initial_concurrent=1)
+        for _ in range(16):
+            clock.advance(31)
+            run_job(gate, clock, 10)
+        self.assertEqual(gate.stats()["adaptive"]["limit"], 1)
+
+    def test_multiplayer_normalized_not_slow(self):
+        clock = FakeClock()
+        gate = make_adaptive_gate(clock)
+        run_job(gate, clock, 10)  # ソロ基準10秒
+        # 5人マルチ23秒は正規化すると約8.8秒で「遅い」扱いにならない
+        for _ in range(12):
+            clock.advance(31)
+            run_job(gate, clock, 23, work_units=5)
+        self.assertEqual(gate.stats()["adaptive"]["limit"], 2)
+
+    def test_memory_pressure_forces_minimum(self):
+        clock = FakeClock()
+        mem = {"mb": 20000}
+        gate = make_adaptive_gate(
+            clock, mem_reader=lambda: mem["mb"])
+        self.assertEqual(gate.stats()["max_concurrent"], 2)
+        mem["mb"] = 1000  # 閾値2048を下回る
+        clock.advance(6)  # メモリ読み取りキャッシュを切らす
+        stats = gate.stats()
+        self.assertEqual(stats["max_concurrent"], 1)
+        self.assertTrue(stats["adaptive"]["memory_forced"])
+        # 閾値超えでも1.5倍までは戻らない（ヒステリシス）
+        mem["mb"] = 2500
+        clock.advance(6)
+        self.assertEqual(gate.stats()["max_concurrent"], 1)
+        mem["mb"] = 20000
+        clock.advance(6)
+        self.assertEqual(gate.stats()["max_concurrent"], 2)
+
+    def test_adaptive_off_is_fixed(self):
+        clock = FakeClock()
+        gate = make_adaptive_gate(clock, adaptive=False,
+                                  initial_concurrent=3)
+        run_job(gate, clock, 10)
+        for _ in range(12):
+            clock.advance(31)
+            run_job(gate, clock, 30)
+        self.assertEqual(gate.stats()["max_concurrent"], 3)
+        self.assertFalse(gate.stats()["adaptive"]["enabled"])
+
+    def test_stats_shape(self):
+        clock = FakeClock()
+        gate = make_adaptive_gate(clock)
+        run_job(gate, clock, 10)
+        stats = gate.stats()
+        for key in ("running", "waiting_high", "waiting_low",
+                    "max_concurrent", "max_waiting"):
+            self.assertIn(key, stats)
+        adaptive = stats["adaptive"]
+        self.assertEqual(adaptive["limit"], 2)
+        self.assertEqual(adaptive["min_concurrent"], 1)
+        self.assertEqual(adaptive["limit_max"], 3)
+        self.assertAlmostEqual(adaptive["baseline_seconds"], 10.0)
+        self.assertIsNotNone(adaptive["recent_seconds"])
+        self.assertIsNotNone(adaptive["stretch"])
+
+
 if __name__ == "__main__":
     unittest.main()
