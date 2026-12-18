@@ -8,7 +8,8 @@
     "charCoefficient": 10,
     "cooldownSeconds": 60,
     "spamThresholdSeconds": 1,
-    "minMultiplier": 0.01
+    "minMultiplier": 0.01,
+    "mediaMinimumContentLength": 0
   },
   "voiceXp": {
     "intervalSeconds": 60,
