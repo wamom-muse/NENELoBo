@@ -11,6 +11,12 @@
 // - 同じVCへの開始通知は成功済みなら再送しない（参加のたびに
 //   叩かない）。失敗した場合は次の参加で再試行できる。
 // - シークレットはログに出さない。
+// - TTS親＋子BotのユーザーIDは内部API（GET /internal/tts/bots）から
+//   自動取得してキャッシュする。/child add で子を増やしても、
+//   NENELoBo側の設定変更・再起動なしで権限上書きへ追随する。
+//   TTS_BOT_USER_IDS は任意のフォールバックで、自動取得と和集合に
+//   なる（通常は未設定でよい）。取得失敗時はキャッシュ済み一覧で
+//   継続し、本体を壊さない。
 
 export function resolveTtsLinkConfig(env = process.env) {
   const url = (env.TTS_INTERNAL_API_URL || '').trim().replace(/\/+$/, '');
@@ -23,8 +29,8 @@ export function resolveTtsLinkConfig(env = process.env) {
     enabled: Boolean(url && secret),
     url,
     secret,
-    // 一時VC・聞き専テキストの権限上書きに含める TTS 親＋子BotのID。
-    // 連携の有効/無効とは独立に、設定があれば上書きへ反映する。
+    // 任意のフォールバックID。通常は内部APIから自動取得するので
+    // 未設定でよい。設定があれば自動取得分と和集合になる。
     botUserIds,
   };
 }
@@ -35,6 +41,12 @@ export function createTtsLink(config, deps = {}) {
   const timeoutMs = deps.timeoutMs ?? 3000;
   const retryDelayMs = deps.retryDelayMs ?? 1000;
   const enabled = Boolean(config?.enabled && config.url && config.secret);
+  const botIdsTtlMs = deps.botIdsTtlMs ?? 15000;
+  const fallbackBotUserIds = [...(config?.botUserIds ?? [])];
+  // 自動取得済みID（フォールバックとの和集合を保持する）
+  let cachedBotUserIds = [...fallbackBotUserIds];
+  let botIdsFetchedAt = 0;
+  let botIdsFetchInFlight = null;
   // 開始通知が成功した (guildId:voiceChannelId) の集合
   const active = new Set();
   const keyOf = (guildId, voiceChannelId) => `${guildId}:${voiceChannelId}`;
@@ -79,9 +91,65 @@ export function createTtsLink(config, deps = {}) {
     return { ok: false, status: 'unreachable' };
   }
 
+  // 親＋子BotのID一覧を内部APIから取得してキャッシュを更新する。
+  // 戻り値 { ids, changed, ok }。失敗時はキャッシュ済み一覧を返し
+  // changed=false（呼び出し側はそのまま継続できる）。
+  // TTL内は再取得しない（force で即時取得。開始通知の前など）。
+  async function refreshBotUserIds({ force = false } = {}) {
+    if (!enabled) return { ids: [...cachedBotUserIds], changed: false, ok: false };
+    if (!force && Date.now() - botIdsFetchedAt < botIdsTtlMs) {
+      return { ids: [...cachedBotUserIds], changed: false, ok: true };
+    }
+    if (botIdsFetchInFlight) return botIdsFetchInFlight;
+    botIdsFetchInFlight = (async () => {
+      try {
+        const response = await fetchImpl(`${config.url}/internal/tts/bots`, {
+          method: 'GET',
+          headers: { 'X-TTS-Internal-Secret': config.secret },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        let body = null;
+        try {
+          body = await response.json();
+        } catch {
+          /* JSONでない応答は失敗として扱う */
+        }
+        if (!response.ok || !Array.isArray(body?.bot_user_ids)) {
+          log.warn?.(
+            `[temp-channels] TTS Bot ID一覧の取得に失敗 (${response.status})。キャッシュ済み一覧で継続します`,
+          );
+          return { ids: [...cachedBotUserIds], changed: false, ok: false };
+        }
+        const fetched = body.bot_user_ids
+          .map((id) => String(id).trim())
+          .filter((id) => /^\d+$/.test(id));
+        const merged = [...new Set([...fallbackBotUserIds, ...fetched])];
+        const changed =
+          merged.length !== cachedBotUserIds.length ||
+          merged.some((id) => !cachedBotUserIds.includes(id));
+        cachedBotUserIds = merged;
+        botIdsFetchedAt = Date.now();
+        return { ids: [...cachedBotUserIds], changed, ok: true };
+      } catch (err) {
+        log.warn?.(
+          '[temp-channels] TTS Bot ID一覧の取得に失敗。キャッシュ済み一覧で継続します:',
+          err?.message ?? err,
+        );
+        return { ids: [...cachedBotUserIds], changed: false, ok: false };
+      } finally {
+        botIdsFetchInFlight = null;
+      }
+    })();
+    return botIdsFetchInFlight;
+  }
+
   return {
     enabled,
-    botUserIds: config?.botUserIds ?? [],
+    // 現在のキャッシュ済みID一覧（自動取得＋フォールバックの和集合）
+    get botUserIds() {
+      return [...cachedBotUserIds];
+    },
+    refreshBotUserIds,
 
     // 聞き専テキストの読み上げ開始を通知する。成功済みなら何もしない。
     async notifyStart(guildId, voiceChannelId, textChannelId) {
