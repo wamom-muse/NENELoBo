@@ -269,3 +269,18 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # LEVEL_DATA_DIR=
 # ログレベル（既定 INFO。DEBUG で詳細ログ）
 # LEVEL_LOG_LEVEL=
+
+# --- 一時チャンネル（temp-channels、チケット / 一時VC） ---
+# 既定で有効。設定は Discord 上の管理者コマンド（/ticket panel、
+# /temp-voice setup）で行い、状態は共有データボリューム内の
+# /app/data/temp-channels/state.json に保存される。
+# Bot のロールに「チャンネルの管理」と、個人部屋モードでは
+# 「メンバーを移動」権限が必要。手順は docs/operations.md 参照。
+# 無効化したいときだけ 0 にする
+# TEMP_CHANNELS_ENABLED=1
+# 対象ギルドを絞る場合のみ（カンマ区切り。未指定なら参加中の全ギルド）
+# TEMP_CHANNELS_GUILD_IDS=
+# 状態ファイルの置き場所（既定は共有データボリューム内）
+# TEMP_CHANNELS_DATA_DIR=
+# 最後の人が抜けてから個人部屋を消すまでの猶予（秒、既定5）
+# TEMP_CHANNELS_EMPTY_GRACE_SECONDS=5
