@@ -1,4 +1,4 @@
-"""limitedTimeMusics.json による期間外除外のテスト。
+"""song-pronu のフレーズ抽出と期間外除外のテスト。
 
 pronunciation.py は flask / requests / python-dotenv を import するが、
 除外ロジック自体はそれらに依存しないため、未インストール環境では
@@ -170,6 +170,34 @@ class BuildIntermediateDataTest(unittest.TestCase):
             finally:
                 pronunciation.SKIP_JSON = original_skip
         self.assertEqual([r["id"] for r in result], [1])
+
+
+class GeneratePhrasesTest(unittest.TestCase):
+    def test_small_kana_inside_phrase_is_kept(self):
+        # 小書き文字を含むフレーズも候補になる（フリック入力で打てるため）
+        self.assertEqual(pronunciation.generate_phrases("きゃく", 2), ["きゃ"])
+        self.assertEqual(
+            pronunciation.generate_phrases("がっこう", 2), ["がっ", "こう"]
+        )
+        self.assertEqual(pronunciation.generate_phrases("ふぉーる", 2), ["ふぉ"])
+        self.assertEqual(pronunciation.generate_phrases("しゃるる", 3), ["しゃる"])
+
+    def test_katakana_small_kana_is_normalized_and_kept(self):
+        self.assertEqual(pronunciation.generate_phrases("キャク", 2), ["きゃ"])
+        self.assertEqual(pronunciation.generate_phrases("ガッコウ", 2), ["がっ", "こう"])
+
+    def test_phrase_starting_with_small_kana_is_excluded(self):
+        # 「ゃく」「っこ」のように小書き文字で始まる断片は候補にしない
+        self.assertNotIn("ゃく", pronunciation.generate_phrases("きゃく", 2))
+        self.assertNotIn("っこ", pronunciation.generate_phrases("がっこう", 2))
+
+    def test_phrase_starting_with_long_vowel_mark_is_still_excluded(self):
+        self.assertEqual(pronunciation.generate_phrases("かーど", 2), ["かー"])
+
+    def test_symbols_are_still_excluded(self):
+        self.assertEqual(pronunciation.generate_phrases("きゃ・く", 2), ["きゃ"])
+        self.assertTrue(pronunciation.is_valid_phrase("きゃっ"))
+        self.assertFalse(pronunciation.is_valid_phrase("きゃ!"))
 
 
 if __name__ == "__main__":
