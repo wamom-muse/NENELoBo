@@ -31,6 +31,8 @@ const DEFAULT_CONFIG = {
     cooldownSeconds: 60,
     spamThresholdSeconds: 1,
     minMultiplier: 0.01,
+    // メディア（添付・スタンプ）投稿の最低文字数換算。0 で無効。
+    mediaMinimumContentLength: 0,
   },
   voiceXp: {
     intervalSeconds: 60,
@@ -104,9 +106,14 @@ export function createLogic(configPath) {
     return { lvl: n, base, nextReq };
   }
 
-  function calculateTextXp(contentLength, lastMessageTime, now = Date.now()) {
-    const { charCoefficient, cooldownSeconds, spamThresholdSeconds, minMultiplier } =
-      config.textXp;
+  function calculateTextXp(contentLength, lastMessageTime, now = Date.now(), options = {}) {
+    const {
+      charCoefficient,
+      cooldownSeconds,
+      spamThresholdSeconds,
+      minMultiplier,
+      mediaMinimumContentLength,
+    } = config.textXp;
     const diffSeconds = (now - lastMessageTime) / 1000;
 
     // --- 1. 時間係数の算出 ---
@@ -114,7 +121,13 @@ export function createLogic(configPath) {
     if (diffSeconds < spamThresholdSeconds) timeMultiplier = minMultiplier;
 
     // --- 2. 文字数ポイントの算出 ---
-    const charPoints = charCoefficient * Math.log10(contentLength + 1);
+    // メディア投稿は設定が有効な場合だけ最低文字数換算を適用する
+    // （画像・スタンプだけの投稿が文字数0でXPゼロになるのを防ぐ）。
+    const effectiveLength =
+      options.hasMedia && mediaMinimumContentLength > 0
+        ? Math.max(contentLength, mediaMinimumContentLength)
+        : contentLength;
+    const charPoints = charCoefficient * Math.log10(effectiveLength + 1);
 
     // --- 3. 最終経験値 ---
     return Math.round(charPoints * timeMultiplier);
@@ -124,22 +137,23 @@ export function createLogic(configPath) {
     const { intervalSeconds, rates } = config.voiceXp;
     const perSecond = (xpPerInterval) => xpPerInterval / intervalSeconds;
 
-    // 1. 基本的な無効化状態のチェック
-    if (member.voice.selfDeaf || member.voice.deaf) return perSecond(rates.deaf);
-    if (member.voice.selfMute || member.voice.mute) return perSecond(rates.muted);
-
     const channel = member.voice.channel;
     if (!channel) return 0;
 
-    // 2. 周囲のメンバーの状態を取得
+    // 1. 周囲の「人間」の状態を取得（Botは人数に数えない）
     const others = channel.members.filter(
       (m) => !m.user.bot && m.id !== member.id,
     );
 
-    // 3. 状況に応じたレート決定
+    // 2. 人間が自分1人だけ（他はBotだけ）なら、ミュート/デフ状態に
+    //    かかわらずぼっち判定を優先する
     if (others.size === 0) {
       return perSecond(rates.alone);
     }
+
+    // 3. 自身の無効化状態のチェック
+    if (member.voice.selfDeaf || member.voice.deaf) return perSecond(rates.deaf);
+    if (member.voice.selfMute || member.voice.mute) return perSecond(rates.muted);
 
     const hasActiveListener = others.some(
       (m) => !m.voice.selfDeaf && !m.voice.deaf,
