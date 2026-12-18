@@ -27,7 +27,7 @@ class FakeMessage {
 }
 
 class FakeChannel {
-  constructor(guild, { id, name, type, parentId = null, userLimit = 0 }) {
+  constructor(guild, { id, name, type, parentId = null, userLimit = 0, overwrites = [] }) {
     this.guild = guild;
     this.id = id ?? String(channelSeq++);
     this.name = name;
@@ -39,12 +39,25 @@ class FakeChannel {
     this.sent = [];
     this.deleted = false;
     this.overwriteEdits = [];
+    this.overwriteSets = [];
+    const toEntry = (o) => ({
+      id: o.id,
+      type: o.type,
+      allow: { bitfield: (o.allow ?? []).reduce((bits, f) => bits | BigInt(f), 0n) },
+      deny: { bitfield: (o.deny ?? []).reduce((bits, f) => bits | BigInt(f), 0n) },
+    });
     this.permissionOverwrites = {
+      cache: new Map(overwrites.map((o) => [o.id, toEntry(o)])),
       edit: async (targetId, options) => {
         this.overwriteEdits.push({ targetId, options });
       },
       delete: async (targetId) => {
         this.overwriteEdits.push({ targetId, options: null });
+        this.permissionOverwrites.cache.delete(targetId);
+      },
+      set: async (list) => {
+        this.overwriteSets.push(list);
+        this.permissionOverwrites.cache = new Map(list.map((o) => [o.id, toEntry(o)]));
       },
     };
     const channel = this;
@@ -81,6 +94,10 @@ class FakeChannel {
   }
   async setUserLimit(number) {
     this.userLimit = number;
+    return this;
+  }
+  async setBitrate(bitrate) {
+    this.bitrate = bitrate;
     return this;
   }
 }
@@ -131,7 +148,9 @@ function makeWorld() {
         type: options.type,
         parentId: options.parent ?? null,
         userLimit: options.userLimit ?? 0,
+        overwrites: options.permissionOverwrites ?? [],
       });
+      if (options.bitrate) channel.bitrate = options.bitrate;
       channel.createOptions = options;
       cache.set(channel.id, channel);
       return channel;
@@ -145,15 +164,18 @@ function makeWorld() {
   const bot = new FakeMember(guild, { id: 'bot', username: 'NENELoBo', admin: true, bot: true });
   guild.members.me = bot;
 
-  const addChannel = (name, type, parentId = null) => {
-    const channel = new FakeChannel(guild, { name, type, parentId });
+  const addChannel = (name, type, parentId = null, overwrites = []) => {
+    const channel = new FakeChannel(guild, { name, type, parentId, overwrites });
     cache.set(channel.id, channel);
     return channel;
   };
   const category = addChannel('カテゴリ', ChannelType.GuildCategory);
   const panelChannel = addChannel('相談受付', ChannelType.GuildText, category.id);
   const logChannel = addChannel('チケット記録', ChannelType.GuildText, category.id);
-  const trigger = addChannel('VC1', ChannelType.GuildVoice, category.id);
+  const trigger = addChannel('VC1', ChannelType.GuildVoice, category.id, [
+    { id: 'everyone', type: 0, allow: [P.Connect], deny: [P.ViewChannel, P.Speak] },
+    { id: 'verified-role', type: 0, allow: [P.ViewChannel, P.Speak], deny: [] },
+  ]);
 
   const admin = new FakeMember(guild, { id: 'admin', username: 'admin', admin: true });
   const staff = new FakeMember(guild, { id: 'staff', username: 'staff', roles: ['staff-role'] });
@@ -239,6 +261,29 @@ function fakeInteraction(world, { member, channel, commandName, subcommand, opti
       interaction.modal = modal;
     },
   };
+  return interaction;
+}
+
+function overwriteFor(channel, id) {
+  const entry = channel.permissionOverwrites.cache.get(id);
+  if (!entry) return null;
+  return {
+    allow: entry.allow.bitfield,
+    deny: entry.deny.bitfield,
+    allows: (flag) => (entry.allow.bitfield & flag) === flag,
+    denies: (flag) => (entry.deny.bitfield & flag) === flag,
+  };
+}
+
+async function setupTempVoice(world, options) {
+  const interaction = fakeInteraction(world, {
+    member: world.members.admin,
+    channel: world.panelChannel,
+    commandName: 'temp-voice',
+    subcommand: 'setup',
+    options: { channel: world.trigger, ...options },
+  });
+  await world.service.handleInteraction(interaction);
   return interaction;
 }
 
@@ -510,11 +555,10 @@ test('一時VC owner操作: rename/lock/limit/owner と権限チェック', asyn
     });
     await service.handleInteraction(lock);
     assert.equal(service.state.tempVoices[roomId].locked, true);
-    assert.ok(
-      room.overwriteEdits.some(
-        (edit) => edit.targetId === 'everyone' && edit.options?.Connect === false,
-      ),
-    );
+    // 鍵付きでは引き継いだ認証済みロールの接続も塞がれ、参加者は入れる
+    assert.ok(overwriteFor(room, 'verified-role').denies(P.Connect));
+    assert.ok(overwriteFor(room, 'everyone').denies(P.Connect));
+    assert.ok(overwriteFor(room, 'user1').allows(P.Connect));
 
     const limit = fakeInteraction(world, {
       member: members.user1,
@@ -535,6 +579,120 @@ test('一時VC owner操作: rename/lock/limit/owner と権限チェック', asyn
     });
     await service.handleInteraction(transfer);
     assert.equal(service.state.tempVoices[roomId].ownerId, 'user2');
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('一時VC access既定: 入口VCの権限を引き継ぎ認証済みロールが入れる', async () => {
+  const world = makeWorld();
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'owner', text_visibility: 'everyone' });
+    await joinVoice(world, members.user1, trigger);
+    const [roomId, record] = Object.entries(service.state.tempVoices)[0];
+    const room = world.guild.channels.cache.get(roomId);
+    // 入口VCの上書き（everyoneは見えない・認証済みは見えて話せる）を引き継ぐ
+    assert.ok(overwriteFor(room, 'everyone').denies(P.ViewChannel));
+    assert.ok(overwriteFor(room, 'verified-role').allows(P.ViewChannel));
+    assert.ok(overwriteFor(room, 'verified-role').allows(P.Speak));
+    // 所有者は接続も発言もできる
+    assert.ok(overwriteFor(room, 'user1').allows(P.Connect));
+    assert.ok(overwriteFor(room, 'user1').allows(P.Speak));
+    // 聞き専（VCに入れる人全員）も認証済みだけが見て書ける
+    const text = world.guild.channels.cache.get(record.textChannelId);
+    assert.ok(overwriteFor(text, 'everyone').denies(P.ViewChannel));
+    assert.ok(overwriteFor(text, 'verified-role').allows(P.SendMessages));
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('一時VC access指定: allowed_role/staff_role/bitrateと鍵の付け外し', async () => {
+  const world = makeWorld();
+  const { service, members, trigger } = world;
+  try {
+    // allowed_role 無しの access=role は弾かれる
+    const rejected = await setupTempVoice(world, { mode: 'owner', access: 'role' });
+    assert.match(rejected.replies[0].content, /allowed_role/);
+    assert.equal(service.state.voiceSetups[trigger.id], undefined);
+
+    await setupTempVoice(world, {
+      mode: 'owner',
+      access: 'role',
+      allowed_role: { id: 'verified-role' },
+      staff_role: { id: 'staff-role' },
+      bitrate: 96,
+    });
+    await joinVoice(world, members.user1, trigger);
+    const [roomId] = Object.entries(service.state.tempVoices)[0];
+    const room = world.guild.channels.cache.get(roomId);
+    assert.equal(room.bitrate, 96000);
+    assert.ok(overwriteFor(room, 'everyone').denies(P.ViewChannel));
+    assert.ok(overwriteFor(room, 'everyone').denies(P.Connect));
+    assert.ok(overwriteFor(room, 'verified-role').allows(P.Connect));
+    assert.ok(overwriteFor(room, 'staff-role').allows(P.Connect));
+
+    // 担当ロールは所有者でなくても操作できる。鍵で許可ロールも塞がれる
+    await joinVoice(world, members.staff, room);
+    const lock = fakeInteraction(world, {
+      member: members.staff,
+      channel: world.panelChannel,
+      commandName: 'temp-voice',
+      subcommand: 'lock',
+    });
+    await service.handleInteraction(lock);
+    assert.ok(overwriteFor(room, 'verified-role').denies(P.Connect));
+    assert.ok(overwriteFor(room, 'staff-role').allows(P.Connect));
+    assert.ok(overwriteFor(room, 'user1').allows(P.Connect));
+
+    // 鍵を外すと access 設定どおりに戻る
+    const unlock = fakeInteraction(world, {
+      member: members.staff,
+      channel: world.panelChannel,
+      commandName: 'temp-voice',
+      subcommand: 'unlock',
+    });
+    await service.handleInteraction(unlock);
+    assert.ok(overwriteFor(room, 'verified-role').allows(P.Connect));
+    assert.ok(!overwriteFor(room, 'verified-role').denies(P.Connect));
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('一時VC access修理: 旧記録の部屋は起動時整合で入口VCの権限を引き継ぐ', async () => {
+  const world = makeWorld();
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'overflow' });
+    await joinVoice(world, members.user1, trigger);
+    const [cloneId, record] = Object.entries(service.state.tempVoices)[0];
+    const clone = world.guild.channels.cache.get(cloneId);
+    assert.ok(overwriteFor(clone, 'verified-role').allows(P.ViewChannel));
+
+    // access 導入前の状態（Botだけの上書き・版数なし）を再現する
+    delete service.state.voiceSetups[trigger.id].accessVersion;
+    delete record.accessVersion;
+    clone.permissionOverwrites.cache = new Map([
+      [
+        'bot',
+        {
+          id: 'bot',
+          type: 1,
+          allow: { bitfield: P.ViewChannel },
+          deny: { bitfield: 0n },
+        },
+      ],
+    ]);
+    await service.reconcileGuild(world.guild);
+    assert.ok(overwriteFor(clone, 'verified-role').allows(P.ViewChannel));
+    assert.ok(overwriteFor(clone, 'everyone').denies(P.ViewChannel));
+    assert.equal(record.accessVersion, 1);
+    assert.equal(service.state.voiceSetups[trigger.id].accessVersion, 1);
   } finally {
     service.stop();
     fs.rmSync(world.dataDir, { recursive: true, force: true });
