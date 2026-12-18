@@ -75,7 +75,7 @@ cd ~/NENELoBo-live
 bash ./update.sh bot bot-mini dashboard
 ```
 
-5. Discord で `/dashboard` を実行し、リンクからログインできること、
+5. Discord で `/nenelobo dashboard`（mini の場合は `/dashboard`）を実行し、リンクからログインできること、
    自分のリザルトが一覧に出ることを確認する。
 
 トークン登録済みのユーザーが投稿したリザルトには「プロセカレートへ送信」
