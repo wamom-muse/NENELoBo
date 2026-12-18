@@ -301,6 +301,19 @@ def is_pure_hiragana(phrase: str) -> bool:
     return not any(char in impure_chars for char in phrase)
 
 
+def phrase_priority_key(phrase: str):
+    """同じ文字数の候補同士の優先順位（小さいほど優先）。
+
+    1. 小書き文字の数が少ないもの
+    2. 先頭が小書き文字でないもの
+
+    同点の場合は呼び出し側の安定ソートで出現順を保つ。
+    """
+    small_count = sum(1 for char in phrase if char in SMALL_KANA)
+    starts_with_small = bool(phrase) and phrase[0] in SMALL_KANA
+    return (small_count, starts_with_small)
+
+
 def run_hash_generation_system(intermediate_data):
     print("Step 1: Counting all possible phrases...")
     all_possible_hashes = []
@@ -323,10 +336,17 @@ def run_hash_generation_system(intermediate_data):
 
                 if pure_phrases:
                     # 清音のみの候補があるなら、それだけを採用
-                    song["search_phrases"] = pure_phrases
+                    candidates = pure_phrases
                 else:
                     # 全候補に濁点があるなら、仕方ないのでそのまま採用
-                    song["search_phrases"] = unique_phrases
+                    candidates = unique_phrases
+
+                # 先頭（search_phrases[0]）が打ちやすいものになるよう、
+                # 小書き文字の少なさ → 先頭が小書き文字でない順に並べる。
+                # 安定ソートなので同点は出現順のまま。
+                song["search_phrases"] = sorted(
+                    candidates, key=phrase_priority_key
+                )
 
                 song["phrases_count"] = n
                 found = True
