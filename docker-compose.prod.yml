@@ -11,6 +11,13 @@ services:
       # （LAN IP・ufw 手順は不要。シークレットは .env の
       # TTS_INTERNAL_API_SECRET を env_file 経由で共有する）
       - TTS_INTERNAL_API_URL=http://tts-bot:50036
+      # Bump読み上げ通知の宛先（名前はIPだが実体はフルURL）。
+      # 同居構成では compose ネットワーク内の tts-bot が既定で、
+      # .env に TO_TTS_BOT_IP を書いた場合だけ上書きされる。
+      # シークレットは .env の TTS_BUMP_SERVER_SECRET 一本で、
+      # 送信側（bot）と受信側（tts-bot）の両方へ同じ値が渡る。
+      - TO_TTS_BOT_IP=${TO_TTS_BOT_IP:-http://tts-bot:50030/bump}
+      - TTS_BUMP_SERVER_SECRET=${TTS_BUMP_SERVER_SECRET:-}
     ports:
       # 認証（verify）Webサーバー。既定は localhost バインド。
       # cloudflared がコンテナで動く環境では .env の VERIFY_BIND に
@@ -57,7 +64,9 @@ services:
       - TTS_INTERNAL_API_PORT=50036
       - BUMP_SERVER_ENABLED=${TTS_BUMP_SERVER_ENABLED:-false}
       - BUMP_SERVER_HOST=0.0.0.0
-      - BUMP_SERVER_PORT=${TTS_BUMP_SERVER_PORT:-50030}
+      # BumpServer の待機はコンテナ間（bot→tts-bot）だけ。
+      # ホストへはポート公開しない。
+      - BUMP_SERVER_PORT=50030
       - BUMP_SERVER_SECRET=${TTS_BUMP_SERVER_SECRET:-}
     volumes:
       # 既存のホスト実パスをそのまま使う（移行でデータは動かさない）
@@ -65,9 +74,6 @@ services:
       # tts-api と共有する音声キャッシュ
       - ${TTS_BOT_CACHE_DIR:-/home/wamom/SimpleTTSBot/voice_cache}:/app/voice_cache
       - ${TTS_BOT_EXTRA_DIR:-/home/wamom/SimpleTTSBot/Extra}:/app/Extra:ro
-    ports:
-      # BumpServer 用（無効時は誰も待ち受けない）。既定 localhost のみ
-      - "${TTS_BUMP_BIND:-127.0.0.1}:${TTS_BUMP_SERVER_PORT:-50030}:50030"
     healthcheck:
       test:
         - CMD
