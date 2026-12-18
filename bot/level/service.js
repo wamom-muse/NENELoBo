@@ -984,7 +984,11 @@ logger.info(
     try {
       const now = Date.now();
       const lastTime = lastMessageTimes.get(message.author.id) || 0;
-      const addedXp = logic.calculateTextXp(message.content.length, lastTime, now);
+      const hasMedia =
+        (message.attachments?.size ?? 0) > 0 || (message.stickers?.size ?? 0) > 0;
+      const addedXp = logic.calculateTextXp(message.content.length, lastTime, now, {
+        hasMedia,
+      });
       if (addedXp < 1) return;
 
       lastMessageTimes.set(message.author.id, now);

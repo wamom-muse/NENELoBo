@@ -67,7 +67,17 @@ function mockMember({ selfMute = false, selfDeaf = false, others = [] } = {}) {
 }
 
 test('calculateVoiceXpRate: 状態ごとの秒間レート（interval 60秒）', () => {
-  assert.equal(logic.calculateVoiceXpRate(mockMember({ selfDeaf: true })), 0);
+  // 人間が他にいる場合のデフ/ミュート
+  assert.equal(
+    logic.calculateVoiceXpRate(mockMember({ selfDeaf: true, others: [{}] })),
+    0,
+  );
+  assert.equal(
+    logic.calculateVoiceXpRate(mockMember({ selfMute: true, others: [{}] })),
+    1 / 60,
+  );
+  // ぼっち判定がデフ/ミュートより優先される（aloneレート）
+  assert.equal(logic.calculateVoiceXpRate(mockMember({ selfDeaf: true })), 1 / 60);
   assert.equal(logic.calculateVoiceXpRate(mockMember({ selfMute: true })), 1 / 60);
   // 一人だけ
   assert.equal(logic.calculateVoiceXpRate(mockMember()), 1 / 60);
@@ -85,6 +95,72 @@ test('calculateVoiceXpRate: 状態ごとの秒間レート（interval 60秒）',
     logic.calculateVoiceXpRate(mockMember({ others: [{ selfDeaf: true }] })),
     1 / 60,
   );
+});
+
+test('calculateVoiceXpRate: Botのみ同室はミュート/デフでもぼっち判定', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'level-logic-'));
+  const configPath = path.join(dir, 'logic.json');
+  // 判定の区別が付くよう、レートごとに異なるダミー値を入れる
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      voiceXp: {
+        intervalSeconds: 60,
+        rates: { deaf: 2, muted: 3, alone: 7, listener: 11, speaker: 13 },
+      },
+    }),
+  );
+  try {
+    const custom = createLogic(configPath);
+    const botsOnly = [{ bot: true }, { bot: true }];
+    // ミュート＋人間0人（Botのみ）→ alone
+    assert.equal(
+      custom.calculateVoiceXpRate(mockMember({ selfMute: true, others: botsOnly })),
+      7 / 60,
+    );
+    // デフ＋人間0人（Botのみ）→ alone
+    assert.equal(
+      custom.calculateVoiceXpRate(mockMember({ selfDeaf: true, others: botsOnly })),
+      7 / 60,
+    );
+    // ミュート＋人間が他にいる → muted（従来通り）
+    assert.equal(
+      custom.calculateVoiceXpRate(mockMember({ selfMute: true, others: [{}] })),
+      3 / 60,
+    );
+    // デフ＋人間が他にいる → deaf（従来通り）
+    assert.equal(
+      custom.calculateVoiceXpRate(mockMember({ selfDeaf: true, others: [{}] })),
+      2 / 60,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('calculateTextXp: メディア最低文字数換算は設定時のみメディア投稿に効く', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'level-logic-'));
+  const configPath = path.join(dir, 'logic.json');
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ textXp: { mediaMinimumContentLength: 9 } }),
+  );
+  try {
+    const custom = createLogic(configPath);
+    const now = 1_000_000_000;
+    const longAgo = now - 10 * 60 * 1000;
+    // メディア有り・文字数0 → 9文字換算: 10 * log10(10) = 10
+    assert.equal(custom.calculateTextXp(0, longAgo, now, { hasMedia: true }), 10);
+    // メディア無しでは最低換算は効かない
+    assert.equal(custom.calculateTextXp(0, longAgo, now, { hasMedia: false }), 0);
+    assert.equal(custom.calculateTextXp(0, longAgo, now), 0);
+    // 実文字数が最低換算より長ければ実文字数が優先される
+    assert.equal(custom.calculateTextXp(100, longAgo, now, { hasMedia: true }), 20);
+    // 設定0（デフォルト）ではメディア有りでも従来通り
+    assert.equal(logic.calculateTextXp(0, longAgo, now, { hasMedia: true }), 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('createLogic: config/logic.json の係数で上書きでき、壊れた値は無視される', () => {
