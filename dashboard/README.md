@@ -2,7 +2,7 @@
 
 投稿者本人が自分のリザルトを確認・修正し、確定したものだけを
 本人の SEKAI rec 連携トークンで送信するための Web サービス。
-`/dashboard` コマンドが案内する `https://nenelobo.wamom.f5.si` で公開する。
+`/nenelobo dashboard`（mini は `/dashboard`）コマンドが案内する `https://nenelobo.wamom.f5.si` で公開する。
 
 ## 仕組み
 
