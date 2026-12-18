@@ -6,6 +6,12 @@ services:
       # /songpick 用の楽曲マスターデータとジャケット（読み取り専用）
       - /mnt/hdd1/services/nenelobo-assets:/app/assets:ro
     env_file: .env
+    ports:
+      # 認証（verify）Webサーバー。既定は localhost バインド。
+      # cloudflared がコンテナで動く環境では .env の VERIFY_BIND に
+      # ホストの LAN IP を設定し、Tunnel の宛先も http://<LAN IP>:53752 にする
+      # （LAN に開くので ufw で LAN 内のみ許可。dashboard の DASHBOARD_BIND と同じ方式）
+      - "${VERIFY_BIND:-127.0.0.1}:53752:53752"
     depends_on:
       - python-result-calc
       - announce-fetcher
