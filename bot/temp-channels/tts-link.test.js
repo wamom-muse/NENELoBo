@@ -138,3 +138,57 @@ test('TTS連携: conflict / no_free_child はリトライしない', async () =>
   assert.equal((await link.notifyStart('g1', 'v2', 't2')).status, 'started');
   assert.equal(calls.length, 3);
 });
+
+test('TTS連携: Bot ID一覧を自動取得し、キャッシュとforce更新が効く', async () => {
+  const config = resolveTtsLinkConfig({
+    TTS_INTERNAL_API_URL: 'http://127.0.0.1:50036',
+    TTS_INTERNAL_API_SECRET: 'secret-value',
+    // 任意フォールバックは自動取得分と和集合になる
+    TTS_BOT_USER_IDS: '999',
+  });
+  const { calls, fetchImpl } = fakeFetch([
+    { ok: true, status: 200, body: { status: 'ok', bot_user_ids: ['100', '201'] } },
+    { ok: true, status: 200, body: { status: 'ok', bot_user_ids: ['100', '201', '202'] } },
+  ]);
+  const link = createTtsLink(config, { fetchImpl, log: silentLog });
+  assert.deepEqual(link.botUserIds, ['999']);
+
+  const first = await link.refreshBotUserIds();
+  assert.equal(first.ok, true);
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.ids, ['999', '100', '201']);
+  assert.equal(calls[0].url, 'http://127.0.0.1:50036/internal/tts/bots');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers['X-TTS-Internal-Secret'], 'secret-value');
+
+  // TTL内は再取得しない
+  const cached = await link.refreshBotUserIds();
+  assert.equal(cached.changed, false);
+  assert.equal(calls.length, 1);
+
+  // /child add 直後は force で新しい子を取り込む
+  const forced = await link.refreshBotUserIds({ force: true });
+  assert.equal(forced.changed, true);
+  assert.deepEqual(link.botUserIds, ['999', '100', '201', '202']);
+});
+
+test('TTS連携: Bot ID取得失敗時はキャッシュ済み一覧で継続する', async () => {
+  const config = resolveTtsLinkConfig({
+    TTS_INTERNAL_API_URL: 'http://127.0.0.1:50036',
+    TTS_INTERNAL_API_SECRET: 'secret-value',
+  });
+  const { fetchImpl } = fakeFetch([
+    { ok: true, status: 200, body: { status: 'ok', bot_user_ids: ['100'] } },
+    new Error('ECONNREFUSED'),
+    { ok: false, status: 401, body: { status: 'unauthorized' } },
+  ]);
+  const link = createTtsLink(config, { fetchImpl, log: silentLog });
+  assert.deepEqual((await link.refreshBotUserIds()).ids, ['100']);
+  const failed = await link.refreshBotUserIds({ force: true });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.changed, false);
+  assert.deepEqual(failed.ids, ['100']);
+  const unauthorized = await link.refreshBotUserIds({ force: true });
+  assert.equal(unauthorized.ok, false);
+  assert.deepEqual(link.botUserIds, ['100']);
+});
