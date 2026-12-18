@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>最終確認</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+</head>
+<body>
+  <div class="card">
+    <span class="badge success">クイズ全問正解！</span>
+    <h1>最後に認証をしてください</h1>
+    <% if (typeof error !== 'undefined' && error) { %>
+      <p class="error-text"><%= error %></p>
+    <% } %>
+    <form method="POST" action="/captcha/verify">
+      <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+      <div class="cf-turnstile" data-sitekey="<%= siteKey %>"></div>
+      <button type="submit">認証を完了する</button>
+    </form>
+  </div>
+</body>
+</html>
