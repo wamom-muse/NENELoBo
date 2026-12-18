@@ -15,10 +15,12 @@ for (const slot of ['0', '3', '6', '9', '12', '15', '18', '22']) {
   process.env[`THREAD_HOLIDAY_${slot}`] = 'thread-channel';
 }
 delete process.env.TO_TTS_BOT_IP;
+delete process.env.TTS_BUMP_SERVER_SECRET;
 
 const {
   buildNextBumpState,
   decideBumpRestore,
+  notifyTtsBump,
   setupNextBumpOnStartup,
   stopBumpCountdown
 } = await import('./BumpNotice.js');
@@ -211,4 +213,62 @@ test('再起動復元: カウントダウンメッセージが無ければ1回�
   await setupNextBumpOnStartup(client);
   assert.equal(client.sent.length, 1);
   stopBumpCountdown();
+});
+
+// BumpServer への通知。認証ヘッダーが付かないと受信側で弾かれる
+// （シークレット未設定では待ち受け自体しない）ため、送信側の
+// ヘッダー付与をここで固定する。
+test('notifyTtsBump: シークレットがあれば X-Bump-Secret ヘッダーを付ける', async () => {
+  const calls = [];
+  const ok = await notifyTtsBump(
+    { message: 'Bumpされました！', guildId: 'guild-1' },
+    {
+      url: 'http://tts-bot:50030/bump',
+      secret: 'test-secret',
+      fetchImpl: async (url, options) => {
+        calls.push({ url, options });
+        return { ok: true, status: 200, text: async () => 'ok' };
+      }
+    }
+  );
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://tts-bot:50030/bump');
+  assert.equal(calls[0].options.headers['X-Bump-Secret'], 'test-secret');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    guild_id: 'guild-1',
+    message: 'Bumpされました！'
+  });
+});
+
+test('notifyTtsBump: シークレット未設定ならヘッダーを付けない', async () => {
+  const calls = [];
+  const ok = await notifyTtsBump(
+    { message: 'Bumpできます！', guildId: 'guild-1' },
+    {
+      url: 'http://tts-bot:50030/bump',
+      secret: undefined,
+      fetchImpl: async (url, options) => {
+        calls.push({ url, options });
+        return { ok: true, status: 200, text: async () => 'ok' };
+      }
+    }
+  );
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.ok(!('X-Bump-Secret' in calls[0].options.headers));
+});
+
+test('notifyTtsBump: 宛先未設定なら送信しない', async () => {
+  let called = false;
+  const ok = await notifyTtsBump(
+    { message: 'Bumpできます！', guildId: 'guild-1' },
+    {
+      url: undefined,
+      secret: 'test-secret',
+      fetchImpl: async () => { called = true; }
+    }
+  );
+  assert.equal(ok, false);
+  assert.equal(called, false);
 });
