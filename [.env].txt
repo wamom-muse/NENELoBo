@@ -296,8 +296,9 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # ufw で LAN 内のみ許可し、Cloudflare Tunnel 等では公開しない。
 # TTS_INTERNAL_API_URL=http://<ホストのLAN IP>:50036
 # TTS_INTERNAL_API_SECRET=
-# TTS親＋子BotのユーザーID（カンマ区切り）。一時VCと聞き専テキストの
-# 権限上書きに含め、接続・発言・閲覧できるようにする。
+# TTS親＋子BotのユーザーIDは内部APIから自動取得するので通常は不要。
+# 何らかの理由で手動でも足したい場合だけ、カンマ区切りで書く
+# （自動取得分と和集合になる任意のフォールバック）。
 # TTS_BOT_USER_IDS=
 
 # --- 自動モデレーション（automod、検知専用） ---
