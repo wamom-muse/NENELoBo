@@ -142,7 +142,7 @@ DASHBOARD_TOKEN_ENCRYPTION_KEY=
 # 届かないため、ホストの LAN IP を設定し、Tunnel の宛先も
 # http://<LAN IP>:53751 にする。LAN に開くので ufw で LAN 内のみ許可すること
 DASHBOARD_BIND=
-# /dashboard コマンドが返すURL（未設定なら DASHBOARD_PUBLIC_URL と同じ想定の既定値）
+# /nenelobo dashboard コマンドが返すURL（未設定なら DASHBOARD_PUBLIC_URL と同じ想定の既定値）
 DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # 「プロセカレートへ送信」ボタン用の内部API（bot/bot-mini → dashboard）。
 # 共有シークレットは未設定なら DASHBOARD_SESSION_SECRET から導出されるため
