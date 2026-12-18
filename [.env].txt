@@ -284,3 +284,17 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # TEMP_CHANNELS_DATA_DIR=
 # 最後の人が抜けてから個人部屋を消すまでの猶予（秒、既定5）
 # TEMP_CHANNELS_EMPTY_GRACE_SECONDS=5
+
+# --- 自動モデレーション（automod、検知専用） ---
+# 第一段階は処罰なしで、怪しい投稿をログチャンネルへ流すだけ。
+# Discord 標準 AutoMod との役割分担や推奨設定は docs/automod.md 参照。
+# 検知ログの投稿先チャンネルID（未設定なら機能自体が無効）
+# AUTOMOD_LOG_CHANNEL_ID=
+# 対象ギルドを絞る場合のみ（カンマ区切り。未指定なら参加中の全ギルド）
+# AUTOMOD_GUILD_IDS=
+# 検知対象から外すロールID（カンマ区切り。管理者・メッセージ管理権限は常に除外）
+# AUTOMOD_EXEMPT_ROLE_IDS=
+# 認証済みロールID（指定すると未所持メンバーのリンク投稿も検知する）
+# AUTOMOD_VERIFIED_ROLE_ID=
+# 無効化したいときだけ 0 にする
+# AUTOMOD_ENABLED=1
