@@ -134,6 +134,16 @@ test('コマンド定義: /ticket と /temp-voice のサブコマンドが揃っ
   const setup = commands[1].options.find((o) => o.name === 'setup');
   const mode = setup.options.find((o) => o.name === 'mode');
   assert.deepEqual(mode.choices.map((c) => c.value), ['owner', 'overflow']);
+  const access = setup.options.find((o) => o.name === 'access');
+  assert.deepEqual(access.choices.map((c) => c.value), [
+    'inherit',
+    'role',
+    'everyone',
+    'private',
+  ]);
+  for (const name of ['allowed_role', 'staff_role', 'bitrate']) {
+    assert.ok(setup.options.some((o) => o.name === name), name);
+  }
   // Discord の上限（説明100文字・選択肢名100文字）に収まること
   for (const command of commands) {
     assert.ok(command.description.length <= 100);
