@@ -285,6 +285,7 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # 最後の人が抜けてから個人部屋を消すまでの猶予（秒、既定5）
 # TEMP_CHANNELS_EMPTY_GRACE_SECONDS=5
 
+
 # --- TTS-Bot 連携＋同居（temp-voice 自動読み上げ） ---
 # TTS-Bot 本体は compose の tts-bot サービスとして同居し、bot は
 # tts-bot の healthcheck（内部API healthz）が通るまで起動を待つ。
@@ -315,6 +316,7 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # TTS_BUMP_SERVER_ENABLED=true
 # TTS_BUMP_SERVER_SECRET=
 # TO_TTS_BOT_IP=http://tts-bot:50030/bump
+
 # TTS親＋子BotのユーザーIDは内部APIから自動取得するので通常は不要。
 # 何らかの理由で手動でも足したい場合だけ、カンマ区切りで書く
 # （自動取得分と和集合になる任意のフォールバック）。

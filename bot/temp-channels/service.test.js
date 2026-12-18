@@ -804,3 +804,61 @@ test('TTS連携: 聞き専なし・Bot参加では開始通知しない', async 
     fs.rmSync(world.dataDir, { recursive: true, force: true });
   }
 });
+
+test('TTS連携: /child addで増えた子が既存部屋の上書きへ自動追随する', async () => {
+  const calls = [];
+  let ids = ['tts-parent'];
+  let changed = false;
+  const ttsLink = {
+    enabled: true,
+    get botUserIds() {
+      return [...ids];
+    },
+    calls,
+    async refreshBotUserIds() {
+      const wasChanged = changed;
+      changed = false;
+      return { ids: [...ids], changed: wasChanged, ok: true };
+    },
+    async notifyStart(guildId, voiceChannelId, textChannelId) {
+      calls.push(['start', guildId, voiceChannelId, textChannelId]);
+      return { ok: true, status: 'started' };
+    },
+    async notifyStop(guildId, voiceChannelId) {
+      calls.push(['stop', guildId, voiceChannelId]);
+      return { ok: true, status: 'stopped' };
+    },
+  };
+  const world = makeWorld(ttsLink);
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'overflow' });
+    await joinVoice(world, members.user1, trigger);
+    const [cloneId, record] = Object.entries(service.state.tempVoices)[0];
+    const clone = world.guild.channels.cache.get(cloneId);
+    assert.ok(overwriteFor(clone, 'tts-parent').allows(P.Connect));
+    assert.equal(overwriteFor(clone, 'tts-child2'), null);
+
+    // /child add で子が増えた想定。NENELoBo側の設定変更・再起動なしで、
+    // 次の参加（開始通知の前）に既存部屋の上書きへ反映される
+    ids = ['tts-parent', 'tts-child2'];
+    changed = true;
+    await joinVoice(world, members.user2, clone);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.ok(overwriteFor(clone, 'tts-child2').allows(P.Connect));
+    assert.ok(overwriteFor(clone, 'tts-child2').allows(P.Speak));
+    const cloneText = world.guild.channels.cache.get(record.textChannelId);
+    assert.ok(overwriteFor(cloneText, 'tts-child2').allows(P.ViewChannel));
+    // 入口VC自体にも新しい子の接続許可が足される
+    assert.ok(
+      trigger.overwriteEdits.some(
+        (edit) => edit.targetId === 'tts-child2' && edit.options?.Connect === true,
+      ),
+    );
+    assert.deepEqual(calls.at(-1), ['start', 'guild1', cloneId, record.textChannelId]);
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
