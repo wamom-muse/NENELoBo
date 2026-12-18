@@ -157,18 +157,23 @@ def katakana_to_hiragana(text: str) -> str:
     return text.translate(mapping)
 
 
+# 小書き文字。フリック入力では小文字化がすぐ打てるため、フレーズ内に
+# 含まれるものは除外しない（先頭に来るものだけ generate_phrases で除く）。
+SMALL_KANA = "ぁぃぅぇぉっゃゅょゎゕゖ"
+
+
 def is_valid_phrase(phrase: str) -> bool:
     """
-    フレーズが許可された「打ちやすいひらがな」と「ー」のみで構成されているか判定。
-    小書き文字（ぁぃぅぇぉゃゅょっ）は generate_phrases 側で除外済み。
+    フレーズが許可された「打ちやすいひらがな」（小書き文字を含む）と
+    「ー」のみで構成されているか判定。
     """
     if not phrase:
         return False
 
-    # 許可する文字のホワイトリスト（清音、濁音、半濁音、および「ゔ」、「ー」）
-    # ※ 小書き文字はこのリストに入っていないため、ここで最終ガードされる
+    # 許可する文字のホワイトリスト（清音、濁音、半濁音、小書き文字、および「ー」）
     allowed_chars = set(
         "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽー"
+        + SMALL_KANA
     )
 
     # フレーズ内の全文字がホワイトリストに含まれているか確認
@@ -178,7 +183,9 @@ def is_valid_phrase(phrase: str) -> bool:
 def generate_phrases(text: str, n: int) -> list[str]:
     """
     1文字ずつスライドしてn文字のハッシュを抽出。
-    小書き文字や記号が含まれるもの、先頭が「ー」のものはこの段階で除外する。
+    小書き文字を含むフレーズも候補にする（フリック入力では小文字化が
+    すぐ打てるため）。記号が含まれるものと、先頭が「ー」や小書き文字の
+    ものはこの段階で除外する。
     """
     if not text or len(text) < n:
         return []
@@ -186,24 +193,19 @@ def generate_phrases(text: str, n: int) -> list[str]:
     # ひらがなに正規化
     text = katakana_to_hiragana(text)
 
-    # 排除対象（小書き文字など）
-    unwanted_kana = set("ぁぃぅぇぉっゃゅょゎゕゖ")
     phrases = []
 
     # モーラ結合をせず、単純に1文字ずつスライド
     for i in range(len(text) - n + 1):
         window = text[i : i + n]
 
-        # 1. 小書き文字が含まれていたらスキップ
-        if any(char in unwanted_kana for char in window):
+        # 1. 先頭が「ー」や小書き文字のフレーズはスキップ（読みの区切り
+        #    として不自然で、照合の手がかりになりにくい。「ゃるる」の
+        #    ようなフレーズが選ばれるのを防ぐ）
+        if window[0] == "ー" or window[0] in SMALL_KANA:
             continue
 
-        # 2. 先頭が「ー」のフレーズはスキップ（長音記号始まりは
-        #    読みの区切りとして不自然で、照合の手がかりになりにくい）
-        if window.startswith("ー"):
-            continue
-
-        # 3. 有効な文字種（ひらがな・ー）以外が含まれていたらスキップ
+        # 2. 有効な文字種（ひらがな・小書き文字・ー）以外が含まれていたらスキップ
         if not is_valid_phrase(window):
             continue
 
