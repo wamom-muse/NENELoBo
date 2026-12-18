@@ -1,0 +1,23 @@
+{
+  "levelCurve": {
+    "quadratic": 10,
+    "linear": 10,
+    "constant": -20
+  },
+  "textXp": {
+    "charCoefficient": 10,
+    "cooldownSeconds": 60,
+    "spamThresholdSeconds": 1,
+    "minMultiplier": 0.01
+  },
+  "voiceXp": {
+    "intervalSeconds": 60,
+    "rates": {
+      "deaf": 0,
+      "muted": 1,
+      "alone": 1,
+      "listener": 2,
+      "speaker": 5
+    }
+  }
+}
