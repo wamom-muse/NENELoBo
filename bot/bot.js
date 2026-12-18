@@ -6,10 +6,11 @@ import { startAnnouncementScheduler } from './announcements.js';
 import { registerMentionOCRHandler, registerOCRAlwaysHandler, registerRateToggleHandler, registerSekaiSendHandler } from './ocr.js';
 import { initVerify } from './verify/index.js';
 import { initLevel } from './level/index.js';
+import { initTempChannels } from './temp-channels/index.js';
 
 // クライアントの作成
 // GuildMembers / Partials.GuildMember は認証（verify）機能用。
-// GuildVoiceStates はレベル（level）機能のVC XP用（特権Intentではない）。
+// GuildVoiceStates はレベル（level）のVC XPと一時VC用（特権Intentではない）。
 // 開発者ポータルで SERVER MEMBERS INTENT の有効化が必要。
 const client = new Client({
   intents: [
@@ -57,6 +58,13 @@ initVerify(client).catch((e) => {
 // 初期化失敗でも本体は落とさない（initLevel 内で握る）。
 initLevel(client).catch((e) => {
   console.error('[level] 初期化で予期しないエラー:', e);
+});
+
+// 一時チャンネル（チケット / 一時VC）機能。既定で有効、設定は
+// Discord 上の管理者コマンドで行う。TEMP_CHANNELS_ENABLED=0 で無効化。
+// 初期化失敗でも本体は落とさない（initTempChannels 内で握る）。
+initTempChannels(client).catch((e) => {
+  console.error('[temp-channels] 初期化で予期しないエラー:', e);
 });
 
 // Botトークンでログイン

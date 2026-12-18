@@ -17,3 +17,6 @@ bot/verify/questions.json
 
 # レベル（level）のローカル実行時データ（本番はデータボリューム内）
 bot/level/data/
+
+# 一時チャンネル（temp-channels）のローカル実行時データ（本番はデータボリューム内）
+bot/temp-channels/data/

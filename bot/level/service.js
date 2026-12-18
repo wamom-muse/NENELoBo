@@ -27,12 +27,11 @@ import path from 'node:path';
 import {
 EmbedBuilder,
 SlashCommandBuilder,
-Routes,
 DiscordAPIError,
 PermissionFlagsBits,
 MessageFlags,
-REST,
 } from 'discord.js';
+import { registerGuildCommandProvider } from '../guild-commands.js';
 import { logger} from './logger.js';
 import { createLogic} from './logic.js';
 import { aggregateRanking, buildRankingEmbed} from './rankingLogic.js';
@@ -679,9 +678,15 @@ logger.info(
       return;
     }
 
-    const rest = new REST({ version: '10' }).setToken(config.token);
-    await rest.put(Routes.applicationGuildCommands(config.clientId, guildId), {
-      body: commands,
+    // ギルドコマンドのPUTは一覧の丸ごと置き換えになるため、他機能
+    // （temp-channels 等）と共有レジストリ経由で和集合を登録する。
+    // 直接PUTすると相手のコマンドを消してしまう。
+    await registerGuildCommandProvider({
+      clientId: config.clientId,
+      token: config.token,
+      guildId,
+      providerId: 'level',
+      commands,
     });
     logger.info('レベル機能のギルドコマンドを登録しました（即時反映）');
   }
