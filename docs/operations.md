@@ -188,6 +188,33 @@ Discord 上の管理者コマンドで行う（`.env` の追加設定は不要�
 既定でVC参加者だけ（入ると見えるようになり、抜けると見えなくなる）。
 `text_visibility: VCに入れる人全員` にすれば access の対象全員に見え、
 `paired_text: false` で無効。
+
+### TTS-Bot 連携（聞き専テキストの自動読み上げ）
+
+TTS-Bot の内部APIと連携すると、一時VCに人が入った時点で対応する
+聞き専テキストの読み上げが自動で始まり、全員抜ける／部屋が消えると
+止まる。入口VC（VC1）→その聞き専、増設VC（VC2）→その聞き専、
+個人部屋→その聞き専、という対応で、複数VC同時は TTS-Bot の子Botが
+担当する。聞き専なし（`paired_text: false`）の部屋は対象外。
+手動 `/join` で始めた読み上げは連携の開始・停止では上書き・切断しない。
+
+有効化は両側の `.env` 設定だけ（コード統合はしない）。
+
+1. 十分に長いランダム文字列を1つ作り、TTS-Bot 側
+   `TTS_INTERNAL_API_SECRET` と NENELoBo 側 `TTS_INTERNAL_API_SECRET`
+   の両方に同じ値を入れる。どちらか未設定なら連携は無効で従来動作。
+2. NENELoBo は rootless Docker のコンテナで動くため
+   `host.docker.internal` はホストに届かない。TTS-Bot 側で
+   `TTS_INTERNAL_API_HOST=<ホストのLAN IP>`（ポート既定50036）にし、
+   NENELoBo 側 `TTS_INTERNAL_API_URL=http://<ホストのLAN IP>:50036`。
+   ufw で LAN 内のみ許可し、Cloudflare Tunnel 等では公開しない。
+3. NENELoBo 側 `TTS_BOT_USER_IDS` に TTS 親＋子BotのユーザーIDを
+   カンマ区切りで入れる。一時VCと聞き専テキストの権限上書きに
+   含まれるので、access が認証済みロール限定でも接続・発言・閲覧できる。
+   既存の部屋には次に setup し直したときから反映される。
+4. 反映順序は TTS-Bot 先、NENELoBo 後。逆でも通知失敗はログだけで
+   temp-voice 本体は壊れないが、その間の参加は読み上げが始まらない
+   （次の参加か NENELoBo 再起動時の整合で追随する）。
 VCが消えると聞き専テキストも一緒に削除されるので、大事な話は残らない
 前提で使うこと。
 
