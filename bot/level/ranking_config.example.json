@@ -1,0 +1,16 @@
+[
+  {
+    "id": "weekly",
+    "title": "週間",
+    "table": "weekly_cache",
+    "cron": "0 0 * * 1",
+    "update_db": true
+  },
+  {
+    "id": "monthly",
+    "title": "月間",
+    "table": "monthly_cache",
+    "cron": "0 0 1 * *",
+    "update_db": true
+  }
+]

@@ -1,0 +1,40 @@
+{
+  "TEXT_REWARDS": {
+    "2": {
+      "comment": "テキストレベル2到達時の報酬（例）",
+      "add_roles": ["000000000000000000"],
+      "remove_roles": [],
+      "message": "テキストレベルが上がりました！",
+      "dm_notice": false,
+      "notify_channel": "AUTO"
+    },
+    "5": {
+      "comment": "テキストレベル5到達時の報酬（例）",
+      "add_roles": ["000000000000000000"],
+      "remove_roles": ["000000000000000000"],
+      "message": "テキストレベルが上がりました！",
+      "dm_notice": true,
+      "notify_channel": "AUTO"
+    }
+  },
+  "VOICE_REWARDS": {
+    "2": {
+      "comment": "ボイスレベル2到達時の報酬（例）",
+      "add_roles": ["000000000000000000"],
+      "remove_roles": [],
+      "message": "ボイスレベルが上がりました！",
+      "dm_notice": false,
+      "notify_channel": "AUTO"
+    }
+  },
+  "TOTAL_REWARDS": {
+    "10": {
+      "comment": "合計レベル10到達時の報酬（例）",
+      "add_roles": ["000000000000000000"],
+      "remove_roles": [],
+      "message": "合計レベルが上がりました！",
+      "dm_notice": true,
+      "notify_channel": "AUTO"
+    }
+  }
+}

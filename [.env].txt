@@ -251,3 +251,21 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # questions.json は正解入りのため git には入れない）
 # VERIFY_DB_PATH=
 # VERIFY_QUESTIONS_PATH=
+
+# --- レベル（level、旧 discord-level-bot の統合） ---
+# LEVEL_* が未設定ならレベル機能は無効で、従来通り起動する。
+# 一部だけ設定すると不足分を警告して無効化される（本体は落ちない）。
+# 有効化には LEVEL_GUILD_ID が必須（DISCORD_TOKEN / CLIENT_ID は本体と共通）。
+# あわせて Bot のロールに「ロールの管理」権限を与え、報酬ロール全部より
+# 上位に置くこと。旧レベルBotと同時稼働させるとXP・ランキング・ロールが
+# 二重になるため、切替時は旧Botを止めてから有効化すること。
+# レベル対象サーバーID（本体 GUILD_ID はカンマ区切りリストのため別変数）
+# LEVEL_GUILD_ID=
+# 定期ランキングの投稿先チャンネルID（ranking_config.json がある場合に必要）
+# LEVEL_RANKING_CHANNEL_ID=
+# DBと設定ファイルの置き場所（既定は共有データボリューム内 /app/data/level/。
+# level_system.db / ranking.db / rewards.json / ranking_rewards.json /
+# ranking_config.json / config/logic.json を置く。本番実値は git に入れない）
+# LEVEL_DATA_DIR=
+# ログレベル（既定 INFO。DEBUG で詳細ログ）
+# LEVEL_LOG_LEVEL=
