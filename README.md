@@ -7,6 +7,7 @@ NENELoBo is a Discord bot designed specifically for the game **Project Sekai: Co
 - **News Extractor**: Retrieves the latest in-game announcements and updates.
 - **Lookup Bot**: Advanced song search with filters like difficulty, BPM, and total notes.
 - **Member Verification**: Optional web-based join verification (Discord OAuth2 + quiz + Cloudflare Turnstile) integrated from toS-Verify-Bot. Disabled unless `VERIFY_*` env vars are set; see `docs/operations.md`.
+- **Temporary Channels**: Ticket panels (private consultation channels with transcripts on close) and temporary voice channels (join-to-create personal rooms, or overflow rooms that keep one spare VC), each optionally paired with a text channel for listeners. Configured in Discord via `/ticket panel` and `/temp-voice setup`; see `docs/operations.md`.
 
 We welcome contributions! To contribute:
 
