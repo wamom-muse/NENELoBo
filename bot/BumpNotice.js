@@ -2,14 +2,23 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import fs from 'fs';
+import path from 'path';
 import fetch from 'node-fetch';
 import { EmbedBuilder, Events } from 'discord.js';
 import { calculateCombinationProbability } from './gacha.js';
 
-const jstNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
-const currentYear = jstNow.getFullYear();
-const BUMP_GACHA_COUNT_FILE = `/app/data/bumpGachaCount${currentYear}.json`;
-const NEXT_BUMP_FILE = '/app/data/Nextbump.json';
+// 状態は共有データボリューム（/app/data）に置く。コンテナを再作成しても
+// ここが残るので、再起動時はこの状態から監視・通知を復元する。
+// BUMP_DATA_DIR はテスト用の差し替え口。
+const DATA_DIR = process.env.BUMP_DATA_DIR || '/app/data';
+const NEXT_BUMP_FILE = path.join(DATA_DIR, 'Nextbump.json');
+
+// ガチャ回数は年ごとにファイルが分かれる。年は起動時ではなく
+// 書き込むたびに判定する（年越しで起動しっぱなしでも切り替わる）。
+function bumpGachaCountFile() {
+  const jstNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
+  return path.join(DATA_DIR, `bumpGachaCount${jstNow.getFullYear()}.json`);
+}
 
 // スレッドIDの形式: 'チャンネルID/スレッドID' ではなく、スレッド自体のIDを記述（DiscordからスレッドIDを直接取得）
 const THREAD_MAP = {
@@ -67,18 +76,55 @@ function readJsonFile(filePath) {
     const data = fs.readFileSync(filePath, 'utf-8');
     return JSON.parse(data);
   } catch (err) {
+    if (err.code !== 'ENOENT') {
+      console.error(`❌ JSONファイルの読み込みに失敗しました: ${filePath}`, err);
+    }
     return {};  // Return empty object if there's an error (e.g., file doesn't exist)
   }
 }
 
-// Helper function to write JSON data to a file
+// Helper function to write JSON data to a file.
+// ディレクトリが無ければ作り、一時ファイル経由で置き換える。
+// 書き込み途中でコンテナが落ちても元の状態ファイルが壊れない。
 function writeJsonFile(filePath, data) {
   try {
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2));
+    fs.renameSync(tmpPath, filePath);
     console.log(`✅ JSONファイルに書き込み成功: ${filePath}`);
+    return true;
   } catch (error) {
     console.error(`❌ JSONファイルの書き込みに失敗しました: ${filePath}`, error);
+    return false;
   }
+}
+
+// 次回Bump状態を保存する形に整える。カウントダウンメッセージの
+// チャンネルID・メッセージIDまで含めることで、再起動後に
+// 新しいメッセージを投稿し直さず同じメッセージの編集を続けられる。
+export function buildNextBumpState({ bumpTime, guildId, bumpFromMain = false, countdownChannelId = null, countdownMessageId = null }) {
+  return {
+    nextBumpTime: bumpTime.toISOString(),
+    nextBumpDisplayText: `${bumpTime.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })} にまたBumpできます`,
+    guildId: guildId || null,
+    bumpFromMain: Boolean(bumpFromMain),
+    countdownChannelId,
+    countdownMessageId,
+    notified: false
+  };
+}
+
+// 起動時に保存済み状態から何を復元すべきか決める。
+// - 'resume-countdown': 次回時刻が未来で未通知 → カウントダウン再開
+// - 'notify-now': 停止中に時刻を過ぎて未通知 → 1回だけ通知
+// - 'none': 状態なし／通知済み → 何もしない（再起動のたびに
+//   @here 通知やチャンネル名変更を繰り返さないための要）
+export function decideBumpRestore(state, now = new Date()) {
+  const nextBumpTime = state?.nextBumpTime ? new Date(state.nextBumpTime) : null;
+  if (!nextBumpTime || Number.isNaN(nextBumpTime.getTime())) return 'none';
+  if (state.notified) return 'none';
+  return nextBumpTime > now ? 'resume-countdown' : 'notify-now';
 }
 
 // 安全にチャンネル名を変更するヘルパー
@@ -108,7 +154,7 @@ async function safeSetChannelName(channelOrId, client, newName) {
 
 // File management for bump gacha
 export function handleBumpGacha(message) {
-  const bumpGachaCount = readJsonFile(BUMP_GACHA_COUNT_FILE);
+  const bumpGachaCount = readJsonFile(bumpGachaCountFile());
   if (!bumpGachaCount.count) bumpGachaCount.count = 0;
   bumpGachaCount.count += 10;  // Increase by 10 per bump
 
@@ -152,24 +198,35 @@ export function handleBumpGacha(message) {
   message.reply(`${specialMessage} - Results: ${results.join(' ')}`);
 
   // Save updated bump gacha count
-  writeJsonFile(BUMP_GACHA_COUNT_FILE, bumpGachaCount);
+  writeJsonFile(bumpGachaCountFile(), bumpGachaCount);
   console.log(`✅ bumpGachaCount.jsonにガチャ回数を書き込みました: ${bumpGachaCount.count}`);
 }
+
+// カウントダウンのたび（数秒ごと）に呼ばれるので日付単位でキャッシュする
+const holidayCache = new Map();
 
 export async function isHoliday(date = new Date()) {
   const year = date.getFullYear();
   const dateStr = date.toISOString().slice(0, 10);
+  const cached = holidayCache.get(dateStr);
+  if (cached && cached.retryAt > Date.now()) return cached.result;
+
   const url = `https://holidays-jp.github.io/api/v1/${year}/date.json`;
+  const isWeekend = date.getDay() === 0 || date.getDay() === 6;
 
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
     const data = await res.json();
     const isNationalHoliday = Object.prototype.hasOwnProperty.call(data, dateStr);
-    const isWeekend = date.getDay() === 0 || date.getDay() === 6;
-    return isNationalHoliday || isWeekend;
+    const result = isNationalHoliday || isWeekend;
+    holidayCache.set(dateStr, { result, retryAt: Number.POSITIVE_INFINITY });
+    return result;
   } catch (err) {
     console.error('🚨 祝日API取得エラー:', err);
-    return date.getDay() === 0 || date.getDay() === 6; // API失敗時は週末のみ考慮
+    // API失敗時は週末のみ考慮。失敗結果は10分だけキャッシュして
+    // カウントダウンのたびに取得を繰り返さない。
+    holidayCache.set(dateStr, { result: isWeekend, retryAt: Date.now() + 10 * 60 * 1000 });
+    return isWeekend;
   }
 }
 
@@ -189,6 +246,15 @@ function getTimeSlotKey(hour) {
 }
 
 async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
+  // ① 次のBump可能時間を計算して保存
+  // guildId・notified・カウントダウンメッセージIDまで保存し、
+  // 再起動後に同じ状態から復元できるようにする。
+  // TTS通知より先に保存する（通知が遅い・落ちても状態が残る）。
+  const state = buildNextBumpState({ bumpTime, guildId, bumpFromMain });
+  const nextBumpDisplayText = state.nextBumpDisplayText;
+  writeJsonFile(NEXT_BUMP_FILE, state);
+  console.log(`✅ Nextbump.jsonに次回のBump時間を書き込みました: ${bumpTime.toISOString()}`);
+
       // Notify Python host for TTS/enqueue
       const pythonAppUrl = process.env.TO_TTS_BOT_IP;
 
@@ -204,7 +270,8 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
           const response = await fetch(pythonAppUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(5000)
           });
 
           const respText = await response.text().catch(() => '');
@@ -219,16 +286,11 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
       }
     
 
-  // ① 次のBump可能時間を計算して保存
-  const nextBumpDisplayText = `${bumpTime.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })} にまたBumpできます`;
-  writeJsonFile(NEXT_BUMP_FILE, {
-    nextBumpTime: bumpTime.toISOString(),
-    nextBumpDisplayText
-  });
-  console.log(`✅ Nextbump.jsonに次回のBump時間を書き込みました: ${bumpTime.toISOString()}`);
-
   // ② MAIN_BUMP_CHANNEL_ID に通知を送信
-  const mainChannel = await message.client.channels.fetch(process.env.MAIN_BUMP_CHANNEL_ID);
+  const mainChannel = await message.client.channels.fetch(process.env.MAIN_BUMP_CHANNEL_ID).catch((err) => {
+    console.error('❗ MAIN_BUMP_CHANNEL_ID の取得に失敗しました:', err);
+    return null;
+  });
   if (mainChannel) {
     const countdownEmbed = createEmbed(
       'Bumpされたよ！',
@@ -236,17 +298,21 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
     );
     const countdownMessage = await mainChannel.send({ embeds: [countdownEmbed] });
 
+    // 再起動後にこのメッセージの編集を続けられるようIDを保存する
+    state.countdownChannelId = countdownMessage.channelId || mainChannel.id;
+    state.countdownMessageId = countdownMessage.id;
+    writeJsonFile(NEXT_BUMP_FILE, state);
+
     // ③ カウントダウンを開始
-    const start = Date.now();
-    const duration = 2 * 60 * 60 * 1000;
-    updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, start, duration, message.client);
+    updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, message.client);
   } else {
     console.error('❗ MAIN_BUMP_CHANNEL_ID が見つかりません。');
   }
 
   // ④ ガチャ結果を確認
-    if (!fs.existsSync(BUMP_GACHA_COUNT_FILE)) {
-    writeJsonFile(BUMP_GACHA_COUNT_FILE, {
+  let specialMessage = '';
+  if (!fs.existsSync(bumpGachaCountFile())) {
+    writeJsonFile(bumpGachaCountFile(), {
       count: 0,
       star2Total: 0,
       star3Total: 0,
@@ -255,11 +321,10 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
     });
     specialMessage = 'あけましておめでとうございます！年が変わったのでBumpガチャのカウントをリセットしました。';
   }
-  const bumpGachaCount = readJsonFile(BUMP_GACHA_COUNT_FILE);
+  const bumpGachaCount = readJsonFile(bumpGachaCountFile());
   if (!bumpGachaCount.count) bumpGachaCount.count = 0;
   bumpGachaCount.count += 1;
   const currentCount = bumpGachaCount.count;
-  let specialMessage = '';
   if (currentCount % 20 === 0) {
     specialMessage = '星4ピックアップ確定！';
   } else if (currentCount % 10 === 0 && currentCount % 20 !== 0) {
@@ -267,7 +332,7 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
   }
 
   const gachaHeader = `Bumpガチャ${currentCount}回目`;
-  writeJsonFile(BUMP_GACHA_COUNT_FILE, bumpGachaCount);
+  writeJsonFile(bumpGachaCountFile(), bumpGachaCount);
 
   // ⑤ ガチャ抽選
   let star2Count = 0;
@@ -378,7 +443,7 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
   bumpGachaCount.star4PickupTotal = (bumpGachaCount.star4PickupTotal || 0) + pickupCount;
   bumpGachaCount.star4ConstantTotal = (bumpGachaCount.star4ConstantTotal || 0) + constantCount;
 
-  writeJsonFile(BUMP_GACHA_COUNT_FILE, bumpGachaCount);
+  writeJsonFile(bumpGachaCountFile(), bumpGachaCount);
 
   // ⑨ 累計結果をDiscordに投稿
   const summaryText =
@@ -388,10 +453,19 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
     `> 星4(恒常)...${bumpGachaCount.star4ConstantTotal}枚\n` +
     `> 星4(PU)......${bumpGachaCount.star4PickupTotal}枚`;
 
-  await mainChannel.send(summaryText);
+  if (mainChannel) {
+    await mainChannel.send(summaryText);
+  }
 }
 
+let bumpHandlerRegistered = false;
+
 export function setupBumpNoticeHandler(client) {
+  if (bumpHandlerRegistered) {
+    console.log('🟢 BumpNotice handler は登録済みのため再登録しません');
+    return;
+  }
+  bumpHandlerRegistered = true;
   client.on(Events.MessageCreate, async (message) => {
     const allowedGuildId = process.env.BUMP_SURVEIL_GUILD;
     if (allowedGuildId && message.guildId !== allowedGuildId) return;
@@ -468,52 +542,100 @@ export function setupBumpNoticeHandler(client) {
     }
   });
   console.log('🟢 BumpNotice handler が有効になりました (messageCreate を監視中)');
+  // 保存済み状態からの復元は setupNextBumpOnStartup に一本化する。
+  // ここでも復元すると、通知済みでも再通知したり、ダミーメッセージ
+  // 向けと実メッセージ向けの2つのタイマーが並走したりする。
+}
 
-  // 内部の sendNextBumpNotification は削除しました。エクスポート済みの関数を使用します。
+// 起動時に保存済みの次回Bump状態を復元する。再起動しても
+// 監視・通知がリセットされないよう、判断は decideBumpRestore に寄せる。
+export async function setupNextBumpOnStartup(client) {
+  const state = readJsonFile(NEXT_BUMP_FILE);
+  const action = decideBumpRestore(state);
 
-  const nextBumpData = readJsonFile(NEXT_BUMP_FILE);
-  if (nextBumpData.nextBumpTime && new Date(nextBumpData.nextBumpTime) <= new Date()) {
-    const guildIdForCall = nextBumpData.guildId || process.env.BUMP_SURVEIL_GUILD;
-    sendNextBumpNotification(client, new Date(nextBumpData.nextBumpTime), process.env.MAIN_BUMP_CHANNEL_ID, guildIdForCall);
-  } else if (nextBumpData.nextBumpTime && new Date(nextBumpData.nextBumpTime) > new Date()) {
-    const { nextBumpTime, guildId } = nextBumpData;
-    const start = Date.now();
-    const duration = new Date(nextBumpTime).getTime() - start;
-    const dummyMessage = { editable: true, edit: async () => {} }; // placeholder message object
-    updateCountdown(dummyMessage, false, new Date(nextBumpTime), guildId, start, duration, client);
+  if (action === 'none') {
+    console.log(state?.nextBumpTime
+      ? `🟢 Bump状態は通知済みのため復元しません（次回 ${state.nextBumpTime}）`
+      : '🟢 Bump状態が無いため復元しません');
+    return;
+  }
+
+  const nextBumpTime = new Date(state.nextBumpTime);
+  const guildId = state.guildId || process.env.BUMP_SURVEIL_GUILD;
+
+  if (action === 'notify-now') {
+    // 停止中にBump可能時刻を過ぎていた。未通知なので1回だけ通知する。
+    console.log(`🟢 Bump可能時刻を停止中に過ぎていたため通知します（${state.nextBumpTime}）`);
+    await sendNextBumpNotification(client, nextBumpTime, process.env.MAIN_BUMP_CHANNEL_ID, guildId);
+    await deleteSavedCountdownMessage(client, state);
+    return;
+  }
+
+  // resume-countdown: 既存のカウントダウンメッセージがあれば
+  // それを引き継いで編集を続け、無ければ新規投稿してIDを保存する。
+  // 再起動のたびに新しいメッセージが増えることはない。
+  try {
+    const channelId = state.countdownChannelId || process.env.MAIN_BUMP_CHANNEL_ID;
+    const mainChannel = await client.channels.fetch(channelId);
+    if (!mainChannel) {
+      console.error('❗ カウントダウンチャンネルが見つかりません:', channelId);
+      return;
+    }
+
+    let countdownMessage = null;
+    if (state.countdownMessageId && typeof mainChannel.messages?.fetch === 'function') {
+      countdownMessage = await mainChannel.messages.fetch(state.countdownMessageId).catch(() => null);
+    }
+    if (!countdownMessage) {
+      const delay = nextBumpTime.getTime() - Date.now();
+      const countdownEmbed = createEmbed(
+        '次のBump時間',
+        `${nextBumpTime.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })} にまたBumpできます\n[ここ](https://discord.com/channels/${guildId}/${process.env.MAIN_BUMP_CHANNEL_ID})でお知らせします\nあと ${Math.floor(delay / 3600000)}時間${Math.floor((delay % 3600000) / 60000)}分`
+      );
+      countdownMessage = await mainChannel.send({ embeds: [countdownEmbed] });
+      state.countdownChannelId = countdownMessage.channelId || mainChannel.id;
+      state.countdownMessageId = countdownMessage.id;
+      writeJsonFile(NEXT_BUMP_FILE, state);
+    }
+
+    console.log(`🟢 Bumpカウントダウンを復元しました（次回 ${state.nextBumpTime}）`);
+    updateCountdown(countdownMessage, Boolean(state.bumpFromMain), nextBumpTime, guildId, client);
+  } catch (err) {
+    console.error('❗ Bumpカウントダウンの復元に失敗しました:', err);
   }
 }
 
-export function setupNextBumpOnStartup(client) {
-  const data = readJsonFile(NEXT_BUMP_FILE);
-  if (data && data.nextBumpTime) {
-    const nextBumpTime = new Date(data.nextBumpTime);
-    const now = new Date();
-
-    if (nextBumpTime > now && !data.notified) {
-      const delay = nextBumpTime.getTime() - now.getTime();
-      const guildId = data.guildId || process.env.BUMP_SURVEIL_GUILD;
-
-      // MAIN_BUMP_CHANNEL_ID に通知を送信
-      client.channels.fetch(process.env.MAIN_BUMP_CHANNEL_ID).then(async (mainChannel) => {
-        const countdownEmbed = createEmbed(
-          '次のBump時間',
-          `${nextBumpTime.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })} にまたBumpできます\n[ここ](https://discord.com/channels/${guildId}/${process.env.MAIN_BUMP_CHANNEL_ID})でお知らせします\nあと ${Math.floor(delay / 3600000)}時間${Math.floor((delay % 3600000) / 60000)}分`
-        );
-        const countdownMessage = await mainChannel.send({ embeds: [countdownEmbed] });
-
-        // カウントダウンを開始
-        const start = Date.now();
-        updateCountdown(countdownMessage, false, nextBumpTime, guildId, start, delay, client);
-      }).catch(err => {
-        console.error('❗ MAIN_BUMP_CHANNEL_ID が見つかりません:', err);
-      });
+async function deleteSavedCountdownMessage(client, state) {
+  if (!state?.countdownMessageId) return;
+  try {
+    const channelId = state.countdownChannelId || process.env.MAIN_BUMP_CHANNEL_ID;
+    const channel = await client.channels.fetch(channelId);
+    const message = await channel?.messages?.fetch(state.countdownMessageId).catch(() => null);
+    if (message && typeof message.delete === 'function') {
+      await message.delete();
     }
+  } catch (err) {
+    console.warn('⚠️ カウントダウンメッセージの削除に失敗しました:', err);
+  }
+}
+
+// カウントダウンのタイマーは常に1本だけにする。再開・再登録で
+// 前のタイマーを止めずに増やすと、通知や編集が二重に走る。
+let countdownTimer = null;
+let countdownGeneration = 0;
+
+export function stopBumpCountdown() {
+  countdownGeneration += 1;
+  if (countdownTimer) {
+    clearTimeout(countdownTimer);
+    countdownTimer = null;
   }
 }
 
 // カウントダウン更新処理を分離
-async function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, start, duration, client) {
+function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, client) {
+  stopBumpCountdown();
+  const generation = countdownGeneration;
   let lastDisplayed = '';
 
   function getNextDelay(secondsLeft) {
@@ -526,12 +648,35 @@ async function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId
   }
 
   async function countdown() {
-    const elapsed = Date.now() - start;
-    const remaining = Math.max(0, duration - elapsed);
+    if (generation !== countdownGeneration) return; // 新しいタイマーに置き換わった
+
+    const remaining = Math.max(0, bumpTime.getTime() - Date.now());
     const secondsLeft = Math.floor(remaining / 1000);
 
     if (!countdownMessage || !countdownMessage.editable) {
       console.warn('⚠️ メッセージが編集できないため、カウントダウンを中止します。');
+      return;
+    }
+
+    // 状態が新しいBumpに置き換わっていたら、このタイマーは役目を終える
+    const state = readJsonFile(NEXT_BUMP_FILE);
+    if (state.nextBumpTime && state.nextBumpTime !== bumpTime.toISOString()) {
+      console.log('🟢 Bump状態が更新されたため旧カウントダウンを終了します');
+      return;
+    }
+
+    if (remaining <= 0) {
+      if (!state.notified) {
+        const nbGuildId = state.guildId || guildId || process.env.BUMP_SURVEIL_GUILD;
+        await sendNextBumpNotification(client, bumpTime, process.env.MAIN_BUMP_CHANNEL_ID, nbGuildId);
+      }
+      try {
+        if (typeof countdownMessage.delete === 'function') {
+          await countdownMessage.delete();
+        }
+      } catch (err) {
+        console.warn('⚠️ カウントダウンメッセージの削除に失敗しました:', err);
+      }
       return;
     }
 
@@ -573,25 +718,9 @@ async function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId
       }
     }
 
-    if (remaining <= 0) {
-      // 通知処理
-      const nextBumpData = readJsonFile(NEXT_BUMP_FILE);
-      if (!nextBumpData.notified) {
-          const nbGuildId = nextBumpData.guildId || process.env.BUMP_SURVEIL_GUILD;
-          await sendNextBumpNotification(client, bumpTime, process.env.MAIN_BUMP_CHANNEL_ID, nbGuildId);
-      }
-      try {
-        if (countdownMessage && typeof countdownMessage.delete === 'function') {
-          await countdownMessage.delete();
-        }
-      } catch (err) {
-        console.warn('⚠️ カウントダウンメッセージの削除に失敗しました:', err);
-      }
-      return;
-    }
-
-    const nextDelay = getNextDelay(secondsLeft);
-    setTimeout(countdown, nextDelay);
+    if (generation !== countdownGeneration) return;
+    countdownTimer = setTimeout(countdown, getNextDelay(secondsLeft));
+    countdownTimer.unref?.();
   }
 
   countdown();
@@ -664,63 +793,99 @@ export async function handleNextBumpCommand(interaction, client) {
   }
 }
 
-// Function to handle the reminder notification based on nextBumpTime
+// 同じ次回時刻への通知が並行して走らないようにするガード
+let notifyingBumpTime = null;
+
+// Function to handle the reminder notification based on nextBumpTime.
+// 通知済み（notified）の状態や、より新しいBumpに置き換わった
+// 状態では何もしない。再起動やタイマーの二重起動で @here や
+// チャンネル名変更が繰り返されないための要。
 export async function sendNextBumpNotification(client, bumpTime, channel, guildId) {
-  const jstDate = new Date(bumpTime.toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
-  const bumpHour = jstDate.getHours();
-  const bumpDay = jstDate.getDay();
-  const isHolidayMode = bumpDay === 0 || bumpDay === 6 || await isHoliday(jstDate);
-  const timeKey = getTimeSlotKey(bumpHour);
-  const targetId = (isHolidayMode ? THREAD_MAP.holiday : THREAD_MAP.weekday)[timeKey];
+  const bumpTimeIso = bumpTime.toISOString();
+  const state = readJsonFile(NEXT_BUMP_FILE);
+  if (state.nextBumpTime && state.nextBumpTime !== bumpTimeIso) {
+    console.log(`🟢 Bump状態が更新済みのため旧通知を送りません（旧 ${bumpTimeIso} / 現在 ${state.nextBumpTime}）`);
+    return false;
+  }
+  if (state.notified) {
+    console.log(`🟢 Bump通知は送信済みのため再送しません（${bumpTimeIso}）`);
+    return false;
+  }
+  if (notifyingBumpTime === bumpTimeIso) {
+    console.log(`🟢 Bump通知は送信中のため重ねて送りません（${bumpTimeIso}）`);
+    return false;
+  }
+  notifyingBumpTime = bumpTimeIso;
 
   try {
+    const jstDate = new Date(bumpTime.toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
+    const bumpHour = jstDate.getHours();
+    const bumpDay = jstDate.getDay();
+    const isHolidayMode = bumpDay === 0 || bumpDay === 6 || await isHoliday(jstDate);
+    const timeKey = getTimeSlotKey(bumpHour);
+    const targetId = (isHolidayMode ? THREAD_MAP.holiday : THREAD_MAP.weekday)[timeKey];
+
+    if (!targetId) {
+      console.error(`❗ Bump通知先スレッドが未設定です（${isHolidayMode ? 'holiday' : 'weekday'} ${timeKey}時台）。通知済みにはしません。`);
+      return false;
+    }
+
     const targetChannel = await client.channels.fetch(targetId);
     await targetChannel.send({
       content: '@here',
       embeds: [createEmbed('Bumpできます！', '`/bump` でサーバーの掲載順を上にできます。')]
     });
 
+    // 通知済みフラグを更新（他の状態フィールドは保持する）。
+    // TTS通知より先に保存し、途中で再起動しても再通知しない。
+    const nextBumpData = readJsonFile(NEXT_BUMP_FILE);
+    if (nextBumpData.nextBumpTime === bumpTimeIso) {
+      nextBumpData.notified = true;
+      writeJsonFile(NEXT_BUMP_FILE, nextBumpData);
+    }
+
     const pythonAppUrl = process.env.TO_TTS_BOT_IP;
 
-      if (pythonAppUrl) {
-        try {
-          const resolvedGuildId = guildId || process.env.BUMP_SURVEIL_GUILD;
-          if (!resolvedGuildId) console.warn('⚠️ sendNextBumpNotification: guildId is undefined and no BUMP_SURVEIL_GUILD fallback set');
-          const payload = {
-            guild_id: resolvedGuildId,
-            message: `Bumpできます！` // または状況に応じたメッセージ
-          };
+    if (pythonAppUrl) {
+      try {
+        const resolvedGuildId = guildId || process.env.BUMP_SURVEIL_GUILD;
+        if (!resolvedGuildId) console.warn('⚠️ sendNextBumpNotification: guildId is undefined and no BUMP_SURVEIL_GUILD fallback set');
+        const payload = {
+          guild_id: resolvedGuildId,
+          message: `Bumpできます！` // または状況に応じたメッセージ
+        };
 
-          const response = await fetch(pythonAppUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          });
+        const response = await fetch(pythonAppUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(5000)
+        });
 
-          const respText = await response.text().catch(() => '');
-          if (response.ok) {
-            console.log('✅ Python service notified successfully:', respText);
-          } else {
-            console.error(`❌ Python service returned error: ${response.status} - ${respText}`);
-          }
-
-        } catch (err) {
-          console.error('❌ Failed to notify Python service:', err.message);
+        const respText = await response.text().catch(() => '');
+        if (response.ok) {
+          console.log('✅ Python service notified successfully:', respText);
+        } else {
+          console.error(`❌ Python service returned error: ${response.status} - ${respText}`);
         }
-      }
 
-    // 通知済みフラグを更新
-    const nextBumpData = readJsonFile(NEXT_BUMP_FILE);
-    nextBumpData.notified = true;
-    writeJsonFile(NEXT_BUMP_FILE, nextBumpData);
+      } catch (err) {
+        console.error('❌ Failed to notify Python service:', err.message);
+      }
+    }
+
+    // メインチャンネル（または渡されたチャンネル）名を変更し案内を目立たせる。
+    // 通知が実際に送れたときだけ行う。
+    try {
+      await safeSetChannelName(channel, client, '🕹｜「/bump」をお願いします！');
+    } catch (err) {
+      console.error('名前変更処理でエラーが発生しました:', err);
+    }
+    return true;
   } catch (err) {
     console.error('❗ Bumpリマインダー送信失敗（スレッド送信時）:', err);
-  }
-
-  // メインチャンネル（または渡されたチャンネル）名を変更し案内を目立たせる
-  try {
-    await safeSetChannelName(channel, client, '🕹｜「/bump」をお願いします！');
-  } catch (err) {
-    console.error('名前変更処理でエラーが発生しました:', err);
+    return false;
+  } finally {
+    if (notifyingBumpTime === bumpTimeIso) notifyingBumpTime = null;
   }
 }
