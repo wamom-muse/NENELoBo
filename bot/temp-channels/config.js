@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveTtsLinkConfig } from './tts-link.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -45,6 +46,9 @@ export function resolveTempChannelsConfig(env = process.env) {
       0,
       Number.parseInt(env.TEMP_CHANNELS_EMPTY_GRACE_SECONDS ?? '5', 10) || 0,
     ),
+    // TTS-Bot 内部API連携（temp-voice 自動読み上げ）。URL と
+    // シークレットの両方が揃ったときだけ有効。未設定なら従来動作。
+    ttsLink: resolveTtsLinkConfig(env),
   };
 
   if (!enabledFlag) {
