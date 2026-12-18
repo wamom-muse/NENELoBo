@@ -5,16 +5,19 @@ import { registerCommands, handleInteraction } from './commands.js';
 import { startAnnouncementScheduler } from './announcements.js';
 import { registerMentionOCRHandler, registerOCRAlwaysHandler, registerRateToggleHandler, registerSekaiSendHandler } from './ocr.js';
 import { initVerify } from './verify/index.js';
+import { initLevel } from './level/index.js';
 
 // クライアントの作成
 // GuildMembers / Partials.GuildMember は認証（verify）機能用。
+// GuildVoiceStates はレベル（level）機能のVC XP用（特権Intentではない）。
 // 開発者ポータルで SERVER MEMBERS INTENT の有効化が必要。
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildMembers
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildVoiceStates
   ],
   partials: [Partials.GuildMember]
 });
@@ -48,6 +51,12 @@ registerSekaiSendHandler(client);
 // 初期化失敗でも本体は落とさない（initVerify 内で握る）。
 initVerify(client).catch((e) => {
   console.error('[verify] 初期化で予期しないエラー:', e);
+});
+
+// レベル（level）機能。LEVEL_* 未設定なら無効化されて従来通り起動する。
+// 初期化失敗でも本体は落とさない（initLevel 内で握る）。
+initLevel(client).catch((e) => {
+  console.error('[level] 初期化で予期しないエラー:', e);
 });
 
 // Botトークンでログイン
