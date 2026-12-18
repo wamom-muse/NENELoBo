@@ -214,5 +214,29 @@ class GeneratePhrasesTest(unittest.TestCase):
         self.assertFalse(pronunciation.is_valid_phrase("きゃ!"))
 
 
+class PhrasePriorityTest(unittest.TestCase):
+    def _run_single(self, pronunciation_text):
+        songs = [{"songPronunciation": pronunciation_text}]
+        result = pronunciation.run_hash_generation_system(songs)
+        return result[0]["search_phrases"]
+
+    def test_fewer_small_kana_comes_first(self):
+        # 「ゃく」(小書き1) より「くき」(小書き0) が先頭になる
+        self.assertEqual(self._run_single("ゃくき"), ["くき", "ゃく"])
+
+    def test_non_small_start_comes_first_on_tie(self):
+        # 小書きの数が同じなら、先頭が小書き文字でないものを優先する
+        self.assertEqual(
+            self._run_single("きゃっく"), ["きゃ", "っく", "ゃっ"]
+        )
+
+    def test_priority_key_ordering(self):
+        phrases = ["ゃっ", "ゃく", "きゃ", "くき"]
+        self.assertEqual(
+            sorted(phrases, key=pronunciation.phrase_priority_key),
+            ["くき", "きゃ", "ゃく", "ゃっ"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
