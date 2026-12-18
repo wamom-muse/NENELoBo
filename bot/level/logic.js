@@ -1,0 +1,164 @@
+/**
+ * ==============================================================================
+ * 経験値・レベル計算ロジックモジュール (logic.js)
+ * ==============================================================================
+ * 旧 discord-level-bot の logic.js の移植。係数類は
+ * <LEVEL_DATA_DIR>/config/logic.json から読み込む（config/logic.example.json 参照）。
+ * 設定ファイルが無い・壊れている場合は、下記のデフォルト値で動作する。
+ *
+ * 1. レベル曲線 (`calcLevelInfo`)
+ *    レベル n に必要な累計XPを二次式 S(n) = a*n^2 + b*n + c で定義し、
+ *    解の公式で現在のレベルを O(1) で逆算する。
+ * 2. テキストXP (`calculateTextXp`)
+ *    文字数に対する対数モデル × 前回発言からの経過時間による係数。
+ *    連投時は係数が小さくなり、スパム的な稼ぎを抑制する。
+ * 3. ボイスXPレート (`calculateVoiceXpRate`)
+ *    自身のミュート/デフ状態と、同室メンバーの状態から秒間レートを決める。
+ * ==============================================================================
+ */
+import fs from 'node:fs';
+
+// デフォルト値（config/logic.json が無い場合のフォールバック。
+// 運用に合わせて config/logic.json で上書きすること）
+const DEFAULT_CONFIG = {
+  levelCurve: {
+    quadratic: 10,
+    linear: 10,
+    constant: -20,
+  },
+  textXp: {
+    charCoefficient: 10,
+    cooldownSeconds: 60,
+    spamThresholdSeconds: 1,
+    minMultiplier: 0.01,
+  },
+  voiceXp: {
+    intervalSeconds: 60,
+    rates: {
+      deaf: 0,
+      muted: 1,
+      alone: 1,
+      listener: 2,
+      speaker: 5,
+    },
+  },
+};
+
+function isFiniteNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+// 設定ファイルの値を検証しつつデフォルトへマージする。
+// 数値でない項目はデフォルトのままにする。
+function mergeConfig(base, override) {
+  if (!override || typeof override !== 'object') return base;
+  for (const [key, value] of Object.entries(override)) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (base[key] && typeof base[key] === 'object') {
+        mergeConfig(base[key], value);
+      }
+    } else if (isFiniteNumber(value) && key in base) {
+      base[key] = value;
+    }
+  }
+  return base;
+}
+
+export function createLogic(configPath) {
+  let config = structuredClone(DEFAULT_CONFIG);
+
+  function reloadConfig() {
+    try {
+      const raw = fs.readFileSync(configPath, 'utf8');
+      config = mergeConfig(structuredClone(DEFAULT_CONFIG), JSON.parse(raw));
+    } catch (err) {
+      // 設定が無い・壊れている場合はデフォルト値で動作する
+      config = structuredClone(DEFAULT_CONFIG);
+    }
+    return config;
+  }
+
+  reloadConfig();
+
+  // レベル n に必要な累計XP
+  function totalXpForLevel(n) {
+    const { quadratic: a, linear: b, constant: c } = config.levelCurve;
+    return a * n * n + b * n + c;
+  }
+
+  function calcLevelInfo(xp) {
+    const { quadratic: a, linear: b, constant: c } = config.levelCurve;
+
+    const level1Base = totalXpForLevel(1);
+    const level2Base = totalXpForLevel(2);
+    if (xp < level2Base) {
+      return { lvl: 1, base: level1Base, nextReq: level2Base - level1Base };
+    }
+
+    // 二次方程式 a*n^2 + b*n + (c - xp) = 0 の解の公式により現在のレベル n を算出
+    const n = Math.floor((-b + Math.sqrt(b * b - 4 * a * (c - xp))) / (2 * a));
+
+    const base = totalXpForLevel(n);
+    const nextReq = totalXpForLevel(n + 1) - base;
+
+    return { lvl: n, base, nextReq };
+  }
+
+  function calculateTextXp(contentLength, lastMessageTime, now = Date.now()) {
+    const { charCoefficient, cooldownSeconds, spamThresholdSeconds, minMultiplier } =
+      config.textXp;
+    const diffSeconds = (now - lastMessageTime) / 1000;
+
+    // --- 1. 時間係数の算出 ---
+    let timeMultiplier = Math.min(diffSeconds / cooldownSeconds, 1.0);
+    if (diffSeconds < spamThresholdSeconds) timeMultiplier = minMultiplier;
+
+    // --- 2. 文字数ポイントの算出 ---
+    const charPoints = charCoefficient * Math.log10(contentLength + 1);
+
+    // --- 3. 最終経験値 ---
+    return Math.round(charPoints * timeMultiplier);
+  }
+
+  function calculateVoiceXpRate(member) {
+    const { intervalSeconds, rates } = config.voiceXp;
+    const perSecond = (xpPerInterval) => xpPerInterval / intervalSeconds;
+
+    // 1. 基本的な無効化状態のチェック
+    if (member.voice.selfDeaf || member.voice.deaf) return perSecond(rates.deaf);
+    if (member.voice.selfMute || member.voice.mute) return perSecond(rates.muted);
+
+    const channel = member.voice.channel;
+    if (!channel) return 0;
+
+    // 2. 周囲のメンバーの状態を取得
+    const others = channel.members.filter(
+      (m) => !m.user.bot && m.id !== member.id,
+    );
+
+    // 3. 状況に応じたレート決定
+    if (others.size === 0) {
+      return perSecond(rates.alone);
+    }
+
+    const hasActiveListener = others.some(
+      (m) => !m.voice.selfDeaf && !m.voice.deaf,
+    );
+    const hasActiveSpeaker = others.some(
+      (m) =>
+        !m.voice.selfDeaf && !m.voice.deaf && !m.voice.selfMute && !m.voice.mute,
+    );
+
+    if (hasActiveSpeaker) return perSecond(rates.speaker);
+    if (hasActiveListener) return perSecond(rates.listener);
+
+    return perSecond(rates.alone);
+  }
+
+  return {
+    calcLevelInfo,
+    calculateTextXp,
+    calculateVoiceXpRate,
+    reloadConfig,
+  };
+}
