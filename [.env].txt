@@ -306,9 +306,15 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # TTS_BOT_DATA_DIR=/home/wamom/SimpleTTSBot/data
 # TTS_BOT_CACHE_DIR=/home/wamom/SimpleTTSBot/voice_cache
 # TTS_BOT_EXTRA_DIR=/home/wamom/SimpleTTSBot/Extra
-# BumpServer を使う場合だけ
-# TTS_BUMP_SERVER_ENABLED=false
+# Bump読み上げ通知（BumpServer）を使う場合だけ。シークレットは
+# この .env 一本で、送信側（bot）と受信側（tts-bot）の両方へ
+# compose が同じ値を渡すので、別途設定は不要。宛先も compose 側で
+# http://tts-bot:50030/bump が既定のため手書き不要
+# （上書きしたい場合だけ TO_TTS_BOT_IP を書く）。
+# 未設定/false なら BumpServer は待ち受けず、通知も届かない。
+# TTS_BUMP_SERVER_ENABLED=true
 # TTS_BUMP_SERVER_SECRET=
+# TO_TTS_BOT_IP=http://tts-bot:50030/bump
 # TTS親＋子BotのユーザーIDは内部APIから自動取得するので通常は不要。
 # 何らかの理由で手動でも足したい場合だけ、カンマ区切りで書く
 # （自動取得分と和集合になる任意のフォールバック）。
