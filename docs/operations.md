@@ -198,7 +198,12 @@ TTS-Bot の内部APIと連携すると、一時VCに人が入った時点で対�
 担当する。聞き専なし（`paired_text: false`）の部屋は対象外。
 手動 `/join` で始めた読み上げは連携の開始・停止では上書き・切断しない。
 
-有効化は両側の `.env` 設定だけ（コード統合はしない）。
+有効化は両側の `.env` 設定だけ（コード統合はしない）。TTS親＋子Botの
+ユーザーIDは内部APIから自動取得して一時VC・聞き専テキストの権限
+上書きに含めるので、手書きは不要。子Botを増やすときは TTS-Bot 側で
+`/child add` して招待するだけで、NENELoBo 側の設定変更・再起動は
+いらない（次の参加・部屋作成・再起動整合で上書きへ追随する）。
+`TTS_BOT_USER_IDS` は任意のフォールバックで、通常は未設定でよい。
 
 1. 十分に長いランダム文字列を1つ作り、TTS-Bot 側
    `TTS_INTERNAL_API_SECRET` と NENELoBo 側 `TTS_INTERNAL_API_SECRET`
@@ -208,11 +213,7 @@ TTS-Bot の内部APIと連携すると、一時VCに人が入った時点で対�
    `TTS_INTERNAL_API_HOST=<ホストのLAN IP>`（ポート既定50036）にし、
    NENELoBo 側 `TTS_INTERNAL_API_URL=http://<ホストのLAN IP>:50036`。
    ufw で LAN 内のみ許可し、Cloudflare Tunnel 等では公開しない。
-3. NENELoBo 側 `TTS_BOT_USER_IDS` に TTS 親＋子BotのユーザーIDを
-   カンマ区切りで入れる。一時VCと聞き専テキストの権限上書きに
-   含まれるので、access が認証済みロール限定でも接続・発言・閲覧できる。
-   既存の部屋には次に setup し直したときから反映される。
-4. 反映順序は TTS-Bot 先、NENELoBo 後。逆でも通知失敗はログだけで
+3. 反映順序は TTS-Bot 先、NENELoBo 後。逆でも通知失敗はログだけで
    temp-voice 本体は壊れないが、その間の参加は読み上げが始まらない
    （次の参加か NENELoBo 再起動時の整合で追随する）。
 VCが消えると聞き専テキストも一緒に削除されるので、大事な話は残らない
