@@ -6,6 +6,18 @@ services:
       # /songpick 用の楽曲マスターデータとジャケット（読み取り専用）
       - /mnt/hdd1/services/nenelobo-assets:/app/assets:ro
     env_file: .env
+    environment:
+      # TTS-Bot連携: 同じ compose ネットワーク内の tts-bot を指す
+      # （LAN IP・ufw 手順は不要。シークレットは .env の
+      # TTS_INTERNAL_API_SECRET を env_file 経由で共有する）
+      - TTS_INTERNAL_API_URL=http://tts-bot:50036
+      # Bump読み上げ通知の宛先（名前はIPだが実体はフルURL）。
+      # 同居構成では compose ネットワーク内の tts-bot が既定で、
+      # .env に TO_TTS_BOT_IP を書いた場合だけ上書きされる。
+      # シークレットは .env の TTS_BUMP_SERVER_SECRET 一本で、
+      # 送信側（bot）と受信側（tts-bot）の両方へ同じ値が渡る。
+      - TO_TTS_BOT_IP=${TO_TTS_BOT_IP:-http://tts-bot:50030/bump}
+      - TTS_BUMP_SERVER_SECRET=${TTS_BUMP_SERVER_SECRET:-}
     ports:
       # 認証（verify）Webサーバー。既定は localhost バインド。
       # cloudflared がコンテナで動く環境では .env の VERIFY_BIND に
@@ -13,12 +25,67 @@ services:
       # （LAN に開くので ufw で LAN 内のみ許可。dashboard の DASHBOARD_BIND と同じ方式）
       - "${VERIFY_BIND:-127.0.0.1}:53752:53752"
     depends_on:
-      - python-result-calc
-      - announce-fetcher
+      python-result-calc:
+        condition: service_started
+      announce-fetcher:
+        condition: service_started
+      # 起動順を考えなくて済むよう、TTS内部APIが応答するまで待つ
+      tts-bot:
+        condition: service_healthy
     networks:
       - botnet
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    restart: always
+
+  # TTS-Bot 本体（読み上げ親Bot＋子Bot）。イメージは TTS-Bot 側CIが
+  # GHCR へ公開する（サーバーでビルドしない）。移行・更新手順は
+  # TTS-Bot リポジトリの docs/docker.md。
+  tts-bot:
+    image: ghcr.io/tos-dev/tts-bot:latest
+    # rootless Docker 前提: コンテナ内 root がホストの所有者に
+    # マップされ、既存データへそのまま読み書きできる
+    user: "${TTS_BOT_USER:-0:0}"
+    environment:
+      # NENELoBo の .env 一本で管理し、TTS_ プレフィックス付きの値を
+      # 本来の名前へ写す（DISCORD_TOKEN 等の名前衝突を避けるため）
+      - DISCORD_TOKEN=${TTS_DISCORD_TOKEN:-}
+      - ROOT_USER_IDS=${TTS_ROOT_USER_IDS:-}
+      - OWNER_ID=${TTS_OWNER_ID:-}
+      # COEIROINK はホスト 127.0.0.1:50032 のみ待ち受けでコンテナから
+      # 届かないため、既存ブリッジポート経由 http://<LAN IP>:50035 を指定
+      - COEIROINK_BASE_URL=${TTS_COEIROINK_BASE_URL:-}
+      - CHILD_TOKEN_ENCRYPTION_KEY=${TTS_CHILD_TOKEN_ENCRYPTION_KEY:-}
+      # voice_cache の削除担当は tts-api 側に一本化済み
+      - CACHE_CLEANUP_ENABLED=false
+      # 内部APIは compose ネットワーク内だけに開く（ポート公開なし）
+      - TTS_INTERNAL_API_SECRET=${TTS_INTERNAL_API_SECRET:-}
+      - TTS_INTERNAL_API_HOST=0.0.0.0
+      - TTS_INTERNAL_API_PORT=50036
+      - BUMP_SERVER_ENABLED=${TTS_BUMP_SERVER_ENABLED:-false}
+      - BUMP_SERVER_HOST=0.0.0.0
+      # BumpServer の待機はコンテナ間（bot→tts-bot）だけ。
+      # ホストへはポート公開しない。
+      - BUMP_SERVER_PORT=50030
+      - BUMP_SERVER_SECRET=${TTS_BUMP_SERVER_SECRET:-}
+    volumes:
+      # 既存のホスト実パスをそのまま使う（移行でデータは動かさない）
+      - ${TTS_BOT_DATA_DIR:-/home/wamom/SimpleTTSBot/data}:/app/data
+      # tts-api と共有する音声キャッシュ
+      - ${TTS_BOT_CACHE_DIR:-/home/wamom/SimpleTTSBot/voice_cache}:/app/voice_cache
+      - ${TTS_BOT_EXTRA_DIR:-/home/wamom/SimpleTTSBot/Extra}:/app/Extra:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os,urllib.request; req=urllib.request.Request('http://127.0.0.1:50036/internal/healthz', headers={'X-TTS-Internal-Secret': os.environ.get('TTS_INTERNAL_API_SECRET','')}); urllib.request.urlopen(req, timeout=3)"
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    networks:
+      - botnet
     restart: always
 
   python-result-calc:

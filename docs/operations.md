@@ -198,24 +198,37 @@ TTS-Bot の内部APIと連携すると、一時VCに人が入った時点で対�
 担当する。聞き専なし（`paired_text: false`）の部屋は対象外。
 手動 `/join` で始めた読み上げは連携の開始・停止では上書き・切断しない。
 
-有効化は両側の `.env` 設定だけ（コード統合はしない）。TTS親＋子Botの
-ユーザーIDは内部APIから自動取得して一時VC・聞き専テキストの権限
-上書きに含めるので、手書きは不要。子Botを増やすときは TTS-Bot 側で
-`/child add` して招待するだけで、NENELoBo 側の設定変更・再起動は
-いらない（次の参加・部屋作成・再起動整合で上書きへ追随する）。
-`TTS_BOT_USER_IDS` は任意のフォールバックで、通常は未設定でよい。
+TTS 本体は compose の `tts-bot` サービスとして同居し、`bot` は
+`depends_on: condition: service_healthy` で TTS 内部APIの healthz が
+通るまで起動を待つ（起動順を考えなくてよい）。内部API URL は compose
+側で `http://tts-bot:50036` に固定済みで、LAN IP・ufw 手順は不要。
+シークレットは NENELoBo の `.env` 一本（`TTS_INTERNAL_API_SECRET`）で
+両サービスへ渡る。未設定だと tts-bot が unhealthy のまま `bot` も
+起動しないので、同居構成では必須。
 
-1. 十分に長いランダム文字列を1つ作り、TTS-Bot 側
-   `TTS_INTERNAL_API_SECRET` と NENELoBo 側 `TTS_INTERNAL_API_SECRET`
-   の両方に同じ値を入れる。どちらか未設定なら連携は無効で従来動作。
-2. NENELoBo は rootless Docker のコンテナで動くため
-   `host.docker.internal` はホストに届かない。TTS-Bot 側で
-   `TTS_INTERNAL_API_HOST=<ホストのLAN IP>`（ポート既定50036）にし、
-   NENELoBo 側 `TTS_INTERNAL_API_URL=http://<ホストのLAN IP>:50036`。
-   ufw で LAN 内のみ許可し、Cloudflare Tunnel 等では公開しない。
-3. 反映順序は TTS-Bot 先、NENELoBo 後。逆でも通知失敗はログだけで
-   temp-voice 本体は壊れないが、その間の参加は読み上げが始まらない
-   （次の参加か NENELoBo 再起動時の整合で追随する）。
+TTS 固有の設定も同じ `.env` に `TTS_` プレフィックスで書く
+（`TTS_DISCORD_TOKEN`、`TTS_COEIROINK_BASE_URL` は既存ブリッジポート
+経由の `http://<ホストの LAN IP>:50035`、`TTS_ROOT_USER_IDS`、
+`TTS_CHILD_TOKEN_ENCRYPTION_KEY` など。詳細は `[.env].txt`）。
+データは既存の `~/SimpleTTSBot/data`・`voice_cache`・`Extra` を
+そのままマウントする。systemd 版からの移行手順・更新手順・GHCR
+パッケージの公開範囲は TTS-Bot リポジトリの `docs/docker.md`。
+
+Bump読み上げ通知も同居構成で完結する。`bot` の BumpNotice が
+compose ネットワーク内の `http://tts-bot:50030/bump`（既定。
+`.env` の `TO_TTS_BOT_IP` で上書き可）へ POST し、認証ヘッダー
+`X-Bump-Secret` には `.env` の `TTS_BUMP_SERVER_SECRET` が自動で
+付く。受信側（tts-bot の BumpServer）にも compose が同じ値を渡す
+ので、シークレットはこの `.env` 一本で済み、送信側の別途設定は
+不要。使う場合は `TTS_BUMP_SERVER_ENABLED=true` と
+`TTS_BUMP_SERVER_SECRET`（ランダム文字列）を書く。未設定/false
+なら BumpServer は待ち受けず通知も届かない。BumpServer のポートは
+ホストへ公開していない（コンテナ間だけ）。
+
+更新の注意: `bash ./update.sh bot` では TTS は再起動しない。TTS だけ
+更新するときはイメージ pull ＋ `tts-bot` 再作成のみ。全体 `up -d`
+（引数なし）は TTS も再作成して読み上げが切れるので、普段はサービス名を
+指定すること。
 VCが消えると聞き専テキストも一緒に削除されるので、大事な話は残らない
 前提で使うこと。
 

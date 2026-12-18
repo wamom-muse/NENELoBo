@@ -245,6 +245,43 @@ function getTimeSlotKey(hour) {
   }
 }
 
+// TTS-Bot の BumpServer へ読み上げ通知を送る。
+// 宛先は TO_TTS_BOT_IP（名前はIPだが実体はフルURL。compose では
+// http://tts-bot:50030/bump が既定で渡る）。BumpServer は
+// X-Bump-Secret ヘッダー認証で、シークレット未設定では待ち受け
+// 自体しないため、TTS_BUMP_SERVER_SECRET があれば必ず付ける。
+// シークレットは NENELoBo の .env 一本で、tts-bot サービス側の
+// BUMP_SERVER_SECRET と同じ値が compose 経由で渡る。値はログに出さない。
+export async function notifyTtsBump({ message, guildId }, {
+  url = process.env.TO_TTS_BOT_IP,
+  secret = process.env.TTS_BUMP_SERVER_SECRET,
+  fetchImpl = fetch
+} = {}) {
+  if (!url) return false;
+  const resolvedGuildId = guildId || process.env.BUMP_SURVEIL_GUILD;
+  if (!resolvedGuildId) console.warn('⚠️ notifyTtsBump: guildId is undefined and no BUMP_SURVEIL_GUILD fallback set');
+  const headers = { 'Content-Type': 'application/json' };
+  if (secret) headers['X-Bump-Secret'] = secret;
+  try {
+    const response = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ guild_id: resolvedGuildId, message }),
+      signal: AbortSignal.timeout(5000)
+    });
+    const respText = await response.text().catch(() => '');
+    if (response.ok) {
+      console.log('✅ TTS BumpServer notified successfully:', respText);
+      return true;
+    }
+    console.error(`❌ TTS BumpServer returned error: ${response.status} - ${respText}`);
+    return false;
+  } catch (err) {
+    console.error('❌ Failed to notify TTS BumpServer:', err.message);
+    return false;
+  }
+}
+
 async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
   // ① 次のBump可能時間を計算して保存
   // guildId・notified・カウントダウンメッセージIDまで保存し、
@@ -255,36 +292,7 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
   writeJsonFile(NEXT_BUMP_FILE, state);
   console.log(`✅ Nextbump.jsonに次回のBump時間を書き込みました: ${bumpTime.toISOString()}`);
 
-      // Notify Python host for TTS/enqueue
-      const pythonAppUrl = process.env.TO_TTS_BOT_IP;
-
-      if (pythonAppUrl) {
-        try {
-          const resolvedGuildId = guildId || process.env.BUMP_SURVEIL_GUILD;
-          if (!resolvedGuildId) console.warn('⚠️ notify: guildId is undefined and no BUMP_SURVEIL_GUILD fallback set');
-          const payload = {
-            guild_id: resolvedGuildId,
-            message: `Bumpされました！`
-          };
-
-          const response = await fetch(pythonAppUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(5000)
-          });
-
-          const respText = await response.text().catch(() => '');
-          if (response.ok) {
-            console.log('✅ Python service notified successfully:', respText);
-          } else {
-            console.error(`❌ Python service returned error: ${response.status} - ${respText}`);
-          }
-        } catch (err) {
-          console.error('❌ Failed to notify Python service:', err.message);
-        }
-      }
-    
+  await notifyTtsBump({ message: 'Bumpされました！', guildId });
 
   // ② MAIN_BUMP_CHANNEL_ID に通知を送信
   const mainChannel = await message.client.channels.fetch(process.env.MAIN_BUMP_CHANNEL_ID).catch((err) => {
@@ -844,35 +852,7 @@ export async function sendNextBumpNotification(client, bumpTime, channel, guildI
       writeJsonFile(NEXT_BUMP_FILE, nextBumpData);
     }
 
-    const pythonAppUrl = process.env.TO_TTS_BOT_IP;
-
-    if (pythonAppUrl) {
-      try {
-        const resolvedGuildId = guildId || process.env.BUMP_SURVEIL_GUILD;
-        if (!resolvedGuildId) console.warn('⚠️ sendNextBumpNotification: guildId is undefined and no BUMP_SURVEIL_GUILD fallback set');
-        const payload = {
-          guild_id: resolvedGuildId,
-          message: `Bumpできます！` // または状況に応じたメッセージ
-        };
-
-        const response = await fetch(pythonAppUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(5000)
-        });
-
-        const respText = await response.text().catch(() => '');
-        if (response.ok) {
-          console.log('✅ Python service notified successfully:', respText);
-        } else {
-          console.error(`❌ Python service returned error: ${response.status} - ${respText}`);
-        }
-
-      } catch (err) {
-        console.error('❌ Failed to notify Python service:', err.message);
-      }
-    }
+    await notifyTtsBump({ message: 'Bumpできます！', guildId });
 
     // メインチャンネル（または渡されたチャンネル）名を変更し案内を目立たせる。
     // 通知が実際に送れたときだけ行う。
