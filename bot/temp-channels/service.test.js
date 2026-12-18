@@ -131,7 +131,7 @@ class FakeMember {
   }
 }
 
-function makeWorld() {
+function makeWorld(ttsLink = null) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'temp-channels-test-'));
   const guild = {
     id: 'guild1',
@@ -207,7 +207,11 @@ function makeWorld() {
       clientId: '111',
       emptyGraceSeconds: 0,
     },
-    { registerGuildCommands: async () => {}, emptyGraceMs: 0 },
+    {
+      registerGuildCommands: async () => {},
+      emptyGraceMs: 0,
+      ...(ttsLink ? { ttsLink } : {}),
+    },
   );
   service.store.load();
 
@@ -693,6 +697,108 @@ test('一時VC access修理: 旧記録の部屋は起動時整合で入口VCの�
     assert.ok(overwriteFor(clone, 'everyone').denies(P.ViewChannel));
     assert.equal(record.accessVersion, 1);
     assert.equal(service.state.voiceSetups[trigger.id].accessVersion, 1);
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
+
+function fakeTtsLink(botUserIds = []) {
+  const calls = [];
+  return {
+    enabled: true,
+    botUserIds,
+    calls,
+    async notifyStart(guildId, voiceChannelId, textChannelId) {
+      calls.push(['start', guildId, voiceChannelId, textChannelId]);
+      return { ok: true, status: 'started' };
+    },
+    async notifyStop(guildId, voiceChannelId) {
+      calls.push(['stop', guildId, voiceChannelId]);
+      return { ok: true, status: 'stopped' };
+    },
+  };
+}
+
+test('TTS連携 overflow: VC1参加でvc1-chat、VC2参加でvc2-chat、退出で停止', async () => {
+  const ttsLink = fakeTtsLink(['tts-parent', 'tts-child']);
+  const world = makeWorld(ttsLink);
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'overflow' });
+    const setup = service.state.voiceSetups[trigger.id];
+    assert.ok(setup.baseTextChannelId);
+
+    await joinVoice(world, members.user1, trigger);
+    assert.deepEqual(ttsLink.calls, [
+      ['start', 'guild1', trigger.id, setup.baseTextChannelId],
+    ]);
+
+    // 空きのVC2が用意されるが、人が入るまでは開始通知しない
+    const [cloneId, record] = Object.entries(service.state.tempVoices)[0];
+    const clone = world.guild.channels.cache.get(cloneId);
+    assert.equal(ttsLink.calls.length, 1);
+    // TTS親＋子はVCへ接続・発言でき、聞き専テキストも読める
+    assert.ok(overwriteFor(clone, 'tts-child').allows(P.Connect));
+    assert.ok(overwriteFor(clone, 'tts-child').allows(P.Speak));
+    const cloneText = world.guild.channels.cache.get(record.textChannelId);
+    assert.ok(overwriteFor(cloneText, 'tts-parent').allows(P.ViewChannel));
+
+    await joinVoice(world, members.user2, clone);
+    assert.deepEqual(ttsLink.calls.at(-1), [
+      'start',
+      'guild1',
+      cloneId,
+      record.textChannelId,
+    ]);
+
+    await leaveVoice(world, members.user2);
+    assert.ok(
+      ttsLink.calls.some((call) => call[0] === 'stop' && call[2] === cloneId),
+    );
+
+    await leaveVoice(world, members.user1);
+    assert.ok(
+      ttsLink.calls.some(
+        (call) => call[0] === 'stop' && call[2] === trigger.id,
+      ),
+    );
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('TTS連携 owner: 個人部屋へ移動したら開始、全員抜けたら停止', async () => {
+  const ttsLink = fakeTtsLink();
+  const world = makeWorld(ttsLink);
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'owner' });
+    await joinVoice(world, members.user1, trigger);
+    const [roomId, record] = Object.entries(service.state.tempVoices)[0];
+    assert.deepEqual(ttsLink.calls, [
+      ['start', 'guild1', roomId, record.textChannelId],
+    ]);
+    await leaveVoice(world, members.user1);
+    assert.ok(
+      ttsLink.calls.some((call) => call[0] === 'stop' && call[2] === roomId),
+    );
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('TTS連携: 聞き専なし・Bot参加では開始通知しない', async () => {
+  const ttsLink = fakeTtsLink();
+  const world = makeWorld(ttsLink);
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'overflow', paired_text: false });
+    await joinVoice(world, members.user1, trigger);
+    assert.deepEqual(ttsLink.calls, []);
   } finally {
     service.stop();
     fs.rmSync(world.dataDir, { recursive: true, force: true });
