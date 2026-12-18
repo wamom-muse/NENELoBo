@@ -124,7 +124,11 @@ test('initLevel: 設定時はDB作成・イベント登録・ready時コマン�
     assert.ok(registered, 'ギルドコマンド登録が呼ばれること');
     assert.deepEqual(
       registered.map((c) => c.name),
-      ['rank', 'top', 'level-reload'],
+      ['level', 'level-reload'],
+    );
+    assert.deepEqual(
+      registered[0].options.map((o) => o.name),
+      ['rank', 'top'],
     );
   } finally {
     result.service?.stop();

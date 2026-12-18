@@ -9,15 +9,21 @@ import {
   jacketPath, UNIT_LABELS,
 } from './songpick.js';
 
-// スラッシュコマンドの定義
+// スラッシュコマンドの定義。
+// 一覧の項目数を抑えるため、関連するものはサブコマンドにまとめている:
+// - /nenelobo info・dashboard（旧 /nenelobo・/dashboard）
+// - /event set・mysekai（旧 /eventset・/mysekai-eventset、管理者のみに表示）
+// よく使う /gacha・/songpick は単独のまま。
 export const commands = [
   new SlashCommandBuilder()
     .setName('nenelobo')
-    .setDescription('Botの情報を返します。')
-    .toJSON(),
-  new SlashCommandBuilder()
-    .setName('dashboard')
-    .setDescription('リザルト確認・SEKAI rec連携ダッシュボードのリンクを返します。')
+    .setDescription('Botの情報とダッシュボード')
+    .addSubcommand(sub => sub
+      .setName('info')
+      .setDescription('Botの情報を返します。'))
+    .addSubcommand(sub => sub
+      .setName('dashboard')
+      .setDescription('リザルト確認・SEKAI rec連携ダッシュボードのリンクを返します。'))
     .toJSON(),
   new SlashCommandBuilder()
     .setName('gacha')
@@ -31,23 +37,31 @@ export const commands = [
           { name: '100回', value: 100 }
         )
         .setRequired(true)
-    ),
-    new SlashCommandBuilder()
-    .setName('eventset')
-    .setDescription('イベント用のネタバレロールをセットします')
-    .addStringOption(option =>
-      option.setName('name')
-        .setDescription('イベント名')
-        .setRequired(true)
-    ),
-    new SlashCommandBuilder()
-    .setName('mysekai-eventset')
-    .setDescription('マイセカイコンテスト用のチャンネルをセットします')
-    .addStringOption(option =>
-      option.setName('name')
-        .setDescription('テーマ')
-        .setRequired(true)
     )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('event')
+    .setDescription('イベント用チャンネル・ロールのセット（管理者用）')
+    // 管理者以外には一覧に出さない。実行時の権限チェックも併せて行う
+    // （サーバー側で表示権限を上書きされても実行はできない）。
+    .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
+    .setDMPermission(false)
+    .addSubcommand(sub => sub
+      .setName('set')
+      .setDescription('イベント用のネタバレロールをセットします')
+      .addStringOption(option =>
+        option.setName('name')
+          .setDescription('イベント名')
+          .setRequired(true)
+      ))
+    .addSubcommand(sub => sub
+      .setName('mysekai')
+      .setDescription('マイセカイコンテスト用のチャンネルをセットします')
+      .addStringOption(option =>
+        option.setName('name')
+          .setDescription('テーマ')
+          .setRequired(true)
+      ))
     .toJSON(),
   new SlashCommandBuilder()
     .setName('songpick')
@@ -236,7 +250,8 @@ export async function handleInteraction(client, interaction) {  console.log('�
     return;
   }
   if (interaction.isChatInputCommand()) {
-  if (interaction.commandName === 'dashboard') {
+  const subcommand = interaction.options.getSubcommand(false);
+  if (interaction.commandName === 'nenelobo' && subcommand === 'dashboard') {
     await interaction.reply({
       content: `リザルトの確認・修正とSEKAI recへの送信はこちらからどうぞ。\n${dashboardUrl}`,
       ephemeral: true,
@@ -281,7 +296,7 @@ export async function handleInteraction(client, interaction) {  console.log('�
       console.error('songpick error:', err);
       await interaction.editReply('楽曲データを読み込めなかったよ。少し待ってから試してね。');
     }
-  } else if (interaction.commandName === 'nenelobo') {
+  } else if (interaction.commandName === 'nenelobo' && subcommand === 'info') {
       await interaction.deferReply({ ephemeral: true });
     const ping = client.ws.ping;
 
@@ -304,7 +319,7 @@ export async function handleInteraction(client, interaction) {  console.log('�
       .setDescription(replacedText)
       .setTimestamp();
 
-    await interaction.reply({ embeds: [embed] });
+    await interaction.editReply({ embeds: [embed] });
   } else if (interaction.commandName === 'gacha') {
       const pulls = interaction.options.getInteger('pulls');
 
@@ -412,9 +427,9 @@ export async function handleInteraction(client, interaction) {  console.log('�
           await interaction.followUp(summary.join('\n'));
         }
       } 
-  } else if (interaction.commandName === 'eventset') {
+  } else if (interaction.commandName === 'event' && subcommand === 'set') {
     // 管理者権限チェック
-    if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
+    if (!interaction.member?.permissions?.has(PermissionsBitField.Flags.Administrator)) {
       await interaction.reply({ content: 'このコマンドは管理者のみが実行できます。', ephemeral: true });
       return;
     }
@@ -425,9 +440,9 @@ export async function handleInteraction(client, interaction) {  console.log('�
     await resetSpoilerRoleAndChannel(client, eventName);
 
     await interaction.editReply(`イベント「${eventName}」のリセット処理を実行しました。`);
-  } else if (interaction.commandName === 'mysekai-eventset') {
+  } else if (interaction.commandName === 'event' && subcommand === 'mysekai') {
   // 管理者権限チェック
-  if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
+  if (!interaction.member?.permissions?.has(PermissionsBitField.Flags.Administrator)) {
     await interaction.reply({ content: 'このコマンドは管理者のみが実行できます。', ephemeral: true });
     return;
   }

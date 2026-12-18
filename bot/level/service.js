@@ -11,7 +11,7 @@
 * - レベル報酬ロールの自動付与・剥奪、週次ロールパトロール
 * - 定期ランキング集計・投稿・上位ロール更新（cron風設定）
 * - DBバックアップ（起動時＋毎時）、異常停止検知
-* - /rank・/top・/level-reload（対象ギルド限定のギルドコマンド）
+* - /level rank・/level top・/level-reload（対象ギルド限定のギルドコマンド）
 * - SIGINT/SIGTERM 時のVC精算＋DB flush
 *
 * 旧実装との差分:
@@ -641,29 +641,39 @@ logger.info(
   // 対象ギルド限定のギルドコマンドとして登録する。
   // 本体のグローバルコマンド（commands.js）には触らない。
   async function registerSlashCommands() {
+    // 一覧の項目数を抑えるため rank / top は /level のサブコマンドに
+    // まとめる。level-reload は管理者以外に表示しないため単独のまま
+    // （サブコマンド単位では表示権限を設定できない）。
     const commands = [
       new SlashCommandBuilder()
-        .setName('rank')
-        .setDescription('ステータスを確認します')
-        .addUserOption((option) =>
-          option
-            .setName('user')
-            .setDescription('確認したいユーザーを選択（未指定なら自分自身）')
-            .setRequired(false),
-        ),
-      new SlashCommandBuilder()
-        .setName('top')
-        .setDescription('ランキングを表示します')
+        .setName('level')
+        .setDescription('レベル・ランキング')
         .setDMPermission(false)
-        .addStringOption((opt) =>
-          opt
-            .setName('category')
-            .setDescription('TextかVoiceか')
-            .setRequired(true)
-            .addChoices(
-              { name: 'Total', value: 'total_xp' },
-              { name: 'Text', value: 't_xp' },
-              { name: 'Voice', value: 'v_xp' },
+        .addSubcommand((sub) =>
+          sub
+            .setName('rank')
+            .setDescription('ステータスを確認します')
+            .addUserOption((option) =>
+              option
+                .setName('user')
+                .setDescription('確認したいユーザーを選択（未指定なら自分自身）')
+                .setRequired(false),
+            ),
+        )
+        .addSubcommand((sub) =>
+          sub
+            .setName('top')
+            .setDescription('ランキングを表示します')
+            .addStringOption((opt) =>
+              opt
+                .setName('category')
+                .setDescription('TextかVoiceか')
+                .setRequired(true)
+                .addChoices(
+                  { name: 'Total', value: 'total_xp' },
+                  { name: 'Text', value: 't_xp' },
+                  { name: 'Voice', value: 'v_xp' },
+                ),
             ),
         ),
       new SlashCommandBuilder()
@@ -1008,7 +1018,7 @@ logger.info(
     // 対象ギルド以外では一切反応しない（ギルドコマンド登録だが念のため）
     if (interaction.guildId !== guildId) return;
 
-    if (interaction.commandName === 'rank') {
+    if (interaction.commandName === 'level' && interaction.options.getSubcommand(false) === 'rank') {
       const targetUser = interaction.options.getUser('user') || interaction.user;
       const isSelf = targetUser.id === interaction.user.id;
 
@@ -1072,7 +1082,7 @@ logger.info(
           embeds: [],
         }).catch(() => {});
       }
-    } else if (interaction.commandName === 'top') {
+    } else if (interaction.commandName === 'level' && interaction.options.getSubcommand(false) === 'top') {
       await interaction.deferReply();
       if (!interaction.guild) return;
 
