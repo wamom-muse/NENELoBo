@@ -7,6 +7,7 @@ import { registerMentionOCRHandler, registerOCRAlwaysHandler, registerRateToggle
 import { initVerify } from './verify/index.js';
 import { initLevel } from './level/index.js';
 import { initTempChannels } from './temp-channels/index.js';
+import { initAutomod } from './automod/index.js';
 
 // クライアントの作成
 // GuildMembers / Partials.GuildMember は認証（verify）機能用。
@@ -65,6 +66,13 @@ initLevel(client).catch((e) => {
 // 初期化失敗でも本体は落とさない（initTempChannels 内で握る）。
 initTempChannels(client).catch((e) => {
   console.error('[temp-channels] 初期化で予期しないエラー:', e);
+});
+
+// 自動モデレーション（automod、検知専用）機能。AUTOMOD_LOG_CHANNEL_ID
+// 未設定なら無効化されて従来通り起動する。処罰はせずログへ流すだけ。
+// 初期化失敗でも本体は落とさない（initAutomod 内で握る）。
+initAutomod(client).catch((e) => {
+  console.error('[automod] 初期化で予期しないエラー:', e);
 });
 
 // Botトークンでログイン
