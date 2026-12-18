@@ -16,6 +16,8 @@
 //   どちらのモードでも、聞き専用のテキストチャンネルをセットで作れる
 //   （スマホでVC内チャットが開きづらい問題への対処）。VCが消えると
 //   テキストも一緒に消える。
+//   入れる人は access で選べる（既定は入口VCの権限設定を引き継ぐので、
+//   認証済みロールだけ入れる入口の隣でもそのロールが入れる）。
 //
 // 状態は store.js のJSONに保存し、再起動後も一時チャンネルを識別できる。
 import { randomUUID } from 'node:crypto';
@@ -169,6 +171,133 @@ export function createTempChannelsService(client, config, deps = {}) {
         P.ManageMessages,
       ],
     };
+  }
+
+  // --- 権限上書きの組み立て ---
+  // 一時VCは permissionOverwrites を明示して作るため、入口VCやカテゴリの
+  // 上書きは自動では引き継がれない。access 設定に応じてここで組み立てる
+  // （既定 inherit は入口VCの上書きをそのままコピーする。認証済みロール
+  // だけ入れるVCの隣に作っても、そのロールが入れるようにするため）。
+  const ALL_FLAGS = [...new Set(Object.values(P).filter((v) => typeof v === 'bigint'))];
+
+  function overwriteBitfield(value) {
+    if (typeof value === 'bigint') return value;
+    if (typeof value === 'number') return BigInt(value);
+    if (Array.isArray(value)) {
+      return value.reduce((bits, flag) => bits | BigInt(flag), 0n);
+    }
+    if (value && typeof value === 'object' && 'bitfield' in value) {
+      return BigInt(value.bitfield);
+    }
+    return 0n;
+  }
+
+  function flagsFromBitfield(bits) {
+    return ALL_FLAGS.filter((flag) => (bits & flag) === flag);
+  }
+
+  // 上書きを id ごとにマージする作業用マップ
+  function overwriteMap() {
+    const map = new Map();
+    return {
+      add(id, type, allowFlags = [], denyFlags = []) {
+        if (!id) return;
+        const entry = map.get(id) ?? { id, type, allow: 0n, deny: 0n };
+        for (const flag of allowFlags) {
+          entry.allow |= BigInt(flag);
+          entry.deny &= ~BigInt(flag);
+        }
+        for (const flag of denyFlags) {
+          entry.deny |= BigInt(flag);
+          entry.allow &= ~BigInt(flag);
+        }
+        map.set(id, entry);
+      },
+      addRaw(overwrite) {
+        if (!overwrite?.id) return;
+        const entry = map.get(overwrite.id) ?? {
+          id: overwrite.id,
+          type: overwrite.type,
+          allow: 0n,
+          deny: 0n,
+        };
+        const allow = overwriteBitfield(overwrite.allow);
+        const deny = overwriteBitfield(overwrite.deny);
+        entry.allow = (entry.allow | allow) & ~deny;
+        entry.deny = (entry.deny | deny) & ~allow;
+        map.set(overwrite.id, entry);
+      },
+      denyConnectExcept(exceptIds) {
+        for (const entry of map.values()) {
+          if (exceptIds.has(entry.id)) continue;
+          entry.deny |= P.Connect;
+          entry.allow &= ~P.Connect;
+        }
+      },
+      list() {
+        return [...map.values()].map((entry) => ({
+          id: entry.id,
+          type: entry.type,
+          allow: flagsFromBitfield(entry.allow),
+          deny: flagsFromBitfield(entry.deny),
+        }));
+      },
+    };
+  }
+
+  function channelOverwrites(channel) {
+    return collectionValues(channel?.permissionOverwrites?.cache);
+  }
+
+  const VOICE_ACCESS_FLAGS = [P.ViewChannel, P.Connect, P.Speak, P.Stream];
+  const TEXT_ACCESS_FLAGS = [
+    P.ViewChannel,
+    P.SendMessages,
+    P.ReadMessageHistory,
+    P.AttachFiles,
+    P.EmbedLinks,
+  ];
+
+  // 一時VCの権限上書き。locked のときは参加者・所有者・担当・Bot以外は
+  // 接続できない（許可ロールや引き継いだ上書きも含めて塞ぐ）。
+  function voiceAccessOverwrites(
+    guild,
+    setup,
+    triggerChannel,
+    { ownerId = null, locked = false, participantIds = [] } = {},
+  ) {
+    const map = overwriteMap();
+    const access = setup?.access ?? 'inherit';
+    if (access === 'inherit') {
+      for (const overwrite of channelOverwrites(triggerChannel)) {
+        map.addRaw(overwrite);
+      }
+    } else if (access === 'everyone') {
+      map.add(guild.roles.everyone.id, OverwriteType.Role, VOICE_ACCESS_FLAGS);
+    } else if (access === 'role') {
+      map.add(guild.roles.everyone.id, OverwriteType.Role, [], [P.ViewChannel, P.Connect]);
+      map.add(setup.allowedRoleId, OverwriteType.Role, VOICE_ACCESS_FLAGS);
+    } else if (access === 'private') {
+      map.add(guild.roles.everyone.id, OverwriteType.Role, [], [P.ViewChannel, P.Connect]);
+    }
+    if (setup?.staffRoleId) {
+      map.add(setup.staffRoleId, OverwriteType.Role, [...VOICE_ACCESS_FLAGS, P.MoveMembers]);
+    }
+    if (ownerId) {
+      map.add(ownerId, OverwriteType.Member, VOICE_ACCESS_FLAGS);
+    }
+    const bot = botOverwrites(guild);
+    map.add(bot.id, bot.type, [...bot.allow, P.Connect, P.Speak]);
+    if (locked) {
+      const except = new Set(
+        [bot.id, ownerId, setup?.staffRoleId, ...participantIds].filter(Boolean),
+      );
+      map.denyConnectExcept(except);
+      for (const userId of participantIds) {
+        map.add(userId, OverwriteType.Member, VOICE_ACCESS_FLAGS);
+      }
+    }
+    return map.list();
   }
 
   // チャンネルの直後に置くための position（取れない環境では指定しない）
@@ -761,37 +890,47 @@ export function createTempChannelsService(client, config, deps = {}) {
     );
   }
 
-  function pairedTextOverwrites(guild, setup, participantIds = []) {
-    const overwrites = [
-      botOverwrites(guild),
-      setup.textVisibility === 'everyone'
-        ? {
-            id: guild.roles.everyone.id,
-            type: OverwriteType.Role,
-            allow: [P.ViewChannel, P.SendMessages, P.ReadMessageHistory],
-          }
-        : {
-            id: guild.roles.everyone.id,
-            type: OverwriteType.Role,
-            deny: [P.ViewChannel],
-          },
-    ];
-    if (setup.textVisibility !== 'everyone') {
-      for (const userId of participantIds) {
-        overwrites.push({
-          id: userId,
-          type: OverwriteType.Member,
-          allow: [
-            P.ViewChannel,
-            P.SendMessages,
-            P.ReadMessageHistory,
-            P.AttachFiles,
-            P.EmbedLinks,
-          ],
-        });
+  // 聞き専テキストの権限上書き。textVisibility everyone は「VCに入れる人
+  // 全員」という意味で、access に合わせて対象を決める（VCは認証済みだけ
+  // なのに聞き専だけ全員に見える、というズレを防ぐ）。
+  // voiceChannel は対応するVC（個人部屋・増設・入口）。inherit のときは
+  // そのVCの上書きから、見える人＝書ける人として引き継ぐ。
+  function pairedTextOverwrites(guild, setup, participantIds = [], voiceChannel = null) {
+    const map = overwriteMap();
+    const everyoneId = guild.roles.everyone.id;
+    const access = setup?.access ?? 'inherit';
+    if (setup.textVisibility !== 'everyone' || access === 'private') {
+      map.add(everyoneId, OverwriteType.Role, [], [P.ViewChannel]);
+    } else if (access === 'everyone') {
+      map.add(everyoneId, OverwriteType.Role, TEXT_ACCESS_FLAGS);
+    } else if (access === 'role') {
+      map.add(everyoneId, OverwriteType.Role, [], [P.ViewChannel]);
+      map.add(setup.allowedRoleId, OverwriteType.Role, TEXT_ACCESS_FLAGS);
+    } else {
+      // inherit: VCで見えるロール・メンバーは聞き専でも見て書ける
+      const inherited = channelOverwrites(voiceChannel);
+      if (!inherited.length) {
+        map.add(everyoneId, OverwriteType.Role, TEXT_ACCESS_FLAGS);
+      }
+      for (const overwrite of inherited) {
+        const allow = overwriteBitfield(overwrite.allow);
+        const deny = overwriteBitfield(overwrite.deny);
+        if ((deny & P.ViewChannel) === P.ViewChannel) {
+          map.add(overwrite.id, overwrite.type, [], [P.ViewChannel]);
+        } else if ((allow & P.ViewChannel) === P.ViewChannel) {
+          map.add(overwrite.id, overwrite.type, TEXT_ACCESS_FLAGS);
+        }
       }
     }
-    return overwrites;
+    if (setup?.staffRoleId) {
+      map.add(setup.staffRoleId, OverwriteType.Role, TEXT_ACCESS_FLAGS);
+    }
+    for (const userId of participantIds) {
+      map.add(userId, OverwriteType.Member, TEXT_ACCESS_FLAGS);
+    }
+    const bot = botOverwrites(guild);
+    map.add(bot.id, bot.type, bot.allow);
+    return map.list();
   }
 
   async function createPairedText(guild, setup, voiceChannel, participantIds = []) {
@@ -801,7 +940,7 @@ export function createTempChannelsService(client, config, deps = {}) {
       parent: setup.categoryId ?? voiceChannel.parentId ?? undefined,
       position: positionAfter(voiceChannel),
       topic: `🔊 ${voiceChannel.name} の聞き専チャット`,
-      permissionOverwrites: pairedTextOverwrites(guild, setup, participantIds),
+      permissionOverwrites: pairedTextOverwrites(guild, setup, participantIds, voiceChannel),
       reason: `一時VC「${voiceChannel.name}」の聞き専テキスト`,
     });
     await text
@@ -817,7 +956,7 @@ export function createTempChannelsService(client, config, deps = {}) {
   }
 
   async function grantTextAccess(guild, setup, textChannelId, userId) {
-    if (!setup?.pairedText || setup.textVisibility === 'everyone' || !textChannelId) return;
+    if (!setup?.pairedText || !textChannelId) return;
     const text = await fetchChannel(guild, textChannelId);
     if (!text) return;
     await text.permissionOverwrites
@@ -832,7 +971,7 @@ export function createTempChannelsService(client, config, deps = {}) {
   }
 
   async function revokeTextAccess(guild, setup, textChannelId, userId) {
-    if (!setup?.pairedText || setup.textVisibility === 'everyone' || !textChannelId) return;
+    if (!setup?.pairedText || !textChannelId) return;
     const text = await fetchChannel(guild, textChannelId);
     if (!text) return;
     await text.permissionOverwrites.delete(userId).catch(() => {});
@@ -919,29 +1058,53 @@ export function createTempChannelsService(client, config, deps = {}) {
     save();
   }
 
-  // 設定変更（公開範囲）を既存の聞き専テキストへ反映する
+  // 設定変更（公開範囲・access）を既存の聞き専テキストへ反映する
   async function syncPairedTextVisibility(guild, triggerId, setup) {
-    const textIds = [
-      setup.baseTextChannelId,
-      ...tempVoicesForSetup(triggerId).map(([, record]) => record.textChannelId),
-    ].filter(Boolean);
-    for (const textId of textIds) {
-      const text = await fetchChannel(guild, textId);
-      if (!text) continue;
-      if (setup.textVisibility === 'everyone') {
-        await text.permissionOverwrites
-          .edit(guild.roles.everyone.id, {
-            ViewChannel: true,
-            SendMessages: true,
-            ReadMessageHistory: true,
-          })
-          .catch(() => {});
-      } else {
-        await text.permissionOverwrites
-          .edit(guild.roles.everyone.id, { ViewChannel: false })
-          .catch(() => {});
-      }
+    if (!setup.pairedText) return;
+    const pairs = [];
+    if (setup.baseTextChannelId) {
+      pairs.push({ textId: setup.baseTextChannelId, voiceId: triggerId, record: null });
     }
+    for (const [voiceId, record] of tempVoicesForSetup(triggerId)) {
+      if (record.textChannelId) pairs.push({ textId: record.textChannelId, voiceId, record });
+    }
+    for (const { textId, voiceId, record } of pairs) {
+      const text = await fetchChannel(guild, textId);
+      const voice = await fetchChannel(guild, voiceId);
+      if (!text || !voice) continue;
+      const participants = humanMembers(voice).map((member) => member.id);
+      const effectiveSetup = record?.locked
+        ? { ...setup, textVisibility: 'participants' }
+        : setup;
+      await text.permissionOverwrites
+        .set(pairedTextOverwrites(guild, effectiveSetup, participants, voice))
+        .catch(() => {});
+    }
+  }
+
+  // 既存の一時VCへ access 設定を反映する（設定変更・旧記録の修理用）
+  async function applyVoiceAccess(guild, triggerId, setup, voiceId, record) {
+    const voice = await fetchChannel(guild, voiceId);
+    if (!voice) return false;
+    const trigger = await fetchChannel(guild, triggerId);
+    const participants = humanMembers(voice).map((member) => member.id);
+    await voice.permissionOverwrites
+      .set(
+        voiceAccessOverwrites(guild, setup, trigger, {
+          ownerId: record?.ownerId ?? null,
+          locked: Boolean(record?.locked),
+          participantIds: participants,
+        }),
+      )
+      .catch(() => {});
+    if (setup?.bitrate && voice.bitrate !== setup.bitrate) {
+      await voice.setBitrate?.(setup.bitrate).catch(() => {});
+    }
+    if (record) {
+      record.accessVersion = 1;
+      save();
+    }
+    return true;
   }
 
   // overflow モードの不変条件を保つ:
@@ -999,8 +1162,8 @@ export function createTempChannelsService(client, config, deps = {}) {
             parent: setup.categoryId ?? base.parentId ?? undefined,
             position: positionAfter(clones.at(-1)?.channel ?? base),
             userLimit: setup.userLimit || undefined,
-            bitrate: base.bitrate || undefined,
-            permissionOverwrites: [botOverwrites(guild)],
+            bitrate: setup.bitrate || base.bitrate || undefined,
+            permissionOverwrites: voiceAccessOverwrites(guild, setup, base),
             reason: `一時VCの増設（${base.name} が使用中のため）`,
           });
         } catch (err) {
@@ -1015,6 +1178,7 @@ export function createTempChannelsService(client, config, deps = {}) {
           number,
           textChannelId: null,
           locked: false,
+          accessVersion: 1,
           createdAt: new Date().toISOString(),
         };
         state().tempVoices[voice.id] = record;
@@ -1071,15 +1235,10 @@ export function createTempChannelsService(client, config, deps = {}) {
         parent: setup.categoryId ?? trigger?.parentId ?? undefined,
         position: positionAfter(trigger),
         userLimit: setup.userLimit || undefined,
-        bitrate: trigger?.bitrate || undefined,
-        permissionOverwrites: [
-          botOverwrites(guild),
-          {
-            id: member.id,
-            type: OverwriteType.Member,
-            allow: [P.ViewChannel, P.Connect],
-          },
-        ],
+        bitrate: setup.bitrate || trigger?.bitrate || undefined,
+        permissionOverwrites: voiceAccessOverwrites(guild, setup, trigger, {
+          ownerId: member.id,
+        }),
         reason: `一時VC作成 (${member.id})`,
       });
     } catch (err) {
@@ -1098,6 +1257,7 @@ export function createTempChannelsService(client, config, deps = {}) {
       number: null,
       textChannelId: null,
       locked: false,
+      accessVersion: 1,
       createdAt: new Date().toISOString(),
     };
     state().tempVoices[voice.id] = record;
@@ -1189,6 +1349,7 @@ export function createTempChannelsService(client, config, deps = {}) {
           const nextOwner = humans[0];
           record.ownerId = nextOwner.id;
           save();
+          await applyVoiceAccess(guild, record.setupTriggerId, setup ?? {}, channelId, record);
           await grantTextAccess(guild, setup, record.textChannelId, nextOwner.id);
           if (record.textChannelId) {
             const text = await fetchChannel(guild, record.textChannelId);
@@ -1258,11 +1419,35 @@ export function createTempChannelsService(client, config, deps = {}) {
       );
     }
 
+    const allowedRole = interaction.options.getRole?.('allowed_role') ?? null;
+    const staffRole = interaction.options.getRole?.('staff_role') ?? null;
+    const access =
+      interaction.options.getString('access') ?? (allowedRole ? 'role' : 'inherit');
+    if (access === 'role' && !allowedRole) {
+      return replyEphemeral(
+        interaction,
+        'access が「指定ロールだけ」のときは allowed_role も指定してね。',
+      );
+    }
+    if (allowedRole?.id === guild.roles.everyone.id) {
+      return replyEphemeral(
+        interaction,
+        'allowed_role に @everyone は指定できないよ。全員入れるなら access を「全員」にしてね。',
+      );
+    }
+    if (staffRole?.id === guild.roles.everyone.id) {
+      return replyEphemeral(interaction, 'staff_role に @everyone は指定できないよ。');
+    }
+    const bitrateKbps = interaction.options.getInteger('bitrate');
+
     const previous = state().voiceSetups[channel.id];
     const setup = {
       guildId: guild.id,
       mode,
       categoryId: category?.id ?? null,
+      access,
+      allowedRoleId: allowedRole?.id ?? null,
+      staffRoleId: staffRole?.id ?? null,
       pairedText: interaction.options.getBoolean('paired_text') ?? true,
       textVisibility: interaction.options.getString('text_visibility') ?? 'participants',
       nameTemplate: interaction.options.getString('name_template'),
@@ -1270,6 +1455,8 @@ export function createTempChannelsService(client, config, deps = {}) {
         interaction.options.getInteger('user_limit') ??
         (mode === 'overflow' ? channel.userLimit || 0 : 0),
       maxRooms: interaction.options.getInteger('max_rooms') ?? 20,
+      bitrate: bitrateKbps ? bitrateKbps * 1000 : null,
+      accessVersion: 1,
       baseTextChannelId: previous?.baseTextChannelId ?? null,
       createdBy: interaction.user.id,
       createdAt: previous?.createdAt ?? new Date().toISOString(),
@@ -1289,7 +1476,11 @@ export function createTempChannelsService(client, config, deps = {}) {
       setup.baseTextChannelId = null;
       save();
     }
-    if (previous && setup.pairedText) {
+    // 既存の部屋にも新しい access 設定を反映する
+    for (const [voiceId, record] of tempVoicesForSetup(channel.id)) {
+      await applyVoiceAccess(guild, channel.id, setup, voiceId, record);
+    }
+    if (setup.pairedText) {
       await syncPairedTextVisibility(guild, channel.id, setup);
     }
 
@@ -1297,12 +1488,21 @@ export function createTempChannelsService(client, config, deps = {}) {
       mode === 'owner'
         ? `<#${channel.id}> に入ると、その人の名前の部屋が作られて移動するよ。全員抜けると部屋は消えるよ。`
         : `<#${channel.id}> に人が入ったら、空きの増設VCを用意するよ。誰もいなくなれば増設分は消えるよ。`;
+    const accessText = {
+      inherit: '入れる人は入口VCと同じ権限設定を引き継ぐよ。',
+      role: `入れるのは <@&${setup.allowedRoleId}> だけだよ。`,
+      everyone: '誰でも入れるよ。',
+      private: '入れるのは部屋の所有者だけだよ。',
+    }[setup.access];
+    const staffText = setup.staffRoleId
+      ? `担当ロール <@&${setup.staffRoleId}> は鍵付きでも入れて操作もできるよ。`
+      : '';
     const textText = setup.pairedText
-      ? `聞き専テキストもセットで作るよ（見られる人: ${setup.textVisibility === 'everyone' ? '全員' : 'VC参加者だけ'}）。`
+      ? `聞き専テキストもセットで作るよ（見られる人: ${setup.textVisibility === 'everyone' ? 'VCに入れる人全員' : 'VC参加者だけ'}）。`
       : '聞き専テキストは作らないよ。';
     return replyEphemeral(
       interaction,
-      `${previous ? '設定を更新したよ。' : '設定したよ。'}\n${modeText}\n${textText}`,
+      `${previous ? '設定を更新したよ。' : '設定したよ。'}\n${modeText}\n${accessText}${staffText}\n${textText}`,
     );
   }
 
@@ -1354,8 +1554,14 @@ export function createTempChannelsService(client, config, deps = {}) {
     const lines = ['**一時VCの設定**'];
     for (const [triggerId, setup] of setups) {
       const rooms = tempVoicesForSetup(triggerId);
+      const accessLabel = {
+        inherit: '入口VCと同じ',
+        role: `<@&${setup.allowedRoleId}>だけ`,
+        everyone: '全員',
+        private: '所有者だけ',
+      }[setup.access ?? 'inherit'];
       lines.push(
-        `- <#${triggerId}>: ${setup.mode === 'owner' ? '個人部屋' : '増設'} / 聞き専テキスト${setup.pairedText ? `あり（${setup.textVisibility === 'everyone' ? '全員' : '参加者だけ'}）` : 'なし'} / 稼働中 ${rooms.length}部屋`,
+        `- <#${triggerId}>: ${setup.mode === 'owner' ? '個人部屋' : '増設'} / 入れる人 ${accessLabel}${setup.staffRoleId ? ` / 担当 <@&${setup.staffRoleId}>` : ''}${setup.bitrate ? ` / ${Math.round(setup.bitrate / 1000)}kbps` : ''} / 聞き専テキスト${setup.pairedText ? `あり（${setup.textVisibility === 'everyone' ? 'VCに入れる人全員' : '参加者だけ'}）` : 'なし'} / 稼働中 ${rooms.length}部屋`,
       );
       for (const [channelId, record] of rooms.slice(0, 10)) {
         lines.push(
@@ -1377,17 +1583,22 @@ export function createTempChannelsService(client, config, deps = {}) {
         'この操作は、参加中の個人部屋（入口VCから作られた部屋）の中でだけ使えるよ。',
       );
     }
-    if (record.ownerId !== interaction.user.id && !isChannelAdmin(interaction.member)) {
+    const setup = state().voiceSetups[record.setupTriggerId];
+    const isStaff = setup?.staffRoleId && hasRole(interaction.member, setup.staffRoleId);
+    if (
+      record.ownerId !== interaction.user.id &&
+      !isChannelAdmin(interaction.member) &&
+      !isStaff
+    ) {
       return replyEphemeral(
         interaction,
-        `この部屋の所有者は <@${record.ownerId}> だよ。操作できるのは所有者と管理者だけだよ。`,
+        `この部屋の所有者は <@${record.ownerId}> だよ。操作できるのは所有者と管理者${setup?.staffRoleId ? 'と担当ロール' : ''}だけだよ。`,
       );
     }
     const channel = await fetchChannel(guild, voiceChannelId);
     if (!channel) {
       return replyEphemeral(interaction, '部屋が見つからないよ。');
     }
-    const setup = state().voiceSetups[record.setupTriggerId];
 
     try {
       if (subcommand === 'rename') {
@@ -1402,49 +1613,18 @@ export function createTempChannelsService(client, config, deps = {}) {
         return replyEphemeral(interaction, `部屋名を「${name}」にしたよ。`);
       }
       if (subcommand === 'lock') {
-        await channel.permissionOverwrites.edit(guild.roles.everyone.id, {
-          Connect: false,
-        });
-        for (const member of humanMembers(channel)) {
-          await channel.permissionOverwrites
-            .edit(member.id, { ViewChannel: true, Connect: true })
-            .catch(() => {});
-        }
         record.locked = true;
         save();
-        if (record.textChannelId && setup?.textVisibility === 'everyone') {
-          const text = await fetchChannel(guild, record.textChannelId);
-          await text?.permissionOverwrites
-            .edit(guild.roles.everyone.id, { ViewChannel: false })
-            .catch(() => {});
-          for (const member of humanMembers(channel)) {
-            await grantTextAccess(
-              guild,
-              { ...setup, textVisibility: 'participants' },
-              record.textChannelId,
-              member.id,
-            );
-          }
-        }
+        await applyVoiceAccess(guild, record.setupTriggerId, setup ?? {}, voiceChannelId, record);
+        if (setup) await syncPairedTextVisibility(guild, record.setupTriggerId, setup);
         return replyEphemeral(interaction, '鍵をかけたよ。今いる人以外は入れないよ。');
       }
       if (subcommand === 'unlock') {
-        await channel.permissionOverwrites.edit(guild.roles.everyone.id, {
-          Connect: null,
-        });
         record.locked = false;
         save();
-        if (record.textChannelId && setup?.textVisibility === 'everyone') {
-          const text = await fetchChannel(guild, record.textChannelId);
-          await text?.permissionOverwrites
-            .edit(guild.roles.everyone.id, {
-              ViewChannel: true,
-              SendMessages: true,
-              ReadMessageHistory: true,
-            })
-            .catch(() => {});
-        }
-        return replyEphemeral(interaction, '鍵を外したよ。誰でも入れるよ。');
+        await applyVoiceAccess(guild, record.setupTriggerId, setup ?? {}, voiceChannelId, record);
+        if (setup) await syncPairedTextVisibility(guild, record.setupTriggerId, setup);
+        return replyEphemeral(interaction, '鍵を外したよ。設定どおり入れるようになったよ。');
       }
       if (subcommand === 'limit') {
         const number = interaction.options.getInteger('number');
@@ -1463,6 +1643,7 @@ export function createTempChannelsService(client, config, deps = {}) {
         }
         record.ownerId = target.id;
         save();
+        await applyVoiceAccess(guild, record.setupTriggerId, setup ?? {}, voiceChannelId, record);
         await grantTextAccess(guild, setup, record.textChannelId, target.id);
         if (record.textChannelId) {
           const text = await fetchChannel(guild, record.textChannelId);
@@ -1692,6 +1873,17 @@ export function createTempChannelsService(client, config, deps = {}) {
           console.error('[temp-channels] 聞き専テキスト作成に失敗:', err),
         );
         await reconcileOverflow(guild, triggerId);
+      }
+      // access 導入前の設定・部屋は、入口VCの権限を引き継ぐ形に修理する
+      // （Bot製VCに管理者しか入れなかった問題への対処。一度だけ実行）
+      const rooms = tempVoicesForSetup(triggerId);
+      if (setup.accessVersion !== 1 || rooms.some(([, record]) => record.accessVersion !== 1)) {
+        for (const [voiceId, record] of rooms) {
+          await applyVoiceAccess(guild, triggerId, setup, voiceId, record);
+        }
+        await syncPairedTextVisibility(guild, triggerId, setup);
+        setup.accessVersion = 1;
+        save();
       }
     }
   }

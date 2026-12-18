@@ -17,11 +17,13 @@ export function emptyState() {
     //                logChannelId, participants[], claimedBy, createdAt }
     tickets: {},
     // triggerChannelId -> { guildId, mode: 'owner'|'overflow', categoryId,
-    //   pairedText, textVisibility: 'participants'|'everyone', nameTemplate,
-    //   userLimit, maxRooms, baseTextChannelId, createdBy, createdAt }
+    //   access: 'inherit'|'role'|'everyone'|'private', allowedRoleId,
+    //   staffRoleId, pairedText, textVisibility: 'participants'|'everyone',
+    //   nameTemplate, userLimit, maxRooms, bitrate, accessVersion,
+    //   baseTextChannelId, createdBy, createdAt }
     voiceSetups: {},
     // voiceChannelId -> { guildId, setupTriggerId, mode, ownerId, number,
-    //                     textChannelId, locked, createdAt }
+    //                     textChannelId, locked, accessVersion, createdAt }
     tempVoices: {},
     // guildId -> { ticket: 次のチケット番号 }
     counters: {},
