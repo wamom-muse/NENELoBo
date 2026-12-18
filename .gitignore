@@ -14,3 +14,6 @@ bot/verify/data.sqlite
 bot/verify/data.sqlite-shm
 bot/verify/data.sqlite-wal
 bot/verify/questions.json
+
+# レベル（level）のローカル実行時データ（本番はデータボリューム内）
+bot/level/data/
