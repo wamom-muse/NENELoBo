@@ -124,6 +124,27 @@ opt
 .setDescription('一時VCを作るカテゴリ（既定: 入口と同じカテゴリ）')
 .addChannelTypes(ChannelType.GuildCategory),
 )
+.addStringOption((opt) =>
+opt
+.setName('access')
+.setDescription('一時VCに入れる人（既定: 入口VCと同じ）')
+.addChoices(
+{ name: '入口VCと同じ権限設定を引き継ぐ', value: 'inherit' },
+{ name: '指定ロールだけ（allowed_role が必要）', value: 'role' },
+{ name: '全員', value: 'everyone' },
+{ name: '所有者だけ（個人部屋）', value: 'private' },
+),
+)
+.addRoleOption((opt) =>
+opt
+.setName('allowed_role')
+.setDescription('入れるロール（access が指定ロールだけのとき必須。認証済みロールなど）'),
+)
+.addRoleOption((opt) =>
+opt
+.setName('staff_role')
+.setDescription('担当ロール（鍵付きでも入れて、部屋の操作もできます）'),
+)
 .addBooleanOption((opt) =>
 opt
 .setName('paired_text')
@@ -135,7 +156,7 @@ opt
 .setDescription('聞き専テキストを見られる人（既定: VC参加者だけ）')
 .addChoices(
 { name: 'VC参加者だけ', value: 'participants'},
-{ name: '全員', value: 'everyone'},
+{ name: 'VCに入れる人全員', value: 'everyone'},
 ),
 )
 .addStringOption((opt) =>
@@ -157,6 +178,13 @@ opt
 .setDescription('同時に作れる一時VCの上限（既定: 20）')
 .setMinValue(1)
 .setMaxValue(50),
+)
+.addIntegerOption((opt) =>
+opt
+.setName('bitrate')
+.setDescription('一時VCのビットレート kbps（既定: 入口VCと同じ）')
+.setMinValue(8)
+.setMaxValue(384),
 ),
 )
 .addSubcommand((sub) =>
