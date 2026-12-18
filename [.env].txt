@@ -285,6 +285,21 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # 最後の人が抜けてから個人部屋を消すまでの猶予（秒、既定5）
 # TEMP_CHANNELS_EMPTY_GRACE_SECONDS=5
 
+# --- TTS-Bot 連携（temp-voice 自動読み上げ、任意） ---
+# 一時VC（入口VC・個人部屋・増設VC）に人が入ったら、対応する聞き専
+# テキストの読み上げを TTS-Bot に自動で開始させ、全員抜けたら止める。
+# URL とシークレットの両方が揃ったときだけ有効。未設定なら従来動作。
+# シークレットは TTS-Bot 側 .env の TTS_INTERNAL_API_SECRET と同じ値。
+# NENELoBo は rootless Docker のコンテナで動くため host.docker.internal
+# はホストに届かない。TTS-Bot 側で TTS_INTERNAL_API_HOST にホストの
+# LAN IP を指定し、URL も http://<LAN IP>:50036 にすること。
+# ufw で LAN 内のみ許可し、Cloudflare Tunnel 等では公開しない。
+# TTS_INTERNAL_API_URL=http://<ホストのLAN IP>:50036
+# TTS_INTERNAL_API_SECRET=
+# TTS親＋子BotのユーザーID（カンマ区切り）。一時VCと聞き専テキストの
+# 権限上書きに含め、接続・発言・閲覧できるようにする。
+# TTS_BOT_USER_IDS=
+
 # --- 自動モデレーション（automod、検知専用） ---
 # 第一段階は処罰なしで、怪しい投稿をログチャンネルへ流すだけ。
 # Discord 標準 AutoMod との役割分担や推奨設定は docs/automod.md 参照。
