@@ -214,6 +214,17 @@ TTS 固有の設定も同じ `.env` に `TTS_` プレフィックスで書く
 そのままマウントする。systemd 版からの移行手順・更新手順・GHCR
 パッケージの公開範囲は TTS-Bot リポジトリの `docs/docker.md`。
 
+Bump読み上げ通知も同居構成で完結する。`bot` の BumpNotice が
+compose ネットワーク内の `http://tts-bot:50030/bump`（既定。
+`.env` の `TO_TTS_BOT_IP` で上書き可）へ POST し、認証ヘッダー
+`X-Bump-Secret` には `.env` の `TTS_BUMP_SERVER_SECRET` が自動で
+付く。受信側（tts-bot の BumpServer）にも compose が同じ値を渡す
+ので、シークレットはこの `.env` 一本で済み、送信側の別途設定は
+不要。使う場合は `TTS_BUMP_SERVER_ENABLED=true` と
+`TTS_BUMP_SERVER_SECRET`（ランダム文字列）を書く。未設定/false
+なら BumpServer は待ち受けず通知も届かない。BumpServer のポートは
+ホストへ公開していない（コンテナ間だけ）。
+
 更新の注意: `bash ./update.sh bot` では TTS は再起動しない。TTS だけ
 更新するときはイメージ pull ＋ `tts-bot` 再作成のみ。全体 `up -d`
 （引数なし）は TTS も再作成して読み上げが切れるので、普段はサービス名を
