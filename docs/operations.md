@@ -85,6 +85,53 @@ bash ./update.sh bot bot-mini dashboard
 追加の `.env` 設定は不要。反映時は bot・bot-mini・dashboard・labeling-app
 （カード再生成時のボタン付け直し）の更新が要る。
 
+## 認証（verify、旧 toS-Verify-Bot の統合）
+
+サーバー参加者向けの Web 認証（Discord OAuth2 ログイン → 選択式クイズ →
+Cloudflare Turnstile → 認証ロール付与）。旧 toS-Verify-Bot を本体 Bot
+プロセスへ統合したもので、`bot/verify/` にある。
+
+- `VERIFY_*` 環境変数が未設定なら無効で、従来通り起動する。
+  一部だけ設定すると不足分を警告ログに出して無効化される（本体は落ちない）。
+- 有効化条件（必須）: `VERIFY_GUILD_ID`、`VERIFY_VERIFIED_ROLE_ID`、
+  `VERIFY_UNVERIFIED_ROLE_ID`、`VERIFY_SESSION_SECRET`、
+  `VERIFY_TURNSTILE_SITE_KEY`、`VERIFY_TURNSTILE_SECRET_KEY`、`VERIFY_BASE_URL`、
+  および OAuth クライアント（`CLIENT_ID` と
+  `DASHBOARD_DISCORD_CLIENT_SECRET` を流用可。明示するなら
+  `VERIFY_DISCORD_CLIENT_ID` / `VERIFY_DISCORD_CLIENT_SECRET`）。
+  一覧と既定値は `[.env].txt` の末尾を参照。
+- Discord 側の前提: 開発者ポータルで SERVER MEMBERS INTENT を有効化し、
+  Bot のロールを認証済み/非認証ロールより上位に置く。
+  OAuth2 Redirects に `<VERIFY_BASE_URL>/auth/discord/callback` を登録する。
+- データ配置: 既定で共有データボリューム内の
+  `/app/data/verify/data.sqlite`（メンバー状態とセッション。スキーマは
+  旧 auth-Bot と同一）と `/app/data/verify/questions.json`
+  （正解入りのため git には入れない。サンプルは
+  `bot/verify/questions.example.json`）。
+  パスは `VERIFY_DB_PATH` / `VERIFY_QUESTIONS_PATH` で変更できる。
+- Web サーバーは既定ポート 53752。compose では
+  `${VERIFY_BIND:-127.0.0.1}:53752:53752` で公開する
+  （dashboard の `DASHBOARD_BIND` と同じ方式）。
+
+### 旧 auth-Bot からの移行手順
+
+旧と新を同時稼働させると参加イベントが二重に走りウェルカムメッセージが
+2通出るため、切替は次の順で行う（認証が止まるのは数分）。
+
+1. 旧 auth-Bot を停止する。
+2. 旧 `db/data.sqlite`（`-wal` / `-shm` があれば一緒に）と
+   `data/questions.json` を `nenelobo-data/verify/` へコピーする。
+3. `.env` に `VERIFY_*` を追記する。`VERIFY_SESSION_SECRET` は旧
+   `SESSION_SECRET` と同じ値にすると進行中セッションが引き継がれる。
+   cloudflared がコンテナで動く環境では `VERIFY_BIND` に LAN IP も設定する。
+4. CI のビルド完了を待って `bash ./update.sh bot` で反映し、
+   ログに `[verify] 認証機能を有効化しました` が出ることを確認する。
+5. Cloudflare Tunnel の認証用ホスト名の宛先を 53752 へ変更する。
+6. テストアカウントで参加 → ウェルカム → OAuth → クイズ → Turnstile →
+   ロール付与を通しで確認する。
+7. 問題なければ旧 auth アプリをサーバーから外してトークンをリセットし、
+   旧デプロイ先をアーカイブする。
+
 ## 画像カードの掃除（ボタン・状態・メッセージIDの手放し）
 
 ラベル確定から30日経過した1人リザルトと、作成から30日経過した

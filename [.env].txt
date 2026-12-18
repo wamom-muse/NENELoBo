@@ -204,3 +204,50 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # アップロード上限MB（既定10）とデコード後ピクセル数上限（既定40000000）
 # OCR_MAX_UPLOAD_MB=10
 # OCR_MAX_PIXELS=40000000
+
+# --- 認証（verify、旧 toS-Verify-Bot の統合） ---
+# VERIFY_* が未設定なら認証機能は無効で、従来通り起動する。
+# 一部だけ設定すると不足分を警告して無効化される（本体は落ちない）。
+# 有効化には下記の必須項目がすべて必要。あわせて開発者ポータルで
+# SERVER MEMBERS INTENT を有効化し、Botのロールを認証済み/非認証ロールより
+# 上位に置き、OAuth2 Redirects に <VERIFY_BASE_URL>/auth/discord/callback を
+# 登録すること。手順の詳細は docs/operations.md の認証（verify）節。
+# 認証対象サーバーID（本体 GUILD_ID はカンマ区切りリストのため別変数）
+# VERIFY_GUILD_ID=
+# 認証済みロールID / 非認証ロールID
+# VERIFY_VERIFIED_ROLE_ID=
+# VERIFY_UNVERIFIED_ROLE_ID=
+# 参加通知（ウェルカム）チャンネルID（任意）
+# VERIFY_WELCOME_CHANNEL_ID=
+# 公開URL（例: https://auth.example.com）。OAuth redirect URI は
+# 既定で <公開URL>/auth/discord/callback になる
+# VERIFY_BASE_URL=
+# OAuth2 Client ID / Secret（未設定なら CLIENT_ID /
+# DASHBOARD_DISCORD_CLIENT_SECRET を流用。通常は設定不要）
+# VERIFY_DISCORD_CLIENT_ID=
+# VERIFY_DISCORD_CLIENT_SECRET=
+# OAuth redirect URI を明示したい場合のみ
+# VERIFY_REDIRECT_URI=
+# セッション署名鍵（ランダムな長い文字列。旧 auth-Bot から移行する場合は
+# 旧 SESSION_SECRET と同じ値にすると進行中セッションが引き継がれる）
+# 生成: openssl rand -hex 32
+# VERIFY_SESSION_SECRET=
+# Cloudflare Turnstile のサイトキー / シークレットキー
+# VERIFY_TURNSTILE_SITE_KEY=
+# VERIFY_TURNSTILE_SECRET_KEY=
+# Webサーバーのポート（既定53752）とバインド先IP（既定127.0.0.1。
+# cloudflared がコンテナで動く環境では DASHBOARD_BIND と同様に LAN IP を設定し、
+# Tunnel の宛先も http://<LAN IP>:53752 にする。ufw で LAN 内のみ許可すること）
+# VERIFY_PORT=53752
+# VERIFY_BIND=
+# ルール（既定: 参加から24時間で非認証化、不正解時クールタイム1分、
+# 連続不正解3回で非認証化、出題数3問）
+# VERIFY_JOIN_TIMEOUT_HOURS=24
+# VERIFY_COOLDOWN_MINUTES=1
+# VERIFY_MAX_WRONG_STREAK=3
+# VERIFY_QUIZ_QUESTION_COUNT=3
+# DBと問題ファイルのパス（既定は共有データボリューム内
+# /app/data/verify/data.sqlite と /app/data/verify/questions.json。
+# questions.json は正解入りのため git には入れない）
+# VERIFY_DB_PATH=
+# VERIFY_QUESTIONS_PATH=

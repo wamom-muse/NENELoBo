@@ -6,6 +6,9 @@ services:
       # /songpick 用の楽曲マスターデータとジャケット（読み取り専用）
       - ./assets:/app/assets:ro
     env_file: .env
+    ports:
+      # 認証（verify）Webサーバー（prod と同じく既定は localhost バインド）
+      - "${VERIFY_BIND:-127.0.0.1}:53752:53752"
     depends_on:
       - python-result-calc
       - announce-fetcher

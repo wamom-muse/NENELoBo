@@ -8,3 +8,9 @@ docker-compose.yml
 bot-mini/data
 node_modules/
 __pycache__/
+
+# 認証（verify）のローカル実行時データ（本番はデータボリューム内）
+bot/verify/data.sqlite
+bot/verify/data.sqlite-shm
+bot/verify/data.sqlite-wal
+bot/verify/questions.json
