@@ -97,7 +97,11 @@ export function createTempChannelsService(client, config, deps = {}) {
 
   // TTS-Bot 内部API連携。env 未設定なら無効で、通知はすべて no-op。
   const ttsLink = deps.ttsLink ?? createTtsLink(config.ttsLink ?? {});
-  const ttsBotUserIds = ttsLink.botUserIds ?? config.ttsLink?.botUserIds ?? [];
+  // TTS親＋子BotのID。内部APIから自動取得して更新する（手書き不要）。
+  // 権限上書きの組み立てはこのスナップショットを見る。
+  let ttsBotUserIds = [...(ttsLink.botUserIds ?? config.ttsLink?.botUserIds ?? [])];
+  // 取得済みIDで既存部屋の上書きを一度同期したギルド
+  const ttsOverwritesSyncedGuilds = new Set();
 
   const locks = new Map();
   const deletionTimers = new Map();
@@ -119,10 +123,62 @@ export function createTempChannelsService(client, config, deps = {}) {
 
   // TTS連携の通知。失敗しても temp-voice 本体は止めない
   // （tts-link 側でも例外を投げないが、念のためここでも握る）。
-  function notifyTtsStart(guildId, voiceChannelId, textChannelId) {
+  // 既存の管理中部屋（入口VC・一時VC・聞き専テキスト）の権限上書きへ、
+  // 現在のTTS親＋子BotのIDを反映する。子を追加した直後でも、開始通知
+  // の前にここを通るので新しい子がそのまま入れる。
+  async function syncTtsBotOverwrites(guild) {
+    for (const [triggerId, setup] of setupsInGuild(guild.id)) {
+      // 入口VC自体は上書きを丸ごと組み直さず、TTS Bot分だけ足す
+      const trigger = await fetchChannel(guild, triggerId);
+      if (trigger) {
+        for (const ttsBotId of ttsBotUserIds) {
+          await trigger.permissionOverwrites
+            .edit(ttsBotId, {
+              ViewChannel: true,
+              Connect: true,
+              Speak: true,
+              Stream: true,
+            })
+            .catch(() => {});
+        }
+      }
+      for (const [voiceId, record] of tempVoicesForSetup(triggerId)) {
+        await applyVoiceAccess(guild, triggerId, setup, voiceId, record);
+      }
+      await syncPairedTextVisibility(guild, triggerId, setup);
+    }
+  }
+
+  // TTS Bot ID一覧を自動取得し、変わっていたら（または初回なら）
+  // 既存部屋の上書きへ追随させる。取得失敗時はキャッシュ済み一覧で
+  // 継続し、本体は壊さない。
+  async function refreshTtsBotUserIds(guild, { force = false } = {}) {
+    if (typeof ttsLink.refreshBotUserIds !== 'function') return;
+    try {
+      const result = await ttsLink.refreshBotUserIds({ force });
+      if (Array.isArray(result?.ids)) ttsBotUserIds = [...result.ids];
+      if (
+        guild &&
+        result?.ok &&
+        (result.changed || !ttsOverwritesSyncedGuilds.has(guild.id))
+      ) {
+        await syncTtsBotOverwrites(guild);
+        ttsOverwritesSyncedGuilds.add(guild.id);
+      }
+    } catch (err) {
+      console.error('[temp-channels] TTS Bot ID一覧の取得に失敗:', err);
+    }
+  }
+
+  function notifyTtsStart(guild, voiceChannelId, textChannelId) {
     if (!textChannelId) return;
-    Promise.resolve(ttsLink.notifyStart(guildId, voiceChannelId, textChannelId)).catch(
-      (err) => console.error('[temp-channels] TTS開始通知に失敗:', err),
+    // 開始前にID一覧を取り直し、新しい子Botの上書きを済ませてから
+    // 開始を通知する（/child add 直後でも間に合うように）。
+    (async () => {
+      await refreshTtsBotUserIds(guild, { force: true });
+      await ttsLink.notifyStart(guild.id, voiceChannelId, textChannelId);
+    })().catch((err) =>
+      console.error('[temp-channels] TTS開始通知に失敗:', err),
     );
   }
 
@@ -1065,6 +1121,7 @@ export function createTempChannelsService(client, config, deps = {}) {
       if (existing) return existing;
       setup.baseTextChannelId = null;
     }
+    await refreshTtsBotUserIds(guild);
     const participants = humanMembers(baseChannel).map((member) => member.id);
     const text = await createPairedText(guild, setup, baseChannel, participants);
     setup.baseTextChannelId = text.id;
@@ -1083,6 +1140,7 @@ export function createTempChannelsService(client, config, deps = {}) {
     }
     const voice = await fetchChannel(guild, voiceChannelId);
     if (!voice) return;
+    await refreshTtsBotUserIds(guild);
     const participants = humanMembers(voice).map((member) => member.id);
     const text = await createPairedText(guild, setup, voice, participants);
     record.textChannelId = text.id;
@@ -1183,7 +1241,9 @@ export function createTempChannelsService(client, config, deps = {}) {
         await deleteTempVoice(guild, clone.channelId, '空きの一時VCを整理');
       }
       if (emptyClones.length === 0 && clones.length < (setup.maxRooms ?? 20)) {
-        const number = nextOverflowNumber(clones.map((clone) => clone.record.number ?? 0));
+        // 増設VCを作る前にID一覧を更新しておく（TTL内は再取得しない）
+      await refreshTtsBotUserIds(guild);
+      const number = nextOverflowNumber(clones.map((clone) => clone.record.number ?? 0));
         const name = overflowChannelName(base.name, number, setup.nameTemplate);
         let voice;
         try {
@@ -1237,7 +1297,7 @@ export function createTempChannelsService(client, config, deps = {}) {
         cancelEmptyCleanup(room.id);
         await member.voice.setChannel(room).catch(() => {});
         if (setup.pairedText) {
-          notifyTtsStart(guild.id, room.id, existing[1].textChannelId);
+          notifyTtsStart(guild, room.id, existing[1].textChannelId);
         }
         return room;
       }
@@ -1261,6 +1321,8 @@ export function createTempChannelsService(client, config, deps = {}) {
       }),
     );
     const trigger = await fetchChannel(guild, triggerId);
+    // 部屋を作る前にID一覧を更新しておく（TTL内は再取得しない）
+    await refreshTtsBotUserIds(guild);
     let voice;
     try {
       voice = await guild.channels.create({
@@ -1310,7 +1372,7 @@ export function createTempChannelsService(client, config, deps = {}) {
     try {
       await member.voice.setChannel(voice);
       if (setup.pairedText) {
-        notifyTtsStart(guild.id, voice.id, record.textChannelId);
+        notifyTtsStart(guild, voice.id, record.textChannelId);
       }
     } catch (err) {
       // 作成中に切断された等。空の部屋を残さない
@@ -1339,7 +1401,7 @@ export function createTempChannelsService(client, config, deps = {}) {
       );
       await grantTextAccess(guild, setup, record.textChannelId, member.id);
       if (setup?.pairedText) {
-        notifyTtsStart(guild.id, channelId, record.textChannelId);
+        notifyTtsStart(guild, channelId, record.textChannelId);
       }
       if (record.mode === 'overflow') {
         await reconcileOverflow(guild, record.setupTriggerId);
@@ -1362,7 +1424,7 @@ export function createTempChannelsService(client, config, deps = {}) {
         );
         await grantTextAccess(guild, setup, setup.baseTextChannelId, member.id);
         if (setup.pairedText) {
-          notifyTtsStart(guild.id, channelId, setup.baseTextChannelId);
+          notifyTtsStart(guild, channelId, setup.baseTextChannelId);
         }
       }
       await reconcileOverflow(guild, channelId);
@@ -1867,6 +1929,8 @@ export function createTempChannelsService(client, config, deps = {}) {
   // 起動時・参加時に、記録と実際のチャンネルの食い違いを直す
   async function reconcileGuild(guild) {
     if (!guild || !allowedGuild(guild.id)) return;
+    // 再起動整合の前にTTS Bot ID一覧を取り直し、既存部屋へ追随させる
+    await refreshTtsBotUserIds(guild, { force: true });
     try {
       await registerCommands(guild.id);
     } catch (err) {
@@ -1927,7 +1991,7 @@ export function createTempChannelsService(client, config, deps = {}) {
       // 再起動後も読み上げを追随させる（使用中なら開始、空なら停止）
       const setup = state().voiceSetups[record.setupTriggerId];
       if (channel && humanMembers(channel).length > 0 && setup?.pairedText) {
-        notifyTtsStart(guild.id, channelId, record.textChannelId);
+        notifyTtsStart(guild, channelId, record.textChannelId);
       } else if (channel && humanMembers(channel).length === 0) {
         notifyTtsStop(guild.id, channelId);
       }
@@ -1944,7 +2008,7 @@ export function createTempChannelsService(client, config, deps = {}) {
           console.error('[temp-channels] 聞き専テキスト作成に失敗:', err),
         );
         if (humanMembers(base).length > 0 && setup.pairedText) {
-          notifyTtsStart(guild.id, triggerId, setup.baseTextChannelId);
+          notifyTtsStart(guild, triggerId, setup.baseTextChannelId);
         } else if (humanMembers(base).length === 0) {
           notifyTtsStop(guild.id, triggerId);
         }
