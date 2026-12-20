@@ -26,6 +26,9 @@ func main() {
         log.Fatalf("ディレクトリの作成に失敗しました: %v", err)
     }
 
+    // Bumpガチャ連動用の軽量カタログ生成（ETagで再ダウンロードを避ける）
+    catalog := newCatalogUpdater()
+
     // 共通の実行ロジックを関数化して呼び出す
     runUpdateProcess := func() {
         allDownloaded := true
@@ -38,6 +41,11 @@ func main() {
         }
         // ジャケット画像の同期（曲名判定用。失敗しても本処理は止めない）
         syncJackets(dir + "/musics.json")
+        // ガチャカタログ生成（失敗しても本処理は止めない。
+        // bot 側が鮮度を見て絵文字抽選へフォールバックする）
+        if err := catalog.update(dir, time.Now()); err != nil {
+            log.Printf("ガチャカタログ生成失敗: %v", err)
+        }
         if allDownloaded {
             triggerPythonUpdate()
         }
