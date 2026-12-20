@@ -1,0 +1,565 @@
+// Bumpガチャのプロセカ連動ロジック（2027年シーズンから）。
+// Discordにもファイルにも依存しない純粋ロジックとして切り出し、
+// フィクスチャでテストできるようにしている。配線と表示は BumpNotice.js。
+//
+// カタログは assetdata-downloader がマスターデータから切り出して
+// /app/assets/gacha-catalog.json に置く軽量JSON:
+// {
+//   version: 1,
+//   generatedAt: <ms>,
+//   cards: [{ id, rarity, prefix, characterId, supplyType, releaseAt }],
+//   characters: { "<id>": "名前" },
+//   gachas: [{ id, name, startAt, endAt, rates: { rarity_4: 3, ... },
+//              pickupCardIds: [], details: [{ cardId, weight }],
+//              behaviors: [{ type, costResourceType, costResourceQuantity }] }],
+//   everInGachaCardIds: []
+// }
+// 実マスターデータのフィールド名の揺れは downloader 側で吸収し、
+// ここでは欠落があっても落ちない防御的な解釈をする。
+
+export const CATALOG_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+export const CEILING_SEALS = 300;
+export const HALF_CEILING_SEALS = 200;
+export const CEILING_TICKETS = 10;
+export const MAX_TICKETS_PER_GACHA = 10;
+export const FRAGMENTS_PER_SEAL = 5;
+
+// 被りカードの控え室変換レート。
+export function duplicateReward(card) {
+  if (!card) return { fragments: 0, crystals: 0 };
+  if (card.rarity === 'rarity_birthday' || card.supplyType === 'birthday') {
+    return { fragments: 1000, crystals: 0 };
+  }
+  switch (card.rarity) {
+    case 'rarity_1': return { fragments: 1, crystals: 0 };
+    case 'rarity_2': return { fragments: 5, crystals: 0 };
+    case 'rarity_3': return { fragments: 50, crystals: 0 };
+    case 'rarity_4': return { fragments: 0, crystals: 1 };
+    default: return { fragments: 0, crystals: 0 };
+  }
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function asNumber(value, fallback = null) {
+  const n = typeof value === 'string' ? Number(value) : value;
+  return typeof n === 'number' && Number.isFinite(n) ? n : fallback;
+}
+
+// 生カタログJSONを bot が使いやすい形に正規化する。
+// 壊れていたら null（呼び出し側は絵文字抽選へフォールバックする）。
+export function normalizeCatalog(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const cardsById = new Map();
+  for (const card of asArray(raw.cards)) {
+    const id = asNumber(card?.id);
+    if (id === null) continue;
+    cardsById.set(id, {
+      id,
+      rarity: typeof card.rarity === 'string' ? card.rarity : 'rarity_2',
+      prefix: typeof card.prefix === 'string' ? card.prefix : '',
+      characterId: asNumber(card.characterId),
+      supplyType: typeof card.supplyType === 'string' ? card.supplyType : 'normal',
+      releaseAt: asNumber(card.releaseAt),
+    });
+  }
+  if (cardsById.size === 0) return null;
+
+  const characters = {};
+  if (raw.characters && typeof raw.characters === 'object') {
+    for (const [id, name] of Object.entries(raw.characters)) {
+      if (typeof name === 'string' && name) characters[id] = name;
+    }
+  }
+
+  const gachas = [];
+  for (const gacha of asArray(raw.gachas)) {
+    const id = asNumber(gacha?.id);
+    const startAt = asNumber(gacha?.startAt);
+    const endAt = asNumber(gacha?.endAt);
+    if (id === null || startAt === null || endAt === null) continue;
+    const rates = {};
+    if (gacha.rates && typeof gacha.rates === 'object') {
+      for (const [rarity, rate] of Object.entries(gacha.rates)) {
+        const n = asNumber(rate);
+        if (n !== null && n > 0) rates[rarity] = n;
+      }
+    }
+    const details = [];
+    for (const detail of asArray(gacha.details)) {
+      const cardId = asNumber(detail?.cardId);
+      const weight = asNumber(detail?.weight);
+      if (cardId !== null && weight !== null && weight > 0 && cardsById.has(cardId)) {
+        details.push({ cardId, weight });
+      }
+    }
+    gachas.push({
+      id,
+      name: typeof gacha.name === 'string' && gacha.name ? gacha.name : `ガチャ${id}`,
+      gachaType: typeof gacha.gachaType === 'string' ? gacha.gachaType : '',
+      startAt,
+      endAt,
+      rates,
+      pickupCardIds: asArray(gacha.pickupCardIds)
+        .map((v) => asNumber(v))
+        .filter((v) => v !== null && cardsById.has(v)),
+      details,
+      behaviors: asArray(gacha.behaviors).map((b) => ({
+        type: typeof b?.type === 'string' ? b.type : '',
+        costResourceType: typeof b?.costResourceType === 'string' ? b.costResourceType : '',
+        costResourceQuantity: asNumber(b?.costResourceQuantity),
+      })),
+    });
+  }
+
+  const everInGachaCardIds = new Set(
+    asArray(raw.everInGachaCardIds).map((v) => asNumber(v)).filter((v) => v !== null),
+  );
+  // ever集合が空なら、手元のガチャ詳細から補う（分母が0になるよりまし）。
+  if (everInGachaCardIds.size === 0) {
+    for (const gacha of gachas) {
+      for (const detail of gacha.details) everInGachaCardIds.add(detail.cardId);
+    }
+  }
+
+  return {
+    generatedAt: asNumber(raw.generatedAt),
+    cardsById,
+    characters,
+    gachas,
+    everInGachaCardIds,
+  };
+}
+
+export function isCatalogFresh(catalog, nowMs, maxAgeMs = CATALOG_MAX_AGE_MS) {
+  if (!catalog || catalog.generatedAt === null) return false;
+  const age = nowMs - catalog.generatedAt;
+  return age >= -60 * 60 * 1000 && age <= maxAgeMs;
+}
+
+const EXCLUDED_NAME_PATTERN = /バースデー|BIRTHDAY|セレクト|確定ガチャ|おまけ付き|ハピネスパッケージ/i;
+
+// 対象ガチャか: クリスタル3000の10連があるイベント系。
+// バースデー・有償確定・セレクト系は除外する。
+export function isTargetGacha(gacha, catalog) {
+  if (!gacha || gacha.pickupCardIds.length === 0 || gacha.details.length === 0) return false;
+  if (Object.keys(gacha.rates).length === 0) return false;
+  if (EXCLUDED_NAME_PATTERN.test(gacha.name)) return false;
+  // PUが全てバースデーカードならバースデーガチャ。
+  const pickupCards = gacha.pickupCardIds.map((id) => catalog.cardsById.get(id)).filter(Boolean);
+  if (pickupCards.length === 0) return false;
+  if (pickupCards.every((c) => c.rarity === 'rarity_birthday' || c.supplyType === 'birthday')) return false;
+  // 10連（クリスタル3000）の behavior があること。
+  // behavior 情報が無いカタログでは名前とPUで判断して通す。
+  if (gacha.behaviors.length > 0) {
+    const hasTenPull = gacha.behaviors.some((b) =>
+      b.costResourceQuantity === 3000
+      && (b.costResourceType === 'jewel' || b.costResourceType === ''));
+    if (!hasTenPull) return false;
+  }
+  return true;
+}
+
+// 開催中の対象ガチャを1つ選ぶ。複数なら終了が早い方を優先。
+export function selectActiveGacha(catalog, nowMs) {
+  if (!catalog) return null;
+  const active = catalog.gachas
+    .filter((g) => g.startAt <= nowMs && nowMs < g.endAt && isTargetGacha(g, catalog))
+    .sort((a, b) => a.endAt - b.endAt || b.startAt - a.startAt);
+  return active[0] ?? null;
+}
+
+// ガチャの種別判定。
+// - ticketType: シール券の色。PUに恒常以外が混ざる/フェスは limited（ピンク）。
+// - bonusEligible: ガチャボーナス対象か。PU全て恒常かつ星4率3%の恒常ガチャのみ。
+export function classifyGacha(gacha, catalog) {
+  const pickupCards = gacha.pickupCardIds.map((id) => catalog.cardsById.get(id)).filter(Boolean);
+  const allNormalPickup = pickupCards.length > 0
+    && pickupCards.every((c) => c.supplyType === 'normal' && c.rarity === 'rarity_4');
+  const star4Rate = gacha.rates.rarity_4 ?? 0;
+  const isFesRate = star4Rate > 3.5;
+  return {
+    ticketType: allNormalPickup && !isFesRate ? 'normal' : 'limited',
+    bonusEligible: allNormalPickup && Math.abs(star4Rate - 3) < 0.5,
+    star4Rate,
+  };
+}
+
+function weightedPick(items, random) {
+  const total = items.reduce((sum, item) => sum + item.weight, 0);
+  if (total <= 0) return null;
+  let roll = random() * total;
+  for (const item of items) {
+    roll -= item.weight;
+    if (roll < 0) return item;
+  }
+  return items[items.length - 1];
+}
+
+function uniformPick(items, random) {
+  if (items.length === 0) return null;
+  return items[Math.min(items.length - 1, Math.floor(random() * items.length))];
+}
+
+function rollRarity(rates, random) {
+  const entries = Object.entries(rates).filter(([, rate]) => rate > 0);
+  const total = entries.reduce((sum, [, rate]) => sum + rate, 0);
+  if (total <= 0) return null;
+  let roll = random() * total;
+  for (const [rarity, rate] of entries) {
+    roll -= rate;
+    if (roll < 0) return rarity;
+  }
+  return entries[entries.length - 1][0];
+}
+
+function describeCard(catalog, cardId, pickupSet) {
+  const card = catalog.cardsById.get(cardId);
+  if (!card) return null;
+  return {
+    cardId,
+    rarity: card.rarity,
+    prefix: card.prefix,
+    supplyType: card.supplyType,
+    characterName: catalog.characters[String(card.characterId)] ?? '',
+    isPickup: pickupSet.has(cardId),
+  };
+}
+
+// 開催中ガチャで10連を引く。
+// - レアリティは rates、カードは details の weight で選ぶ
+// - ラスト1枠は星3以上確定（星4率はそのまま、残りは星3）
+// - ガチャボーナス対象なら1回0.5P、50P到達枠で星4確定、
+//   100P到達枠でPU確定して0にリセット
+// 排出できない構成なら null（フォールバック用）。
+export function drawTen({ catalog, gacha, bonusPoints = 0, random = Math.random }) {
+  const { bonusEligible } = classifyGacha(gacha, catalog);
+  const pickupSet = new Set(gacha.pickupCardIds);
+
+  const detailsByRarity = new Map();
+  const star4CardIds = [];
+  for (const detail of gacha.details) {
+    const card = catalog.cardsById.get(detail.cardId);
+    if (!card) continue;
+    if (!detailsByRarity.has(card.rarity)) detailsByRarity.set(card.rarity, []);
+    detailsByRarity.get(card.rarity).push(detail);
+    if (card.rarity === 'rarity_4' && !star4CardIds.includes(detail.cardId)) {
+      star4CardIds.push(detail.cardId);
+    }
+  }
+  if (star4CardIds.length === 0) return null;
+
+  const pickByRarity = (rarity) => {
+    const pool = detailsByRarity.get(rarity);
+    if (!pool || pool.length === 0) return null;
+    const picked = weightedPick(pool, random);
+    return picked ? describeCard(catalog, picked.cardId, pickupSet) : null;
+  };
+
+  const results = [];
+  const bonusEvents = [];
+  let points = bonusEligible ? bonusPoints : 0;
+
+  for (let i = 0; i < 10; i++) {
+    let card = null;
+    if (bonusEligible) {
+      points += 0.5;
+      if (points >= 100) {
+        const cardId = uniformPick(gacha.pickupCardIds, random);
+        card = cardId !== null ? describeCard(catalog, cardId, pickupSet) : null;
+        bonusEvents.push({ index: i, kind: 'pickup' });
+        points = 0;
+      } else if (points === 50) {
+        const cardId = uniformPick(star4CardIds, random);
+        card = cardId !== null ? describeCard(catalog, cardId, pickupSet) : null;
+        bonusEvents.push({ index: i, kind: 'star4' });
+      }
+    }
+    if (!card) {
+      let rarity;
+      if (i === 9) {
+        // 星3以上確定枠
+        const star4Rate = gacha.rates.rarity_4 ?? 3;
+        rarity = random() * 100 < star4Rate ? 'rarity_4' : 'rarity_3';
+      } else {
+        rarity = rollRarity(gacha.rates, random);
+      }
+      card = rarity ? pickByRarity(rarity) : null;
+      // そのレアリティの排出が無い構成では星2→星3→星4の順に逃がす。
+      if (!card) {
+        for (const fallback of ['rarity_2', 'rarity_3', 'rarity_4']) {
+          card = pickByRarity(fallback);
+          if (card) break;
+        }
+      }
+    }
+    if (!card) return null;
+    results.push(card);
+  }
+
+  return { results, bonusPoints: points, bonusEvents, bonusEligible };
+}
+
+// --- 状態 ---
+
+export function createSeasonState() {
+  return {
+    version: 2,
+    count: 0,
+    star1Total: 0,
+    star2Total: 0,
+    star3Total: 0,
+    star4Total: 0,
+    star4ConstantTotal: 0,
+    star4PickupTotal: 0,
+    ownedCardIds: [],
+    fragments: 0,
+    crystals: 0,
+    tickets: { normal: 0, limited: 0 },
+    // gachaId -> { name, endAt, ticketType, seals, bonusPoints,
+    //              convertedTickets, pickupCards: [{ cardId, supplyType }] }
+    gachaSeals: {},
+  };
+}
+
+// 保存済み状態を新スキーマとして読める形に整える。
+// 旧スキーマ（versionなし）は累計だけ引き継いで新フィールドを補う。
+export function normalizeSeasonState(raw) {
+  const state = createSeasonState();
+  if (!raw || typeof raw !== 'object') return state;
+  for (const key of [
+    'count', 'star1Total', 'star2Total', 'star3Total',
+    'star4Total', 'star4ConstantTotal', 'star4PickupTotal',
+    'fragments', 'crystals',
+  ]) {
+    const n = asNumber(raw[key]);
+    if (n !== null) state[key] = n;
+  }
+  if (state.star4Total === 0) {
+    state.star4Total = state.star4ConstantTotal + state.star4PickupTotal;
+  }
+  state.ownedCardIds = [...new Set(
+    asArray(raw.ownedCardIds).map((v) => asNumber(v)).filter((v) => v !== null),
+  )];
+  if (raw.tickets && typeof raw.tickets === 'object') {
+    state.tickets.normal = asNumber(raw.tickets.normal, 0);
+    state.tickets.limited = asNumber(raw.tickets.limited, 0);
+  }
+  if (raw.gachaSeals && typeof raw.gachaSeals === 'object') {
+    for (const [gachaId, entry] of Object.entries(raw.gachaSeals)) {
+      if (!entry || typeof entry !== 'object') continue;
+      state.gachaSeals[gachaId] = {
+        name: typeof entry.name === 'string' ? entry.name : `ガチャ${gachaId}`,
+        endAt: asNumber(entry.endAt, 0),
+        ticketType: entry.ticketType === 'limited' ? 'limited' : 'normal',
+        seals: asNumber(entry.seals, 0),
+        bonusPoints: asNumber(entry.bonusPoints, 0),
+        convertedTickets: asNumber(entry.convertedTickets, 0),
+        pickupCards: asArray(entry.pickupCards)
+          .map((c) => ({
+            cardId: asNumber(c?.cardId),
+            supplyType: typeof c?.supplyType === 'string' ? c.supplyType : 'normal',
+          }))
+          .filter((c) => c.cardId !== null),
+      };
+    }
+  }
+  return state;
+}
+
+function addToTotals(state, card) {
+  switch (card.rarity) {
+    case 'rarity_1': state.star1Total++; break;
+    case 'rarity_2': state.star2Total++; break;
+    case 'rarity_3': state.star3Total++; break;
+    case 'rarity_4':
+      state.star4Total++;
+      if (card.isPickup) state.star4PickupTotal++;
+      else state.star4ConstantTotal++;
+      break;
+    default:
+      // バースデー等は星4枠として数える。
+      state.star4Total++;
+      if (card.isPickup) state.star4PickupTotal++;
+      else state.star4ConstantTotal++;
+      break;
+  }
+}
+
+// 抽選結果を状態へ反映する。新規は所持へ、被りはカケラ/純結晶へ。
+// results の各要素に isNew を付け、増加分を返す。
+export function applyDrawResults(state, results) {
+  const owned = new Set(state.ownedCardIds);
+  let fragmentsGained = 0;
+  let crystalsGained = 0;
+  const newCards = [];
+  for (const card of results) {
+    addToTotals(state, card);
+    if (owned.has(card.cardId)) {
+      card.isNew = false;
+      const reward = duplicateReward(card);
+      fragmentsGained += reward.fragments;
+      crystalsGained += reward.crystals;
+    } else {
+      card.isNew = true;
+      owned.add(card.cardId);
+      newCards.push(card);
+    }
+  }
+  state.ownedCardIds = [...owned];
+  state.fragments += fragmentsGained;
+  state.crystals += crystalsGained;
+  return { newCards, fragmentsGained, crystalsGained };
+}
+
+// シール残高エントリを用意して返す（ガチャ情報は最新で上書き）。
+export function ensureSealEntry(state, gacha, catalog) {
+  const { ticketType } = classifyGacha(gacha, catalog);
+  const key = String(gacha.id);
+  const existing = state.gachaSeals[key];
+  const entry = existing ?? {
+    name: gacha.name,
+    endAt: gacha.endAt,
+    ticketType,
+    seals: 0,
+    bonusPoints: 0,
+    convertedTickets: 0,
+    pickupCards: [],
+  };
+  entry.name = gacha.name;
+  entry.endAt = gacha.endAt;
+  entry.ticketType = ticketType;
+  entry.pickupCards = gacha.pickupCardIds.map((cardId) => ({
+    cardId,
+    supplyType: catalog.cardsById.get(cardId)?.supplyType ?? 'normal',
+  }));
+  state.gachaSeals[key] = entry;
+  return entry;
+}
+
+// 終了したガチャのシールを精算する。
+// 天井交換（300枚 / 200枚+券10枚）→ 券へ変換（最大10枚）→ カケラ化。
+// 交換で得たカードは所持へ入り、星4累計にも数える。
+// 戻り値は表示用イベントの配列。catalog があればカード名解決に使う
+// （無くても状態のスナップショットだけで精算できる）。
+export function settleEndedGachas(state, nowMs, catalog = null) {
+  const events = [];
+  const owned = new Set(state.ownedCardIds);
+
+  for (const [gachaId, entry] of Object.entries(state.gachaSeals)) {
+    if (!(entry.endAt > 0 && entry.endAt <= nowMs)) continue;
+
+    const exchanged = [];
+    let ticketsUsed = { normal: 0, limited: 0 };
+
+    const unownedPickups = () => entry.pickupCards.filter((c) => !owned.has(c.cardId));
+
+    // a/b. 天井交換。未所持PUがいる間、払える限り繰り返す。
+    for (;;) {
+      const target = unownedPickups()[0];
+      if (!target) break;
+      if (entry.seals >= CEILING_SEALS) {
+        entry.seals -= CEILING_SEALS;
+      } else if (entry.seals >= HALF_CEILING_SEALS) {
+        // 限定カードはピンク券のみ。恒常カードはピンク優先で緑も可（混用不可）。
+        const usableTypes = target.supplyType === 'normal'
+          ? ['limited', 'normal']
+          : ['limited'];
+        const ticketType = usableTypes.find((t) => state.tickets[t] >= CEILING_TICKETS);
+        if (!ticketType) break;
+        entry.seals -= HALF_CEILING_SEALS;
+        state.tickets[ticketType] -= CEILING_TICKETS;
+        ticketsUsed[ticketType] += CEILING_TICKETS;
+      } else {
+        break;
+      }
+      owned.add(target.cardId);
+      const card = catalog?.cardsById.get(target.cardId);
+      exchanged.push({
+        cardId: target.cardId,
+        rarity: card?.rarity ?? 'rarity_4',
+        prefix: card?.prefix ?? '',
+        supplyType: target.supplyType,
+        characterName: card ? (catalog.characters[String(card.characterId)] ?? '') : '',
+        isPickup: true,
+        isNew: true,
+      });
+      state.star4Total++;
+      state.star4PickupTotal++;
+    }
+
+    // c. 余ったシールを券へ変換（1ガチャにつき最大10枚）。
+    const convertible = Math.max(0, MAX_TICKETS_PER_GACHA - entry.convertedTickets);
+    const ticketsGained = Math.min(convertible, Math.floor(entry.seals / 10));
+    entry.seals -= ticketsGained * 10;
+    entry.convertedTickets += ticketsGained;
+    state.tickets[entry.ticketType] += ticketsGained;
+
+    // d. 残りは想いのカケラへ。
+    const fragmentsGained = entry.seals * FRAGMENTS_PER_SEAL;
+    state.fragments += fragmentsGained;
+
+    events.push({
+      gachaId,
+      gachaName: entry.name,
+      ticketType: entry.ticketType,
+      exchanged,
+      ticketsUsed,
+      ticketsGained,
+      fragmentsGained,
+    });
+    delete state.gachaSeals[gachaId];
+  }
+
+  state.ownedCardIds = [...owned];
+  return events;
+}
+
+// 収集率。分母は実装済み（releaseAt<=now）かつ排出実績のあるカード。
+export function collectionStats(state, catalog, nowMs) {
+  const owned = new Set(state.ownedCardIds);
+  const categories = {
+    total: { owned: 0, denominator: 0 },
+    star4: { owned: 0, denominator: 0 },
+    normalStar4: { owned: 0, denominator: 0 },
+    limitedStar4: { owned: 0, denominator: 0 },
+  };
+  for (const card of catalog.cardsById.values()) {
+    if (!catalog.everInGachaCardIds.has(card.id)) continue;
+    if (card.releaseAt !== null && card.releaseAt > nowMs) continue;
+    const isOwned = owned.has(card.id);
+    categories.total.denominator++;
+    if (isOwned) categories.total.owned++;
+    if (card.rarity === 'rarity_4') {
+      categories.star4.denominator++;
+      if (isOwned) categories.star4.owned++;
+      const key = card.supplyType === 'normal' ? 'normalStar4' : 'limitedStar4';
+      categories[key].denominator++;
+      if (isOwned) categories[key].owned++;
+    }
+  }
+  for (const category of Object.values(categories)) {
+    category.rate = category.denominator > 0
+      ? (category.owned / category.denominator) * 100
+      : 0;
+  }
+  return categories;
+}
+
+export function rarityLabel(rarity) {
+  switch (rarity) {
+    case 'rarity_1': return '★1';
+    case 'rarity_2': return '★2';
+    case 'rarity_3': return '★3';
+    case 'rarity_4': return '★4';
+    case 'rarity_birthday': return 'バースデー';
+    default: return rarity;
+  }
+}
+
+export function formatCardName(card) {
+  const name = [card.prefix, card.characterName].filter(Boolean).join(' ');
+  return `[${rarityLabel(card.rarity)}] ${name || `カード${card.cardId}`}`;
+}
