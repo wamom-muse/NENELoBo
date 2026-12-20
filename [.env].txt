@@ -49,7 +49,9 @@ MYSEKAI_TITLE_CHANNEL=
 # 不具合起きた時用のメンション先のユーザーID（大抵の場合、あなたのユーザーID）
 MENTION_USER_USUALLY_YOU=
 
-# ガチャ機能用のカスタム絵文字ID
+# ガチャ機能用のカスタム絵文字ID（星1・バースデーは任意。未設定なら代替表示）
+EMOJI_STAR1=
+EMOJI_BIRTHDAY=
 EMOJI_STAR2=
 EMOJI_STAR3=
 EMOJI_STAR4=
