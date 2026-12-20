@@ -324,38 +324,8 @@ export async function handleInteraction(client, interaction) {  console.log('�
       const pulls = interaction.options.getInteger('pulls');
 
       if (pulls === 100) {
-        // 100回引く処理
-        const results = [];
-        let star2 = 0, star3 = 0, star4Constant = 0, star4Pickup = 0;
-
-        for (let j = 0; j < 10; j++) {
-          const row = [];
-          let star2Count = 0;
-
-          // 1〜9回目
-          for (let i = 0; i < 9; i++) {
-            const rand = Math.random() * 100;
-            if (rand < 88.5) { row.push(process.env.EMOJI_STAR2); star2++; star2Count++; }
-            else if (rand < 97) { row.push(process.env.EMOJI_STAR3); star3++; }
-            else if (rand < 98.8) { row.push(process.env.EMOJI_STAR4); star4Pickup++; }
-            else { row.push(process.env.EMOJI_STAR4); star4Constant++; }
-          }
-
-          // 10回目
-          const rand = Math.random() * 100;
-          if (star2Count === 9) {
-            if (rand < 97) { row.push(process.env.EMOJI_STAR3); star3++; }
-            else if (rand < 98.8) { row.push(process.env.EMOJI_STAR4); star4Pickup++; }
-            else { row.push(process.env.EMOJI_STAR4); star4Constant++; }
-          } else {
-            if (rand < 88.5) { row.push(process.env.EMOJI_STAR2); star2++; }
-            else if (rand < 97) { row.push(process.env.EMOJI_STAR3); star3++; }
-            else if (rand < 98.8) { row.push(process.env.EMOJI_STAR4); star4Pickup++; }
-            else { row.push(process.env.EMOJI_STAR4); star4Constant++; }
-          }
-
-          results.push(row);
-        }
+        // 100回引く処理（10連×10。配分と確定枠は gacha.js 側が正）
+        const { results, star2, star3, star4Constant, star4Pickup } = performGacha100();
 
         const thinkingEmbed = new EmbedBuilder()
           .setTitle('100回引いています...')
@@ -414,13 +384,13 @@ export async function handleInteraction(client, interaction) {  console.log('�
         await interaction.followUp(summary.join('\n'));
       } else {
         // 1回引く処理
-        const { results, newMemberCount, slipCount } = performSimpleGachaDraw(pulls);
+        const { results, constantCount, pickupCount } = performSimpleGachaDraw(pulls);
 
         const line1 = results.slice(0, 5).join(' ');
         const line2 = results.slice(5).join(' ');
         const summary = [];
-        if (slipCount > 0) summary.push(`恒常が${slipCount}枚出ました。`);
-        if (newMemberCount > 0) summary.push(`ピックアップが${newMemberCount}枚出ました。`);
+        if (constantCount > 0) summary.push(`恒常が${constantCount}枚出ました。`);
+        if (pickupCount > 0) summary.push(`ピックアップが${pickupCount}枚出ました。`);
 
         await interaction.reply(`${line1}\n${line2}`);
         if (summary.length > 0) {
