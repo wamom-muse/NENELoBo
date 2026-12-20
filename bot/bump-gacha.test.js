@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  normalizeCatalog,
+  isCatalogFresh,
+  selectActiveGacha,
+  classifyGacha,
+  drawTen,
+  createSeasonState,
+  normalizeSeasonState,
+  applyDrawResults,
+  ensureSealEntry,
+  settleEndedGachas,
+  collectionStats,
+  duplicateReward,
+} from './bump-gacha.js';
+
+const NOW = Date.UTC(2027, 0, 1, 3, 0, 0); // 2027-01-01 12:00 JST
+
+function fixtureCatalog() {
+  return normalizeCatalog({
+    version: 1,
+    generatedAt: NOW,
+    characters: { 10: '星乃一歌', 11: '天馬咲希' },
+    cards: [
+      { id: 1, rarity: 'rarity_4', prefix: '恒常PU', characterId: 10, supplyType: 'normal', releaseAt: NOW - 1000 },
+      { id: 2, rarity: 'rarity_4', prefix: '限定PU', characterId: 11, supplyType: 'term_limited', releaseAt: NOW - 1000 },
+      { id: 3, rarity: 'rarity_4', prefix: '恒常星4', characterId: 10, supplyType: 'normal', releaseAt: NOW - 1000 },
+      { id: 4, rarity: 'rarity_3', prefix: '星3', characterId: 10, supplyType: 'normal', releaseAt: NOW - 1000 },
+      { id: 5, rarity: 'rarity_2', prefix: '星2', characterId: 10, supplyType: 'normal', releaseAt: NOW - 1000 },
+      { id: 6, rarity: 'rarity_1', prefix: '星1', characterId: 10, supplyType: 'normal', releaseAt: NOW - 1000 },
+      { id: 7, rarity: 'rarity_birthday', prefix: 'バースデー', characterId: 10, supplyType: 'birthday', releaseAt: NOW - 1000 },
+      { id: 8, rarity: 'rarity_4', prefix: '未実装', characterId: 10, supplyType: 'normal', releaseAt: NOW + 100000 },
+      { id: 9, rarity: 'rarity_4', prefix: 'イベント報酬', characterId: 10, supplyType: 'normal', releaseAt: NOW - 1000 },
+    ],
+    gachas: [
+      {
+        id: 100, name: '恒常ガチャ', startAt: NOW - 1000, endAt: NOW + 100000,
+        rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_4: 3 },
+        pickupCardIds: [1],
+        details: [
+          { cardId: 1, weight: 400000 },
+          { cardId: 3, weight: 1000 },
+          { cardId: 4, weight: 1000 },
+          { cardId: 5, weight: 1000 },
+        ],
+        behaviors: [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }],
+      },
+      {
+        id: 101, name: '限定ガチャ', startAt: NOW - 500, endAt: NOW + 50000,
+        rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_4: 3 },
+        pickupCardIds: [2],
+        details: [
+          { cardId: 2, weight: 400000 },
+          { cardId: 3, weight: 1000 },
+          { cardId: 4, weight: 1000 },
+          { cardId: 5, weight: 1000 },
+        ],
+        behaviors: [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }],
+      },
+      {
+        id: 102, name: 'HAPPY BIRTHDAYガチャ', startAt: NOW - 1000, endAt: NOW + 10000,
+        rates: { rarity_birthday: 3, rarity_2: 97 },
+        pickupCardIds: [7],
+        details: [{ cardId: 7, weight: 1 }, { cardId: 5, weight: 1 }],
+        behaviors: [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }],
+      },
+    ],
+    everInGachaCardIds: [1, 2, 3, 4, 5, 6, 7, 8],
+  });
+}
+
+function sequenceRandom(values) {
+  let i = 0;
+  return () => values[Math.min(i++, values.length - 1)];
+}
+
+test('カタログ正規化と鮮度判定', () => {
+  const catalog = fixtureCatalog();
+  assert.ok(catalog);
+  assert.equal(isCatalogFresh(catalog, NOW), true);
+  assert.equal(isCatalogFresh(catalog, NOW + 49 * 60 * 60 * 1000), false);
+  assert.equal(normalizeCatalog(null), null);
+  assert.equal(normalizeCatalog({ cards: [] }), null);
+});
+
+test('開催中ガチャ選択: 終了が早い方を優先し、バースデーは除外', () => {
+  const catalog = fixtureCatalog();
+  const gacha = selectActiveGacha(catalog, NOW);
+  assert.equal(gacha.id, 101); // 限定の方が先に終わる
+});
+
+test('ガチャ種別判定: 恒常は緑券+ボーナス、限定はピンク券', () => {
+  const catalog = fixtureCatalog();
+  const normal = catalog.gachas.find((g) => g.id === 100);
+  const limited = catalog.gachas.find((g) => g.id === 101);
+  assert.deepEqual(
+    (({ ticketType, bonusEligible }) => ({ ticketType, bonusEligible }))(classifyGacha(normal, catalog)),
+    { ticketType: 'normal', bonusEligible: true },
+  );
+  assert.deepEqual(
+    (({ ticketType, bonusEligible }) => ({ ticketType, bonusEligible }))(classifyGacha(limited, catalog)),
+    { ticketType: 'limited', bonusEligible: false },
+  );
+});
+
+test('10連: ラスト枠は星3以上確定', () => {
+  const catalog = fixtureCatalog();
+  const gacha = catalog.gachas.find((g) => g.id === 101);
+  // 1〜9枠目は星2（レアリティ判定0）、ラスト枠は星3側の乱数
+  const values = [...Array(18).fill(0), 0.5, 0];
+  const draw = drawTen({ catalog, gacha, random: sequenceRandom(values) });
+  assert.equal(draw.results.length, 10);
+  assert.ok(draw.results.slice(0, 9).every((c) => c.rarity === 'rarity_2'));
+  assert.equal(draw.results[9].rarity, 'rarity_3');
+});
+
+test('ガチャボーナス: 50Pで星4確定、100PでPU確定してリセット', () => {
+  const catalog = fixtureCatalog();
+  const gacha = catalog.gachas.find((g) => g.id === 100);
+  // 45Pから開始: 10回で50P到達（10枠目）
+  const draw1 = drawTen({ catalog, gacha, bonusPoints: 45, random: sequenceRandom([0]) });
+  assert.deepEqual(draw1.bonusEvents, [{ index: 9, kind: 'star4' }]);
+  assert.equal(draw1.results[9].rarity, 'rarity_4');
+  assert.equal(draw1.bonusPoints, 50);
+  // 95Pから開始: 10枠目で100P到達→PU確定
+  const draw2 = drawTen({ catalog, gacha, bonusPoints: 95, random: sequenceRandom([0]) });
+  assert.deepEqual(draw2.bonusEvents, [{ index: 9, kind: 'pickup' }]);
+  assert.equal(draw2.results[9].cardId, 1);
+  assert.equal(draw2.bonusPoints, 0);
+  // 限定ガチャではボーナスが付かない
+  const limited = catalog.gachas.find((g) => g.id === 101);
+  const draw3 = drawTen({ catalog, gacha: limited, bonusPoints: 95, random: sequenceRandom([0]) });
+  assert.deepEqual(draw3.bonusEvents, []);
+  assert.equal(draw3.bonusPoints, 0);
+});
+
+test('被り変換レート', () => {
+  assert.deepEqual(duplicateReward({ rarity: 'rarity_1', supplyType: 'normal' }), { fragments: 1, crystals: 0 });
+  assert.deepEqual(duplicateReward({ rarity: 'rarity_2', supplyType: 'normal' }), { fragments: 5, crystals: 0 });
+  assert.deepEqual(duplicateReward({ rarity: 'rarity_3', supplyType: 'normal' }), { fragments: 50, crystals: 0 });
+  assert.deepEqual(duplicateReward({ rarity: 'rarity_birthday', supplyType: 'birthday' }), { fragments: 1000, crystals: 0 });
+  assert.deepEqual(duplicateReward({ rarity: 'rarity_4', supplyType: 'normal' }), { fragments: 0, crystals: 1 });
+});
+
+test('抽選結果の反映: NEWは所持へ、被りはカケラ/純結晶へ', () => {
+  const state = createSeasonState();
+  state.ownedCardIds = [5];
+  const results = [
+    { cardId: 1, rarity: 'rarity_4', supplyType: 'normal', isPickup: true },
+    { cardId: 1, rarity: 'rarity_4', supplyType: 'normal', isPickup: true },
+    { cardId: 5, rarity: 'rarity_2', supplyType: 'normal', isPickup: false },
+  ];
+  const { newCards, fragmentsGained, crystalsGained } = applyDrawResults(state, results);
+  assert.equal(newCards.length, 1);
+  assert.equal(results[0].isNew, true);
+  assert.equal(results[1].isNew, false);
+  assert.equal(fragmentsGained, 5);
+  assert.equal(crystalsGained, 1);
+  assert.equal(state.fragments, 5);
+  assert.equal(state.crystals, 1);
+  assert.equal(state.star4PickupTotal, 2);
+  assert.deepEqual([...state.ownedCardIds].sort(), [1, 5]);
+});
+
+function sealState({ seals, tickets = { normal: 0, limited: 0 }, owned = [], pickupCards }) {
+  const state = createSeasonState();
+  state.ownedCardIds = owned;
+  state.tickets = tickets;
+  state.gachaSeals['101'] = {
+    name: '限定ガチャ',
+    endAt: NOW - 1,
+    ticketType: 'limited',
+    seals,
+    bonusPoints: 0,
+    convertedTickets: 0,
+    pickupCards,
+  };
+  return state;
+}
+
+test('精算: シール300枚で未所持PUと交換、残りは券化とカケラ化', () => {
+  const catalog = fixtureCatalog();
+  const state = sealState({
+    seals: 350,
+    pickupCards: [{ cardId: 2, supplyType: 'term_limited' }],
+  });
+  const events = settleEndedGachas(state, NOW, catalog);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].exchanged.length, 1);
+  assert.equal(events[0].exchanged[0].cardId, 2);
+  // 350-300=50 → 券5枚、残り0
+  assert.equal(events[0].ticketsGained, 5);
+  assert.equal(events[0].fragmentsGained, 0);
+  assert.equal(state.tickets.limited, 5);
+  assert.ok(state.ownedCardIds.includes(2));
+  assert.deepEqual(state.gachaSeals, {});
+});
+
+test('精算: 仮天井はシール200枚+券10枚、限定カードはピンク券のみ', () => {
+  const catalog = fixtureCatalog();
+  // 緑券しか無い場合は限定カードと交換できない
+  const state1 = sealState({
+    seals: 200,
+    tickets: { normal: 10, limited: 0 },
+    pickupCards: [{ cardId: 2, supplyType: 'term_limited' }],
+  });
+  const events1 = settleEndedGachas(state1, NOW, catalog);
+  assert.equal(events1[0].exchanged.length, 0);
+  // 200枚 → 券10枚（上限）+ 残り100枚→カケラ500
+  assert.equal(events1[0].ticketsGained, 10);
+  assert.equal(events1[0].fragmentsGained, 500);
+  assert.equal(state1.tickets.normal, 10);
+  assert.equal(state1.tickets.limited, 10);
+
+  // ピンク券があれば交換できる
+  const state2 = sealState({
+    seals: 210,
+    tickets: { normal: 0, limited: 10 },
+    pickupCards: [{ cardId: 2, supplyType: 'term_limited' }],
+  });
+  const events2 = settleEndedGachas(state2, NOW, catalog);
+  assert.equal(events2[0].exchanged.length, 1);
+  assert.equal(events2[0].ticketsUsed.limited, 10);
+  assert.equal(state2.tickets.limited, 1); // 残り10枚→券1枚
+});
+
+test('精算: 恒常カードはピンク優先で緑券も使える、全PU所持なら交換しない', () => {
+  const catalog = fixtureCatalog();
+  const state = sealState({
+    seals: 200,
+    tickets: { normal: 10, limited: 10 },
+    pickupCards: [{ cardId: 1, supplyType: 'normal' }],
+  });
+  const events = settleEndedGachas(state, NOW, catalog);
+  assert.equal(events[0].exchanged.length, 1);
+  assert.equal(events[0].ticketsUsed.limited, 10);
+  assert.equal(state.tickets.normal, 10);
+
+  const ownedAll = sealState({
+    seals: 300,
+    owned: [2],
+    pickupCards: [{ cardId: 2, supplyType: 'term_limited' }],
+  });
+  const events2 = settleEndedGachas(ownedAll, NOW, catalog);
+  assert.equal(events2[0].exchanged.length, 0);
+  assert.equal(events2[0].ticketsGained, 10);
+  assert.equal(events2[0].fragmentsGained, 1000); // 残り200枚×5
+});
+
+test('精算: 終了していないガチャは精算しない', () => {
+  const state = sealState({
+    seals: 300,
+    pickupCards: [{ cardId: 2, supplyType: 'term_limited' }],
+  });
+  state.gachaSeals['101'].endAt = NOW + 1000;
+  assert.deepEqual(settleEndedGachas(state, NOW, fixtureCatalog()), []);
+  assert.equal(state.gachaSeals['101'].seals, 300);
+});
+
+test('収集率: 分母は実装済みかつ排出実績のあるカード', () => {
+  const catalog = fixtureCatalog();
+  const state = createSeasonState();
+  state.ownedCardIds = [1, 2, 5, 9]; // 9は排出実績なし
+  const stats = collectionStats(state, catalog, NOW);
+  // 分母: 1,2,3,4,5,6,7（8は未実装、9は排出実績なし）
+  assert.equal(stats.total.denominator, 7);
+  assert.equal(stats.total.owned, 3);
+  assert.equal(stats.star4.denominator, 3);
+  assert.equal(stats.star4.owned, 2);
+  assert.equal(stats.normalStar4.denominator, 2);
+  assert.equal(stats.normalStar4.owned, 1);
+  assert.equal(stats.limitedStar4.denominator, 1);
+  assert.equal(stats.limitedStar4.owned, 1);
+});
+
+test('状態の正規化: 旧スキーマから累計を引き継ぐ', () => {
+  const state = normalizeSeasonState({
+    count: 42, star2Total: 100, star3Total: 10,
+    star4ConstantTotal: 3, star4PickupTotal: 1,
+  });
+  assert.equal(state.version, 2);
+  assert.equal(state.count, 42);
+  assert.equal(state.star4Total, 4);
+  assert.deepEqual(state.ownedCardIds, []);
+  assert.deepEqual(state.tickets, { normal: 0, limited: 0 });
+});
+
+test('シールエントリ作成でPUスナップショットを保持する', () => {
+  const catalog = fixtureCatalog();
+  const state = createSeasonState();
+  const gacha = catalog.gachas.find((g) => g.id === 101);
+  const entry = ensureSealEntry(state, gacha, catalog);
+  entry.seals += 10;
+  assert.equal(entry.ticketType, 'limited');
+  assert.deepEqual(entry.pickupCards, [{ cardId: 2, supplyType: 'term_limited' }]);
+  // カタログ無しでも精算できる
+  entry.endAt = NOW - 1;
+  const events = settleEndedGachas(state, NOW, null);
+  assert.equal(events[0].ticketsGained, 1);
+});
