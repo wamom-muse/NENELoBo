@@ -263,6 +263,7 @@ def list_images():
                 "labeled": sidecar.exists(),
                 "has_prediction": prediction_path(p.name).exists(),
                 "size": p.stat().st_size,
+                "cached": (MEDIUM_DIR / (p.name + ".jpg")).is_file(),
             }
             if item["labeled"]:
                 # 保存のたびに全ラベル JSON を読み直さないよう mtime でキャッシュ
@@ -428,7 +429,7 @@ def api_queue():
     total_unlabeled = 0
     total_images = 0
     total_labeled = 0
-    for item in list_images():
+    for item in _cached_list_images():
         total_images += 1
         if item["labeled"]:
             total_labeled += 1
@@ -445,6 +446,7 @@ def api_queue():
         tiers[tier].append({
             "name": name, "tier": tier, "reason": reason,
             "has_prediction": item["has_prediction"],
+            "cached": item.get("cached", False),
             "claimed_by_me": bool(claim and claim["user_id"] == uid),
             "skipped": name in skipped,
         })
@@ -1125,6 +1127,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
     position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #ddd;
     background: rgba(0,0,0,.45); padding: 2px 8px; border-radius: 4px;
   }
+  #rotateBtn {
+    position: absolute; right: 8px; top: 6px; font-size: 12px;
+    background: rgba(0,0,0,.55); color: #fff; padding: 6px 10px;
+    border-radius: 6px; z-index: 2;
+  }
+  #view { transition: transform .2s; }
+  #overlayImg { transition: transform .2s; max-width: 96vw; max-height: 96dvh; }
   #form { padding: 10px 14px 12px; border-top: 1px solid var(--border); }
   .row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
   .field { display: flex; flex-direction: column; gap: 3px; }
@@ -1266,6 +1275,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <img id="view" alt="">
         <div id="fname"></div>
         <div id="zoomHint">クリックで拡大</div>
+        <button id="rotateBtn" type="button" title="画像を90度回転">⟳ 回転</button>
       </div>
       <div id="form">
         <div class="row">
@@ -1314,6 +1324,26 @@ document.getElementById('themeToggle').onclick = () => {
         && matchMedia('(prefers-color-scheme: dark)').matches);
   root.dataset.theme = dark ? 'light' : 'dark';
   try { localStorage.setItem('labeling-theme', root.dataset.theme); } catch (e) {}
+};
+let rotation = 0;
+function applyRotation() {
+  const view = document.getElementById('view');
+  const wrap = document.getElementById('imageWrap');
+  let scale = 1;
+  if (rotation % 180 !== 0 && view.naturalWidth && view.naturalHeight) {
+    const ratio = view.naturalWidth / view.naturalHeight;
+    const wrapRatio = wrap.clientWidth / Math.max(1, wrap.clientHeight);
+    scale = Math.min(1, wrapRatio / ratio, ratio / wrapRatio) ** 0.5;
+    scale = Math.min(1, scale * 1.4);
+  }
+  view.style.transform = `rotate(${rotation}deg) scale(${scale})`;
+  document.getElementById('overlayImg').style.transform =
+    `rotate(${rotation}deg)`;
+}
+document.getElementById('rotateBtn').onclick = (ev) => {
+  ev.stopPropagation();
+  rotation = (rotation + 90) % 360;
+  applyRotation();
 };
 let current = null;
 let baseVersion = null;
@@ -1488,6 +1518,8 @@ async function select(name, opts = {}) {
   prefilled = false;
   document.getElementById('empty').style.display = 'none';
   document.getElementById('editor').style.display = 'flex';
+  rotation = 0;
+  document.getElementById('view').style.transform = '';
   document.getElementById('view').src = BASE + 'medium/' + encodeURIComponent(name);
   document.getElementById('fname').textContent = name;
   document.getElementById('msg').textContent = '';
@@ -1585,9 +1617,11 @@ async function withBusy(fn) {
 }
 async function goNext() {
   const data = await refresh({ light: true });
-  const next = myRole !== 'owner'
-    ? queueItems.find(i => i.name !== current)
-    : (data.images || []).find(i => !i.labeled && i.name !== current);
+  const pool = myRole !== 'owner'
+    ? queueItems.filter(i => i.name !== current)
+    : (data.images || []).filter(i => !i.labeled && i.name !== current);
+  // 中サイズ生成済み（キャッシュあり）を優先して待ち時間を減らす
+  const next = pool.find(i => i.cached) || pool[0];
   if (next) await select(next.name, { skipRefresh: true });
 }
 document.getElementById('skip').onclick = () => {
