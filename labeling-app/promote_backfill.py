@@ -1,0 +1,180 @@
+"""バックフィル画像を教師データ（labeling/images）へ昇格する。
+
+OCR 実行中でも、予測サイドカー（<画像名>.ocr.json）が書かれた
+完了分だけをコピーするので、並行してラベリングを始められる。
+コピーであって移動ではないため、バックフィル側の再開判定
+（サイドカーの有無）には影響しない。
+
+既定は dry-run。実際にコピーするには --execute を付ける。
+
+例（labeling-app コンテナ内）:
+  python promote_backfill.py                 # 件数確認だけ
+  python promote_backfill.py --execute --limit 200
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+DEFAULT_SOURCES = ["/app/data/backfill/images", "/app/data/backfill-2/images"]
+DEFAULT_DEST = "/app/data/labeling/images"
+
+
+def queue_tier(prediction):
+    """labeling-app の優先キューと同じ階層判定。(tier, reason) を返す。"""
+    if not isinstance(prediction, dict):
+        return 0, "予測なし"
+    results = prediction.get("results")
+    if not isinstance(results, list) or not results:
+        return 0, "結果なし"
+    rows = [r for r in results if isinstance(r, dict)]
+    if len(rows) != len(results) or any(r.get("error") for r in rows):
+        return 0, "エラー行"
+    if any(not r.get("song_title") for r in rows):
+        return 0, "曲名null"
+    for r in rows:
+        total = sum(int(r.get(k) or 0)
+                    for k in ("perfect", "great", "good", "bad", "miss"))
+        if total > 0 and not r.get("song_difficulty"):
+            return 0, "難易度null"
+    if any(r.get("counts_corrected") for r in rows):
+        return 1, "判定数補正あり"
+    return 2, "整合性OK"
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def collect_candidates(sources, dest, tiers, include_ok):
+    """昇格候補と除外内訳を返す。
+
+    戻り値: (candidates, stats)
+      candidates: [{src, name, tier, reason, hash}]（tier昇順・新しい順）
+      stats: 除外理由ごとの件数
+    """
+    dest = Path(dest)
+    existing_names = set()
+    existing_hashes = set()
+    if dest.is_dir():
+        for p in dest.iterdir():
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+                existing_names.add(p.name)
+                existing_hashes.add(sha256_file(p))
+
+    stats = {
+        "no_sidecar": 0,      # OCR未完了
+        "existing_name": 0,   # 昇格済み（同名）
+        "duplicate": 0,       # 既存教師データまたは候補同士で重複
+        "tier_excluded": 0,   # 対象階層外
+    }
+    by_tier = {0: [], 1: [], 2: []}
+    seen_hashes = set(existing_hashes)
+    for source in sources:
+        source = Path(source)
+        if not source.is_dir():
+            continue
+        for p in sorted(source.iterdir(), reverse=True):
+            if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+                continue
+            sidecar = Path(str(p) + ".ocr.json")
+            if not sidecar.is_file():
+                stats["no_sidecar"] += 1
+                continue
+            if p.name in existing_names:
+                stats["existing_name"] += 1
+                continue
+            tier, reason = queue_tier(load_json(sidecar))
+            if tier not in tiers and not (tier == 2 and include_ok > 0):
+                stats["tier_excluded"] += 1
+                continue
+            digest = sha256_file(p)
+            if digest in seen_hashes:
+                stats["duplicate"] += 1
+                continue
+            seen_hashes.add(digest)
+            by_tier[tier].append({
+                "src": p, "name": p.name, "tier": tier,
+                "reason": reason, "hash": digest,
+            })
+
+    for tier_items in by_tier.values():
+        tier_items.sort(key=lambda i: i["name"], reverse=True)
+    candidates = by_tier[0] + by_tier[1]
+    if include_ok > 0:
+        candidates += by_tier[2][:include_ok]
+    return candidates, stats
+
+
+def copy_atomic(src, dest):
+    tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dest)
+
+
+def promote(candidates, dest, limit, execute):
+    dest = Path(dest)
+    selected = candidates[:limit] if limit > 0 else candidates
+    if execute:
+        dest.mkdir(parents=True, exist_ok=True)
+        for item in selected:
+            copy_atomic(item["src"], dest / item["name"])
+            copy_atomic(Path(str(item["src"]) + ".ocr.json"),
+                        dest / (item["name"] + ".ocr.json"))
+    return selected
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="バックフィル画像を labeling/images へ昇格する")
+    parser.add_argument("--source", action="append", dest="sources",
+                        help="取得元 images ディレクトリ（複数可）")
+    parser.add_argument("--dest", default=DEFAULT_DEST)
+    parser.add_argument("--limit", type=int, default=200,
+                        help="1回の昇格上限（0で無制限、既定200）")
+    parser.add_argument("--tiers", default="0,1",
+                        help="対象階層（既定 0,1 = 失敗ケースと補正あり）")
+    parser.add_argument("--include-ok", type=int, default=0,
+                        help="整合性OKもサンプルとしてこの件数まで含める")
+    parser.add_argument("--execute", action="store_true",
+                        help="実際にコピーする（無指定は dry-run）")
+    args = parser.parse_args(argv)
+
+    tiers = {int(t) for t in args.tiers.split(",") if t.strip() != ""}
+    sources = args.sources or DEFAULT_SOURCES
+    candidates, stats = collect_candidates(
+        sources, args.dest, tiers, args.include_ok)
+    selected = promote(candidates, args.dest, args.limit, args.execute)
+
+    by_reason = {}
+    for item in selected:
+        by_reason[item["reason"]] = by_reason.get(item["reason"], 0) + 1
+    mode = "昇格" if args.execute else "dry-run（昇格予定）"
+    print(f"{mode}: {len(selected)} 件 / 候補 {len(candidates)} 件")
+    for reason, count in sorted(by_reason.items()):
+        print(f"  {reason}: {count}")
+    print("除外内訳: " + " / ".join(
+        f"{k} {v}" for k, v in stats.items()))
+    if not args.execute and selected:
+        print("実際にコピーするには --execute を付けて再実行してください")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
