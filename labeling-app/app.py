@@ -1000,8 +1000,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .replay-controls select { padding: 5px; font-size: 13px; }
   .layout { flex: 1; min-height: 0; display: flex; gap: 10px; padding: 10px; }
   #list {
-    width: 252px; flex-shrink: 0; overflow-y: auto; background: #fff;
+    width: 252px; flex-shrink: 0; background: #fff;
     border-radius: 8px; padding: 6px 8px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  /* 画像一覧は上に寄せて高さを抑え、余った下をランキング枠にする */
+  #listScroll { flex: 0 1 auto; max-height: 58%; overflow-y: auto; }
+  #rankingBox {
+    flex: 1 1 auto; min-height: 96px; overflow-y: auto;
+    border-top: 1px solid #e3e3e8; margin-top: 6px;
   }
   #list h2 { font-size: 13px; margin: 8px 4px 4px; color: #555; }
   .thumb { display: flex; gap: 8px; align-items: center; padding: 4px; border-radius: 6px; cursor: pointer; }
@@ -1075,7 +1082,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .layout { flex-direction: column; padding: 6px; gap: 6px; }
     /* 作業画面を先に出し、キュー・ランキングは下へ回す */
     #main { order: -1; }
-    #list { width: auto; max-height: 176px; flex-shrink: 0; }
+    #list { width: auto; flex-shrink: 0; }
+    #listScroll { max-height: 176px; }
+    #rankingBox { max-height: 168px; min-height: 0; }
     #pending { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
     #pending .thumb {
       flex-direction: column; align-items: stretch; width: 112px;
@@ -1120,16 +1129,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </header>
 <div class="layout">
   <div id="list">
-    <h2 id="pendingTitle">未入力</h2>
-    <div id="pending"></div>
-    <h2 id="doneTitle">入力済み</h2>
-    <div id="done"></div>
-    <h2>リザルトでない申告</h2>
-    <div id="notResult"></div>
-    <h2 id="discardedTitle">対象外</h2>
-    <div id="discarded"></div>
-    <h2>貢献ランキング</h2>
-    <div id="ranking" style="font-size:12px;color:#444;padding:0 4px"></div>
+    <div id="listScroll">
+      <h2 id="pendingTitle">未入力</h2>
+      <div id="pending"></div>
+      <h2 id="doneTitle">入力済み</h2>
+      <div id="done"></div>
+      <h2>リザルトでない申告</h2>
+      <div id="notResult"></div>
+      <h2 id="discardedTitle">対象外</h2>
+      <div id="discarded"></div>
+    </div>
+    <div id="rankingBox">
+      <h2>貢献ランキング</h2>
+      <div id="ranking" style="font-size:12px;color:#444;padding:0 4px"></div>
+    </div>
   </div>
   <div id="main">
     <div id="empty">左のリストから画像を選んでね</div>
