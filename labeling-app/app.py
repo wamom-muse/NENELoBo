@@ -917,10 +917,28 @@ def api_restore(name):
     return jsonify({"ok": True})
 
 
+_evaluate_cache = {"key": None, "result": None}
+
+
 @app.route("/api/evaluate")
 def api_evaluate():
-    # 保存済みの予測（投稿時点の OCR 結果）とラベルの突き合わせ
-    return jsonify(evaluate_pairs(load_pairs(IMAGES_DIR, total_notes_map())))
+    # 保存済みの予測（投稿時点の OCR 結果）とラベルの突き合わせ。
+    # 初回表示のたびに全ラベル・予測を読み直さないよう、
+    # ファイル数と最新更新時刻が変わらない間は結果を再利用する。
+    try:
+        stats = [
+            (p.name, p.stat().st_mtime)
+            for p in IMAGES_DIR.iterdir()
+            if p.name.endswith((".json",))
+        ]
+        key = (len(stats), max((m for _, m in stats), default=0))
+    except OSError:
+        key = None
+    if key is not None and _evaluate_cache["key"] == key:
+        return jsonify(_evaluate_cache["result"])
+    result = evaluate_pairs(load_pairs(IMAGES_DIR, total_notes_map()))
+    _evaluate_cache.update(key=key, result=result)
+    return jsonify(result)
 
 
 def select_replay_pairs(pairs, limit):
@@ -1291,7 +1309,10 @@ async function refresh(opts = {}) {
       el => el.onclick = () => select(el.dataset.name));
     return data;
   }
-  const data = await (await api('/api/images')).json();
+  const [data, queueData] = await Promise.all([
+    (await api('/api/images')).json(),
+    (await api('/api/queue?limit=100')).json(),
+  ]);
   setProgress(data.labeled, data.total);
   const mk = (items) => items.map(i => `
     <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}" title="${i.name}">
@@ -1300,7 +1321,6 @@ async function refresh(opts = {}) {
     </div>`).join('') || '<div class="nm">（なし）</div>';
   // 全件を並べるとスクロール地獄になるため、未入力は優先キュー先頭100件、
   // 入力済みは直近30件だけ表示する
-  const queueData = await (await api('/api/queue?limit=100')).json();
   const byName = Object.fromEntries(data.images.map(i => [i.name, i]));
   const pendingItems = (queueData.queue || [])
     .map(q => byName[q.name]).filter(Boolean);
@@ -1556,8 +1576,9 @@ async function init() {
     document.getElementById('discard').style.display = 'none';
     document.getElementById('pendingTitle').textContent = '優先キュー';
   }
-  loadTitles();
-  const data = await refresh();
+  const data = await refresh({ light: true });
+  // 曲名候補・ランキング・申告・対象外・精度は初回描画の後で読み込む
+  setTimeout(() => { loadTitles(); refresh().catch(() => {}); }, 0);
   if (myRole !== 'owner' && queueItems.length > 0) select(queueItems[0].name);
 }
 init();
