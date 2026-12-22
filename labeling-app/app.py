@@ -1002,28 +1002,55 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>教師データ入力 - NENELoBo</title>
 <style>
+  /* 色味はダッシュボード（nenelobo.wamom.f5.si）と共通 */
+  :root {
+    --bg: #f2f3f7; --surface: #ffffff; --surface-2: #eef0f5;
+    --text: #1c1e26; --muted: #5b6070; --border: #d8dbe4;
+    --accent: #5865f2; --accent-hover: #4752c4;
+    --ok-bg: #e6f4ea; --ok-text: #1e6b34;
+    --warn-bg: #fff4e0; --warn-text: #8a5a00;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #16171d; --surface: #21232d; --surface-2: #2a2d3a;
+      --text: #eceef4; --muted: #a6abbd; --border: #383c4d;
+      --accent: #6b78ff; --accent-hover: #7d89ff;
+      --ok-bg: #1d3325; --ok-text: #8fd6a4;
+      --warn-bg: #3a2f1a; --warn-text: #f2c979;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #16171d; --surface: #21232d; --surface-2: #2a2d3a;
+    --text: #eceef4; --muted: #a6abbd; --border: #383c4d;
+    --accent: #6b78ff; --accent-hover: #7d89ff;
+    --ok-bg: #1d3325; --ok-text: #8fd6a4;
+    --warn-bg: #3a2f1a; --warn-text: #f2c979;
+    color-scheme: dark;
+  }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body {
-    font-family: sans-serif; margin: 0; background: #f6f6f8; color: #222;
+    font-family: sans-serif; margin: 0; background: var(--bg); color: var(--text);
     display: flex; flex-direction: column; height: 100dvh; overflow: hidden;
   }
   header {
     display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-    padding: 8px 14px; background: #fff; border-bottom: 1px solid #ddd;
+    padding: 8px 14px; background: var(--surface); border-bottom: 1px solid var(--border);
   }
   header h1 { font-size: 16px; margin: 0; white-space: nowrap; }
   #progress { font-weight: bold; font-size: 13px; white-space: nowrap; }
   #stats {
-    display: none; flex-basis: 100%; font-size: 12px; color: #444;
-    background: #f0f0f4; border-radius: 6px; padding: 6px 10px;
+    display: none; flex-basis: 100%; font-size: 12px; color: var(--muted);
+    background: var(--surface-2); border-radius: 6px; padding: 6px 10px;
   }
   #stats.open { display: block; }
   .replay-controls { display: flex; gap: 6px; align-items: center; }
   .replay-controls select { padding: 5px; font-size: 13px; }
   .layout { flex: 1; min-height: 0; display: flex; gap: 10px; padding: 10px; }
   #list {
-    width: 252px; flex-shrink: 0; background: #fff;
+    width: 252px; flex-shrink: 0; background: var(--surface);
     border-radius: 8px; padding: 6px 8px;
     display: flex; flex-direction: column; overflow: hidden;
   }
@@ -1031,23 +1058,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
   #listScroll { flex: 0 1 auto; max-height: 58%; overflow-y: auto; }
   #rankingBox {
     flex: 1 1 auto; min-height: 96px; overflow-y: auto;
-    border-top: 1px solid #e3e3e8; margin-top: 6px;
+    border-top: 1px solid var(--border); margin-top: 6px;
   }
-  #list h2 { font-size: 13px; margin: 8px 4px 4px; color: #555; }
+  #list h2 { font-size: 13px; margin: 8px 4px 4px; color: var(--muted); }
   .thumb { display: flex; gap: 8px; align-items: center; padding: 4px; border-radius: 6px; cursor: pointer; }
-  .thumb:hover { background: #eef; }
-  .thumb.selected { background: #dde8ff; }
+  .thumb:hover { background: var(--surface-2); }
+  .thumb.selected { background: color-mix(in srgb, var(--accent) 22%, var(--surface)); }
   .thumb img { width: 56px; height: 34px; object-fit: cover; border-radius: 4px; flex-shrink: 0; }
   .thumb .nm {
-    font-size: 11px; color: #555; white-space: nowrap;
+    font-size: 11px; color: var(--muted); white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis; max-width: 168px;
   }
   .thumb .meta { min-width: 0; }
   #main {
-    flex: 1; min-width: 0; background: #fff; border-radius: 8px;
+    flex: 1; min-width: 0; background: var(--surface); border-radius: 8px;
     display: flex; flex-direction: column; overflow: hidden;
   }
-  #empty { padding: 24px; color: #777; }
+  #empty { padding: 24px; color: var(--muted); }
   #editor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   #imageWrap {
     flex: 1; min-height: 0; background: #23232e; display: flex;
@@ -1062,40 +1089,41 @@ INDEX_HTML = r"""<!DOCTYPE html>
     position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #ddd;
     background: rgba(0,0,0,.45); padding: 2px 8px; border-radius: 4px;
   }
-  #form { padding: 10px 14px 12px; border-top: 1px solid #e3e3e8; }
+  #form { padding: 10px 14px 12px; border-top: 1px solid var(--border); }
   .row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
   .field { display: flex; flex-direction: column; gap: 3px; }
   .field.grow { flex: 2; min-width: 180px; }
-  .field label { font-size: 12px; font-weight: bold; color: #444; }
+  .field label { font-size: 12px; font-weight: bold; color: var(--muted); }
   input[type=text], select {
-    padding: 7px 8px; font-size: 15px; border: 1px solid #bbb; border-radius: 5px;
+    padding: 7px 8px; font-size: 15px; border: 1px solid var(--border); border-radius: 5px;
+    background: var(--surface); color: var(--text);
   }
   .field input, .field select { width: 100%; }
   .tableWrap { overflow-x: auto; max-width: 100%; }
   table { border-collapse: collapse; }
-  th, td { border: 1px solid #ccc; padding: 2px 3px; font-size: 12px; text-align: center; }
-  th { background: #f0f0f4; font-weight: bold; white-space: nowrap; }
-  td select { min-width: 98px; padding: 5px 2px; font-size: 13px; border: none; background: transparent; }
-  td input { width: 62px; padding: 5px 4px; font-size: 15px; text-align: right; border: none; }
+  th, td { border: 1px solid var(--border); padding: 2px 3px; font-size: 12px; text-align: center; }
+  th { background: var(--surface-2); font-weight: bold; white-space: nowrap; }
+  td select { min-width: 98px; padding: 5px 2px; font-size: 13px; border: none; background: transparent; color: var(--text); }
+  td input { width: 62px; padding: 5px 4px; font-size: 15px; text-align: right; border: none; background: transparent; color: var(--text); }
   button { padding: 9px 16px; font-size: 14px; border: none; border-radius: 6px; cursor: pointer; }
-  #save { background: #3b6fe0; color: #fff; }
+  #save { background: var(--accent); color: #fff; }
   #confirm { background: #0a7d2c; color: #fff; }
   #confirm:disabled { background: #9db8a4; cursor: default; }
   .badge { display: inline-block; font-size: 10px; font-weight: bold; padding: 1px 6px; border-radius: 8px; margin-top: 2px; }
-  .badge.pred { background: #fff3cd; color: #7a5b00; }
-  .badge.conf { background: #d3f2dc; color: #0a7d2c; }
-  #hint { font-size: 12px; color: #7a5b00; }
+  .badge.pred { background: var(--warn-bg); color: var(--warn-text); }
+  .badge.conf { background: var(--ok-bg); color: var(--ok-text); }
+  #hint { font-size: 12px; color: var(--warn-text); }
   #progressBarWrap {
     flex: 1 1 220px; min-width: 160px; height: 14px; border-radius: 7px;
-    background: #e5e5ea; overflow: hidden;
+    background: var(--surface-2); overflow: hidden;
   }
   #progressBar {
     height: 100%; width: 0%; border-radius: 7px;
-    background: linear-gradient(90deg, #3b6fe0, #0a7d2c);
+    background: linear-gradient(90deg, var(--accent), #0a7d2c);
     transition: width .4s ease;
   }
-  .sub { background: #e5e5ea; color: #222; font-size: 12px; padding: 6px 10px; }
-  #msg { font-size: 13px; color: #0a7d2c; font-weight: bold; }
+  .sub { background: var(--surface-2); color: var(--text); font-size: 12px; padding: 6px 10px; }
+  #msg { font-size: 13px; color: var(--ok-text); font-weight: bold; }
   #overlay {
     position: fixed; inset: 0; background: rgba(10,10,16,.94); z-index: 50;
     display: none; align-items: center; justify-content: center; cursor: zoom-out;
@@ -1137,7 +1165,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <h1>教師データ入力</h1>
   <div id="progress">読み込み中…</div>
   <div id="progressBarWrap"><div id="progressBar"></div></div>
-  <div id="whoami" style="font-size:12px;color:#555"></div>
+  <div id="whoami" style="font-size:12px;color:var(--muted)"></div>
+  <button class="sub" id="themeToggle" type="button">テーマ</button>
   <button class="sub" id="statsToggle" type="button">精度</button>
   <button class="sub" id="statsCopy" type="button">精度をコピー</button>
   <div id="stats"></div>
@@ -1164,7 +1193,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="rankingBox">
       <h2>貢献ランキング</h2>
-      <div id="ranking" style="font-size:12px;color:#444;padding:0 4px"></div>
+      <div id="ranking" style="font-size:12px;color:var(--muted);padding:0 4px"></div>
     </div>
   </div>
   <div id="main">
@@ -1209,6 +1238,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </div>
 <div id="overlay"><img id="overlayImg" alt=""></div>
 <script>
+// テーマ: 既定はOS設定、ボタンで切替えて保存する
+try {
+  const savedTheme = localStorage.getItem('labeling-theme');
+  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+} catch (e) {}
+document.getElementById('themeToggle').onclick = () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme === 'dark'
+    || (!root.dataset.theme
+        && matchMedia('(prefers-color-scheme: dark)').matches);
+  root.dataset.theme = dark ? 'light' : 'dark';
+  try { localStorage.setItem('labeling-theme', root.dataset.theme); } catch (e) {}
+};
 let current = null;
 let baseVersion = null;
 let myRole = 'owner';
