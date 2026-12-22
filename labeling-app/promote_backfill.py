@@ -68,7 +68,8 @@ def load_json(path):
         return None
 
 
-def collect_candidates(sources, dest, tiers, include_ok):
+def collect_candidates(sources, dest, tiers, include_ok, limit=0,
+                       write_cache=True):
     """昇格候補と除外内訳を返す。
 
     戻り値: (candidates, stats)
@@ -116,8 +117,14 @@ def collect_candidates(sources, dest, tiers, include_ok):
         "duplicate": 0,       # 既存教師データまたは候補同士で重複
         "tier_excluded": 0,   # 対象階層外
     }
+    # 候補の階層判定とハッシュは dest 側キャッシュに保存する。
+    # 自動昇格が毎分走るため、未昇格の全画像を毎回読み直すと
+    # ディスクとCPUを圧迫してラベリング画面まで重くなる。
+    src_cache_path = dest / ".promote-cache.json"
+    src_cache = load_json(src_cache_path) or {}
+    src_cache_dirty = False
+
     by_tier = {0: [], 1: [], 2: []}
-    seen_hashes = set(existing_hashes)
     for source in sources:
         source = Path(source)
         if not source.is_dir():
@@ -132,25 +139,73 @@ def collect_candidates(sources, dest, tiers, include_ok):
             if p.name in existing_names:
                 stats["existing_name"] += 1
                 continue
-            tier, reason = queue_tier(load_json(sidecar))
+            key = str(p)
+            entry = src_cache.get(key) or {}
+            try:
+                sidecar_mtime = sidecar.stat().st_mtime
+            except OSError:
+                sidecar_mtime = None
+            if (entry.get("sidecar_mtime") == sidecar_mtime
+                    and "tier" in entry):
+                tier, reason = entry["tier"], entry["reason"]
+            else:
+                tier, reason = queue_tier(load_json(sidecar))
+                entry = {**entry, "sidecar_mtime": sidecar_mtime,
+                         "tier": tier, "reason": reason}
+                src_cache[key] = entry
+                src_cache_dirty = True
             if tier not in tiers and not (tier == 2 and include_ok > 0):
                 stats["tier_excluded"] += 1
                 continue
-            digest = sha256_file(p)
-            if digest in seen_hashes:
-                stats["duplicate"] += 1
-                continue
-            seen_hashes.add(digest)
             by_tier[tier].append({
-                "src": p, "name": p.name, "tier": tier,
-                "reason": reason, "hash": digest,
+                "src": p, "name": p.name, "tier": tier, "reason": reason,
             })
 
     for tier_items in by_tier.values():
         tier_items.sort(key=lambda i: i["name"], reverse=True)
-    candidates = by_tier[0] + by_tier[1]
+    ordered = by_tier[0] + by_tier[1]
     if include_ok > 0:
-        candidates += by_tier[2][:include_ok]
+        ordered += by_tier[2][:include_ok]
+    elif 2 in tiers:
+        ordered += by_tier[2]
+
+    # ハッシュは優先順に、上限に達したら打ち切る
+    seen_hashes = set(existing_hashes)
+    candidates = []
+    for item in ordered:
+        if limit > 0 and len(candidates) >= limit:
+            break
+        p = item["src"]
+        key = str(p)
+        entry = src_cache.get(key) or {}
+        try:
+            stat = p.stat()
+        except OSError:
+            continue
+        if (entry.get("size") == stat.st_size
+                and entry.get("mtime") == stat.st_mtime
+                and entry.get("hash")):
+            digest = entry["hash"]
+        else:
+            digest = sha256_file(p)
+            src_cache[key] = {**entry, "size": stat.st_size,
+                              "mtime": stat.st_mtime, "hash": digest}
+            src_cache_dirty = True
+        if digest in seen_hashes:
+            stats["duplicate"] += 1
+            continue
+        seen_hashes.add(digest)
+        candidates.append({**item, "hash": digest})
+
+    if src_cache_dirty and write_cache:
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            tmp = src_cache_path.with_name(
+                src_cache_path.name + f".tmp-{os.getpid()}")
+            tmp.write_text(json.dumps(src_cache), encoding="utf-8")
+            os.replace(tmp, src_cache_path)
+        except OSError:
+            pass
     return candidates, stats
 
 
@@ -235,7 +290,8 @@ def main(argv=None):
                   "再実行してください（OCR全完了後に行うこと）")
         return 0
     candidates, stats = collect_candidates(
-        sources, args.dest, tiers, args.include_ok)
+        sources, args.dest, tiers, args.include_ok, limit=args.limit,
+        write_cache=args.execute)
     selected = promote(candidates, args.dest, args.limit, args.execute)
 
     by_reason = {}
