@@ -309,11 +309,16 @@ docker compose -f docker-compose.prod.yml exec bot node count-result-history.js 
 人間の画像だけを取得し、低優先度（`X-Nenelobo-Source:
 labeling-app`）で OCR を回して、曲名null・難易度null・整合性NGの
 割合を月別・アスペクト比別・形式別に集計する。保存先は既定で
-`/app/data/backfill`（`manifest.json`・`images/`・`predictions/`。
-labeling-app の教師データとは分ける）。予測ファイルの有無が
-チェックポイントになるので、途中で止めても同じコマンドの再実行で
-続きから処理できる。署名付き添付URLは保存せず、再開時は
-メッセージを取り直して新しいURLを得る。
+`/app/data/backfill`（`manifest.json` と `images/`。
+labeling-app の教師データとは分ける）。保存形式は教師データと
+揃えてあり、ファイル名は投稿日時＋メッセージID＋添付ID、PNG は
+ロスレスWebPに変換して小さい場合のみWebPで保存（JPEG/WebPは
+そのまま）、予測は画像の隣に `<画像名>.ocr.json` サイドカーで
+置く。選んだ分をそのまま `labeling/images` へ移せば教師データ
+としてラベリングできる。サイドカーの有無がチェックポイントに
+なるので、途中で止めても同じコマンドの再実行で続きから処理
+できる。署名付き添付URLは保存せず、再開時はメッセージを
+取り直して新しいURLを得る。
 
 ```bash
 # 試しに50枚だけ
