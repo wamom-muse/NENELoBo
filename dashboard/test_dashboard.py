@@ -1418,6 +1418,27 @@ class LabelingProxyTest(unittest.TestCase):
         self.assertEqual(
             self.client.get("/labeling/api/queue").status_code, 401)
 
+    def test_owner_id_falls_back_to_tts_owner_id(self):
+        # LABELING_OWNER_ID 未設定なら既存の TTS_OWNER_ID を使う
+        root = Path(self.tmp.name)
+        with mock.patch.dict("os.environ",
+                             {"TTS_OWNER_ID": self.OWNER}, clear=False):
+            with mock.patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("LABELING_OWNER_ID", None)
+                app = create_app({
+                    "images_dir": root / "images",
+                    "discarded_dir": root / "discarded",
+                    "card_state_dir": root / "card-states",
+                    "assets_dir": root / "assets",
+                    "db_path": root / "dashboard2" / "db.sqlite3",
+                    "api_keys_path": root / "api-keys2.json",
+                    "dev_login": True,
+                    "internal_secret": "test-internal-secret",
+                    "cipher": TokenCipher(Fernet.generate_key().decode()),
+                })
+        self.assertEqual(app.config["DASH"]["labeling_owner_id"], self.OWNER)
+
 
 if __name__ == "__main__":
     unittest.main()
