@@ -2,7 +2,7 @@ import fetch from 'node-fetch';
 import { promises as fs } from 'fs';
 import FormData from 'form-data';
 import sharp from 'sharp';
-import { OCR_API_KEY, OCR_API_URL, dashboardUrl, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
+import { OCR_API_KEY, OCR_API_URL, OCR_CACHE_EPOCH, dashboardUrl, mentionDeveloper, ocrAlwaysChannelIds } from './config.js';
 import {
   RESULT_FORMULA_CONTENT,
   buildSingleResultEmbed,
@@ -22,6 +22,13 @@ import {
   handleSekaiSendInteraction,
 } from './sekai-send.js';
 import { classifyOCRResults, skippedImagesNote } from './result-classification.js';
+import {
+  createHashCache,
+  labelToPrediction,
+  predictionFromSidecar,
+  sha256Hex,
+  updateDiscordRecord,
+} from './hash-cache.js';
 
 /**
  * =============================================================
@@ -48,94 +55,195 @@ import { classifyOCRResults, skippedImagesNote } from './result-classification.j
 // （返信メッセージの情報を .ocr.json へ後から書き足すため）
 const savedImageByUrl = new Map();
 
-async function fetchOCRResult(attachmentUrl, options = {}) {
+// 画像ハッシュキャッシュ（同一画像の再投稿で OCR と重複保存を省く）。
+// 索引は教師データと同じディレクトリに永続化する（hash-cache.js）
+const hashCaches = new Map();
+function getHashCache(labelingDir) {
+  if (!hashCaches.has(labelingDir)) {
+    const cache = createHashCache({ dir: labelingDir, epoch: OCR_CACHE_EPOCH });
+    cache.warmup();
+    hashCaches.set(labelingDir, cache);
+  }
+  return hashCaches.get(labelingDir);
+}
+
+// 同一画像の同時投稿を1回の OCR に束ねる（元画像ハッシュ -> Promise）
+const inFlightByHash = new Map();
+
+async function readJsonFile(filePath) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchOCRResult(attachmentUrl, options = {}) {
   const { isDebug = false } = options;
   const response = await fetch(attachmentUrl);
   const arrayBuffer = await response.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
+  const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
 
-  // 教師データ用に投稿画像を保存する（labeling-app で正解ラベルを付けるため）
-  // PNG はロスレスWebPに変換して小さい場合のみWebPで保存する
-  // （ピクセルは変えないのでリプレイ計測の忠実度は落ちない）。
-  // 保存に失敗しても OCR 処理自体は継続する
-  let savedImageName = null;
+  // 保存用変換（PNG はロスレスWebPに変換して小さい場合のみWebP。
+  // bot 本体の従来方式。ピクセルは変えないのでリプレイ計測の
+  // 忠実度は落ちない）
+  let ext = 'png';
   let imageFormat = 'png';
+  let data = buffer;
   try {
-    const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
-    await fs.mkdir(labelingDir, { recursive: true });
-    const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    let ext = 'png';
-    let data = buffer;
-    try {
-      const meta = await sharp(buffer).metadata();
-      if (meta.format === 'jpeg') {
-        ext = 'jpg';
-        imageFormat = 'jpeg';
-      } else if (meta.format === 'webp') {
+    const meta = await sharp(buffer).metadata();
+    if (meta.format === 'jpeg') {
+      ext = 'jpg';
+      imageFormat = 'jpeg';
+    } else if (meta.format === 'webp') {
+      ext = 'webp';
+      imageFormat = 'webp';
+    } else if (meta.format === 'png' && !(meta.pages > 1)) {
+      const webp = await sharp(buffer)
+        .webp({ lossless: true, effort: 6 })
+        .toBuffer();
+      if (webp.length < buffer.length) {
+        data = webp;
         ext = 'webp';
-        imageFormat = 'webp';
-      } else if (meta.format === 'png' && !(meta.pages > 1)) {
-        const webp = await sharp(buffer)
-          .webp({ lossless: true, effort: 6 })
-          .toBuffer();
-        if (webp.length < buffer.length) {
-          data = webp;
-          ext = 'webp';
-        }
       }
-    } catch (e) {
-      console.error('WebP変換に失敗（元画像のまま保存）:', e);
     }
-    savedImageName = `${ts}.${ext}`;
-    await fs.writeFile(`${labelingDir}/${savedImageName}`, data);
-    savedImageByUrl.set(attachmentUrl, savedImageName);
   } catch (e) {
-    console.error('教師データ用画像の保存に失敗:', e);
+    console.error('WebP変換に失敗（元画像のまま保存）:', e);
   }
 
-  const form = new FormData();
-  form.append('image', buffer, {
-    filename: `image.${imageFormat === 'jpeg' ? 'jpg' : imageFormat}`,
-    contentType: `image/${imageFormat}`,
-  });
-  form.append('debug', isDebug ? '1' : '0');
+  const originalHash = sha256Hex(buffer);
+  const savedHash = sha256Hex(data);
+  const cache = getHashCache(labelingDir);
+  let existingImageName = null;
 
-  const ocrRes = await fetch(OCR_API_URL, {
-    method: 'POST',
-    body: form,
-    // 優先キュー用。bot 本体由来は bot-mini / API 経由より優先される
-    headers: {
-      ...form.getHeaders(),
-      'X-Nenelobo-Source': 'bot',
-      ...(OCR_API_KEY ? { 'X-API-Key': OCR_API_KEY } : {}),
-    }
-  });
-  if (ocrRes.status === 503 || ocrRes.status === 429) {
-    // キュー溢れ・待ち時間超過。教師データに未処理画像を残さない
-    if (savedImageName) {
-      const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
-      await fs.unlink(`${labelingDir}/${savedImageName}`).catch(() => null);
-      savedImageByUrl.delete(attachmentUrl);
-    }
-    return { busy: true, results: [] };
-  }
-  const ocrJson = await ocrRes.json();
-
-  // 認識結果も画像と並べて保存する（labeling-app で予測として表示し、
-  // 人間が確定・修正したラベルと突き合わせて精度を測るため）
-  if (savedImageName) {
-    try {
-      const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
-      const record = { recognized_at: new Date().toISOString(), ...ocrJson };
-      await fs.writeFile(
-        `${labelingDir}/${savedImageName}.ocr.json`,
-        JSON.stringify(record, null, 2)
-      );
-    } catch (e) {
-      console.error('認識結果の保存に失敗:', e);
+  {
+    const entry = await cache.lookup([originalHash, savedHash]);
+    if (entry) {
+      // 索引だけ残って画像が消えている場合はミスとして扱う
+      const imageExists = await fs.access(`${labelingDir}/${entry.imageName}`)
+        .then(() => true).catch(() => false);
+      if (imageExists) {
+        existingImageName = entry.imageName;
+        savedImageByUrl.set(attachmentUrl, existingImageName);
+        if (!isDebug) {
+          // 人間ラベルがあれば世代によらずラベル値を返す
+          const label = await readJsonFile(`${labelingDir}/${existingImageName}.json`);
+          const labelPrediction = labelToPrediction(label);
+          if (labelPrediction) return labelPrediction;
+          // 同世代の予測キャッシュがあれば OCR を省く
+          if (entry.epoch === OCR_CACHE_EPOCH) {
+            const record = await readJsonFile(
+              `${labelingDir}/${existingImageName}.ocr.json`,
+            );
+            const cached = predictionFromSidecar(record);
+            if (cached) return cached;
+          }
+        }
+        // 世代が古い・予測が無い・debug の場合は、保存済み画像に
+        // 対して OCR だけやり直す（重複保存はしない）
+      }
     }
   }
-  return ocrJson;
+  if (!isDebug) {
+    const inFlight = inFlightByHash.get(originalHash);
+    if (inFlight) {
+      const result = await inFlight;
+      if (result.savedImageName) {
+        savedImageByUrl.set(attachmentUrl, result.savedImageName);
+      }
+      return result.ocrJson;
+    }
+  }
+
+  const leader = (async () => {
+    // 教師データ用に投稿画像を保存する（labeling-app で正解ラベルを
+    // 付けるため）。保存に失敗しても OCR 処理自体は継続する
+    let savedImageName = existingImageName;
+    if (!savedImageName) {
+      try {
+        await fs.mkdir(labelingDir, { recursive: true });
+        const ts = new Date().toISOString().replace(/[:.]/g, '-');
+        savedImageName = `${ts}-${originalHash.slice(0, 8)}.${ext}`;
+        await fs.writeFile(`${labelingDir}/${savedImageName}`, data);
+      } catch (e) {
+        console.error('教師データ用画像の保存に失敗:', e);
+        savedImageName = null;
+      }
+    }
+    if (savedImageName) savedImageByUrl.set(attachmentUrl, savedImageName);
+
+    const form = new FormData();
+    form.append('image', buffer, {
+      filename: `image.${imageFormat === 'jpeg' ? 'jpg' : imageFormat}`,
+      contentType: `image/${imageFormat}`,
+    });
+    form.append('debug', isDebug ? '1' : '0');
+
+    const ocrRes = await fetch(OCR_API_URL, {
+      method: 'POST',
+      body: form,
+      // 優先キュー用。bot 本体由来は bot-mini / API 経由より優先される
+      headers: {
+        ...form.getHeaders(),
+        'X-Nenelobo-Source': 'bot',
+        ...(OCR_API_KEY ? { 'X-API-Key': OCR_API_KEY } : {}),
+      }
+    });
+    if (ocrRes.status === 503 || ocrRes.status === 429) {
+      // キュー溢れ・待ち時間超過。教師データに未処理画像を残さない
+      // （既存画像の再OCRの場合は消さない）
+      if (savedImageName && !existingImageName) {
+        await fs.unlink(`${labelingDir}/${savedImageName}`).catch(() => null);
+        savedImageByUrl.delete(attachmentUrl);
+        savedImageName = null;
+      }
+      return { ocrJson: { busy: true, results: [] }, savedImageName };
+    }
+    const ocrJson = await ocrRes.json();
+
+    // 認識結果も画像と並べて保存する（labeling-app で予測として表示し、
+    // 人間が確定・修正したラベルと突き合わせて精度を測るため）。
+    // 再OCR時は discord / backfill 等の既存付帯情報を引き継ぐ
+    if (savedImageName && !isDebug && Array.isArray(ocrJson.results)) {
+      try {
+        const recordPath = `${labelingDir}/${savedImageName}.ocr.json`;
+        const previous = await readJsonFile(recordPath);
+        const record = {
+          ...(previous ?? {}),
+          recognized_at: new Date().toISOString(),
+          ...ocrJson,
+          sha256_original: originalHash,
+          sha256_saved: savedHash,
+          ocr_epoch: OCR_CACHE_EPOCH,
+        };
+        await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
+        if (!isDebug) {
+          await cache.remember({
+            hashes: [
+              { hash: originalHash, kind: 'original' },
+              { hash: savedHash, kind: 'saved' },
+            ],
+            imageName: savedImageName,
+            recognizedAt: record.recognized_at,
+          });
+        }
+      } catch (e) {
+        console.error('認識結果の保存に失敗:', e);
+      }
+    }
+    return { ocrJson, savedImageName };
+  })();
+
+  if (!isDebug) inFlightByHash.set(originalHash, leader);
+  try {
+    const { ocrJson } = await leader;
+    return ocrJson;
+  } finally {
+    if (inFlightByHash.get(originalHash) === leader) {
+      inFlightByHash.delete(originalHash);
+    }
+  }
 }
 
 /**
@@ -172,7 +280,7 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, form
     const labelingDir = process.env.LABELING_DIR || '/app/data/labeling/images';
     const recordPath = `${labelingDir}/${savedImageName}.ocr.json`;
     const record = JSON.parse(await fs.readFile(recordPath, 'utf8'));
-    record.discord = {
+    updateDiscordRecord(record, {
       channel_id: replyMsg.channel.id,
       message_id: replyMsg.id,
       // スコア絵文字リアクションは元の投稿に付くので、ラベル修正時に
@@ -185,7 +293,7 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, form
       format,
       // labeling-app が編集トークンを使い分けるための投稿bot種別
       bot: 'main',
-    };
+    });
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
   } catch (e) {
     console.error('Discordメッセージ情報の記録に失敗:', e);
@@ -211,7 +319,7 @@ async function recordDiscordFailure(attachmentUrl, failMsg, originalContent, ori
     } catch (e) {
       // 認識結果ファイルが無い場合は {} から始める
     }
-    record.discord = {
+    updateDiscordRecord(record, {
       channel_id: failMsg.channel.id,
       message_id: failMsg.id,
       // エラー絵文字リアクションは元の投稿に付く（recordDiscordReply と同じ理由）
@@ -222,7 +330,7 @@ async function recordDiscordFailure(attachmentUrl, failMsg, originalContent, ori
       format: 'failed',
       bot: 'main',
       original_content: originalContent,
-    };
+    });
     await fs.writeFile(recordPath, JSON.stringify(record, null, 2));
   } catch (e) {
     console.error('Discord失敗メッセージ情報の記録に失敗:', e);
