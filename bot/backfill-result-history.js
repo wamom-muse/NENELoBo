@@ -22,7 +22,7 @@
  *   node backfill-result-history.js [--channel <id>] [--since YYYY-MM-DD|all]
  *     [--until YYYY-MM-DD] [--out-dir DIR] [--limit N] [--concurrency N]
  *     [--collect-only|--download-only|--ocr-only|--report-only]
- *     [--refresh-manifest] [--delay-ms N] [--json]
+ *     [--order newest|oldest] [--refresh-manifest] [--delay-ms N] [--json]
  */
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -257,6 +257,14 @@ export async function downloadImage(url, options = {}) {
   return Buffer.from(await response.arrayBuffer());
 }
 
+export function sortEntries(entries, order = 'newest') {
+  const sorted = [...entries];
+  sorted.sort((a, b) => (order === 'oldest'
+    ? a.timestamp - b.timestamp
+    : b.timestamp - a.timestamp));
+  return sorted;
+}
+
 /**
  * entries を worker で並行処理する。worker の失敗は集めて続行する。
  * limit は「この実行で処理する件数」の上限（試し実行用）。
@@ -298,6 +306,7 @@ export function parseBackfillArgs(argv, now = Date.now()) {
     concurrency: 2,
     delayMs: 200,
     mode: 'all',
+    order: 'newest',
     refreshManifest: false,
     json: false,
   };
@@ -324,6 +333,13 @@ export function parseBackfillArgs(argv, now = Date.now()) {
     else if (arg === '--limit') args.limit = parsePositiveInt(next(), '--limit');
     else if (arg === '--concurrency') args.concurrency = parsePositiveInt(next(), '--concurrency');
     else if (arg === '--delay-ms') args.delayMs = parsePositiveInt(next(), '--delay-ms', { allowZero: true });
+    else if (arg === '--order') {
+      const value = next();
+      if (value !== 'newest' && value !== 'oldest') {
+        throw new Error(`--order は newest か oldest で指定してください: ${value}`);
+      }
+      args.order = value;
+    }
     else if (arg === '--refresh-manifest') args.refreshManifest = true;
     else if (arg === '--json') args.json = true;
     else if (modes[arg]) args.mode = modes[arg];
@@ -381,7 +397,7 @@ async function loadPredictions(outDir, entries) {
 const USAGE = `使い方: node backfill-result-history.js [--channel <id>] [--since YYYY-MM-DD|all]
   [--until YYYY-MM-DD] [--out-dir DIR] [--limit N] [--concurrency N]
   [--collect-only|--download-only|--ocr-only|--report-only]
-  [--refresh-manifest] [--delay-ms N] [--json]
+  [--order newest|oldest] [--refresh-manifest] [--delay-ms N] [--json]
 過去のリザルト画像を取得して低優先度OCRを回し、失敗割合を集計する。
 予測ファイルの有無がチェックポイントで、再実行で続きから処理できる。`;
 
@@ -499,10 +515,11 @@ async function main() {
           pending.push(entry);
         }
       }
-      console.error(`未処理 ${pending.length} 枚 / 全 ${entries.length} 枚`);
+      const orderedPending = sortEntries(pending, args.order);
+      console.error(`未処理 ${pending.length} 枚 / 全 ${entries.length} 枚（${args.order === 'newest' ? '新しい順' : '古い順'}）`);
       const startedAt = Date.now();
       let lastProgressAt = 0;
-      const { processed, errors } = await processEntries(pending, async (entry) => {
+      const { processed, errors } = await processEntries(orderedPending, async (entry) => {
         const imagePath = imagePathFor(entry);
         let buffer = null;
         if (await exists(imagePath)) {
