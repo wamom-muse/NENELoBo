@@ -141,6 +141,8 @@ export function normalizeMessage(message) {
     authorId: message.author?.id ?? null,
     authorBot: Boolean(message.author?.bot),
     attachments: attachments.map((a) => ({
+      id: a.id ?? null,
+      url: a.url ?? null,
       contentType: a.contentType ?? null,
       name: a.name ?? null,
       size: a.size ?? 0,
@@ -195,6 +197,7 @@ export async function surveyHistory(fetchPage, options = {}) {
     maxMessages = Infinity,
     delayMs = 200,
     onProgress = null,
+    onRecord = null,
     sleepFn = sleep,
   } = options;
   const stats = createStats();
@@ -215,6 +218,7 @@ export async function surveyHistory(fetchPage, options = {}) {
         }
         if (untilMs !== null && record.timestamp > untilMs) continue;
         addRecord(stats, record);
+        if (onRecord) onRecord(record);
         scanned += 1;
         if (scanned >= maxMessages) break;
       }
@@ -267,7 +271,7 @@ export function parseArgs(argv, now = Date.now()) {
   return args;
 }
 
-function parseDateJst(value, flag) {
+export function parseDateJst(value, flag) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   if (!match) throw new Error(`${flag} は YYYY-MM-DD 形式で指定してください: ${value}`);
   const [, y, m, d] = match;
