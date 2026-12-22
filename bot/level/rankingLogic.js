@@ -41,7 +41,7 @@ export function aggregateRanking(currentSnap, lastCache) {
 /**
  * Discord投稿用の埋め込み（Embed）を生成する
  */
-export function buildRankingEmbed(title, data) {
+export function buildRankingEmbed(title, data, labelingTop = null) {
   const { topText, topVoice, topTotal } = data;
 
   const formatList = (list, type) => {
@@ -53,14 +53,85 @@ export function buildRankingEmbed(title, data) {
     }).join('\n');
   };
 
+  const fields = [
+    { name: '💬 テキスト部門', value: formatList(topText, 'text'), inline: false },
+    { name: '🎙️ ボイス部門', value: formatList(topVoice, 'voice'), inline: false },
+    { name: '✨ 総合増加量部門', value: formatList(topTotal, 'total'), inline: false },
+  ];
+  if (Array.isArray(labelingTop)) {
+    fields.push({
+      name: '🏷️ ラベリング部門',
+      value: labelingTop.length === 0
+        ? '［該当者なし］'
+        : labelingTop.map((item, i) =>
+          `**${i + 1}.** <@${item.user_id}> : **${item.count.toLocaleString()}件**`,
+        ).join('\n'),
+      inline: false,
+    });
+  }
+
   return {
     title: `🏆 ${title} 増加量ランキング`,
     color: 0x00AE86,
-    fields: [
-      { name: '💬 テキスト部門', value: formatList(topText, 'text'), inline: false },
-      { name: '🎙️ ボイス部門', value: formatList(topVoice, 'voice'), inline: false },
-      { name: '✨ 総合増加量部門', value: formatList(topTotal, 'total'), inline: false },
-    ],
+    fields,
     timestamp: new Date(),
   };
+}
+
+/**
+ * ラベリング部門の集計期間（日数）をランキング種別から決める。
+ * 前回発表時刻が記録されていない初回だけ使う遡及窓。
+ */
+export function labelingWindowDays(tableOrId) {
+  const name = String(tableOrId || '').toLowerCase();
+  if (name.includes('daily') || name.includes('day')) return 1;
+  if (name.includes('weekly') || name.includes('week')) return 7;
+  if (name.includes('monthly') || name.includes('month')) return 31;
+  if (name.includes('yearly') || name.includes('year')
+      || name.includes('annual')) return 366;
+  return 7;
+}
+
+/** 監査ログ（JSONL）をパースする。壊れた行は読み飛ばす。 */
+export function parseAuditLog(text) {
+  const records = [];
+  for (const line of String(text || '').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const record = JSON.parse(line);
+      if (record && typeof record === 'object') records.push(record);
+    } catch {
+      // 壊れた行は無視する（発表自体は止めない）
+    }
+  }
+  return records;
+}
+
+/**
+ * ラベリング部門の集計（純粋関数）。
+ *
+ * 監査ログの label_save のみを対象に、ユーザー×画像のユニーク件数で
+ * 数える（同じ画像の繰り返し保存で稼げない）。owner / internal の
+ * 保存は除外する。期間は (since, until]。
+ */
+export function aggregateLabelingRanking(records, { since, until, limit = 5 } = {}) {
+  const sinceMs = since instanceof Date ? since.getTime() : new Date(since).getTime();
+  const untilMs = until instanceof Date ? until.getTime() : new Date(until).getTime();
+  const imagesByUser = new Map();
+  for (const record of records || []) {
+    if (!record || record.action !== 'label_save') continue;
+    if (record.role === 'owner' || record.role === 'internal') continue;
+    const userId = record.user_id ? String(record.user_id) : '';
+    const image = record.image ? String(record.image) : '';
+    if (!userId || !image) continue;
+    const atMs = new Date(record.at).getTime();
+    if (!Number.isFinite(atMs) || atMs <= sinceMs || atMs > untilMs) continue;
+    if (!imagesByUser.has(userId)) imagesByUser.set(userId, new Set());
+    imagesByUser.get(userId).add(image);
+  }
+  return [...imagesByUser.entries()]
+    .map(([user_id, images]) => ({ user_id, count: images.size }))
+    .filter((r) => r.count > 0)
+    .sort((a, b) => b.count - a.count || a.user_id.localeCompare(b.user_id))
+    .slice(0, limit);
 }
