@@ -113,3 +113,26 @@ class PromoteBackfillTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CleanupTest(unittest.TestCase):
+    def test_cleanup_only_promoted_with_sidecar(self):
+        import tempfile
+        from pathlib import Path as P
+        with tempfile.TemporaryDirectory() as tmp:
+            root = P(tmp)
+            src = root / "backfill" / "images"
+            dest = root / "labeling" / "images"
+            src.mkdir(parents=True)
+            dest.mkdir(parents=True)
+            # 昇格済み（dest に画像＋サイドカー）→ 掃除対象
+            write_image(src, "2026-12-01T00-00-00-a.webp", b"a", pred())
+            write_image(dest, "2026-12-01T00-00-00-a.webp", b"a", pred())
+            # dest に画像だけ（サイドカーなし）→ 対象外
+            write_image(src, "2026-12-02T00-00-00-b.webp", b"b", pred())
+            write_image(dest, "2026-12-02T00-00-00-b.webp", b"b")
+            # 未昇格 → 対象外
+            write_image(src, "2026-12-03T00-00-00-c.webp", b"c", pred())
+            targets = pb.cleanup_candidates([src], dest)
+            self.assertEqual([p.name for p in targets],
+                             ["2026-12-01T00-00-00-a.webp"])
