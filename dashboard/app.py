@@ -154,13 +154,14 @@ def create_app(config=None):
             "LABELING_APP_URL", "http://labeling-app:53750"),
         # コミュニティ・ラベリング公開（/labeling/ 中継）の設定。
         # ギルド/ロールは Top of the SEKAI の鯖民ロールが既定。
-        # オーナーは LABELING_OWNER_ID（本人の Discord ユーザーID）を
-        # 設定するとロール確認を迂回して管理者になる
+        # オーナーはロール確認を迂回して管理者になる。IDは
+        # LABELING_OWNER_ID、無ければ既存の TTS_OWNER_ID を使う
         "labeling_guild_id": os.environ.get(
             "LABELING_GUILD_ID", "1069095722781253702"),
         "labeling_role_id": os.environ.get(
             "LABELING_ROLE_ID", "1173971997798187018"),
-        "labeling_owner_id": os.environ.get("LABELING_OWNER_ID", ""),
+        "labeling_owner_id": os.environ.get("LABELING_OWNER_ID")
+        or os.environ.get("TTS_OWNER_ID", ""),
         "labeling_role_cache_ttl": 600,
         "fetch_guild_member": discord_api.fetch_guild_member,
         "public_url": os.environ.get(
