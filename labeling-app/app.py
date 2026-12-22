@@ -1394,7 +1394,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <div id="busy"><div id="busyBox"><div class="spinner"></div>通信中…</div></div>
 <div id="bulkPanel">
   <div id="bulkHead">
-    <b>リザルトでないものを一括選択</b>
+    <b id="bulkTitle">リザルトでないものを一括選択</b>
+    <button class="sub" id="bulkModeReport" type="button">申告する</button>
+    <button class="sub" id="bulkModeUnreport" type="button">申告を外す</button>
+    <button class="sub" id="bulkModeDiscard" type="button">対象外へ（オーナー）</button>
     <span id="bulkCount"></span>
     <button class="sub" id="bulkClose" type="button">閉じる</button>
     <button id="bulkSubmit" type="button">選択したものを申告</button>
@@ -1809,15 +1812,31 @@ function bulkUpdateCount() {
     bulkSelected.size ? `${bulkSelected.size} 件選択中` : '';
   document.getElementById('bulkSubmit').disabled = !bulkSelected.size;
 }
-document.getElementById('bulkReportBtn').onclick = async () => {
+let bulkMode = 'report';
+async function openBulk(mode) {
+  bulkMode = mode;
   const panel = document.getElementById('bulkPanel');
   const grid = document.getElementById('bulkGrid');
+  document.getElementById('bulkTitle').textContent =
+    mode === 'report' ? 'リザルトでないものを一括選択'
+    : mode === 'unreport' ? '申告を外すものを一括選択'
+    : '対象外へ移すものを一括選択';
+  document.getElementById('bulkSubmit').textContent =
+    mode === 'report' ? '選択したものを申告'
+    : mode === 'unreport' ? '選択したものの申告を外す'
+    : '選択したものを対象外へ';
   bulkSelected.clear();
   bulkUpdateCount();
   grid.innerHTML = '読み込み中…';
   panel.classList.add('open');
-  const data = await (await api('/api/queue?limit=100')).json();
-  const items = data.queue || [];
+  let items;
+  if (mode !== 'unreport') {
+    const data = await (await api('/api/queue?limit=100')).json();
+    items = data.queue || [];
+  } else {
+    const data = await (await api('/api/not-result')).json();
+    items = data.items || [];
+  }
   grid.innerHTML = items.map(i => `
     <div class="bulkItem" data-name="${i.name}">
       <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
@@ -1832,18 +1851,28 @@ document.getElementById('bulkReportBtn').onclick = async () => {
       bulkUpdateCount();
     };
   });
-};
+}
+document.getElementById('bulkReportBtn').onclick = () => openBulk('report');
+document.getElementById('bulkModeReport').onclick = () => openBulk('report');
+document.getElementById('bulkModeUnreport').onclick = () => openBulk('unreport');
+document.getElementById('bulkModeDiscard').onclick = () => openBulk('discard');
 document.getElementById('bulkClose').onclick = () =>
   document.getElementById('bulkPanel').classList.remove('open');
 document.getElementById('bulkSubmit').onclick = () => withBusy(async () => {
   let ok = 0;
   for (const name of bulkSelected) {
-    const r = await api('/api/not-result/' + encodeURIComponent(name),
-      { method: 'POST' });
+    const path = bulkMode === 'discard'
+      ? '/api/discard/' + encodeURIComponent(name)
+      : '/api/not-result/' + encodeURIComponent(name);
+    const r = await api(path,
+      { method: bulkMode === 'unreport' ? 'DELETE' : 'POST' });
     if (r.ok) ok += 1;
   }
   document.getElementById('bulkPanel').classList.remove('open');
-  document.getElementById('msg').textContent = `${ok} 件を申告したよ`;
+  document.getElementById('msg').textContent =
+    bulkMode === 'report' ? `${ok} 件を申告したよ`
+    : bulkMode === 'unreport' ? `${ok} 件の申告を外したよ`
+    : `${ok} 件を対象外へ移したよ`;
   await refresh();
 });
 document.getElementById('skip').onclick = () => {
@@ -1957,6 +1986,7 @@ async function init() {
     document.getElementById('discarded').style.display = 'none';
     document.getElementById('unlabel').style.display = 'none';
     document.getElementById('discard').style.display = 'none';
+    document.getElementById('bulkModeDiscard').style.display = 'none';
     document.getElementById('pendingTitle').textContent = '優先キュー';
   }
   const data = await refresh({ light: true });
