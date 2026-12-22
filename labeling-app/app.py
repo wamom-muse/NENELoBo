@@ -181,6 +181,7 @@ def actor():
 
 
 def append_audit(action, image, old=None, new=None, discord_edit=None):
+    _invalidate_list_cache()
     """監査ログへ追記のみで記録する（失敗しても本処理は止めない）。"""
     a = actor()
     record = {
@@ -330,9 +331,27 @@ def index():
     return render_template_string(INDEX_HTML)
 
 
+_list_cache = {"at": 0.0, "items": None}
+
+
+def _cached_list_images():
+    # データはHDD上にあり全件走査が重いため、短時間だけ結果を再利用する。
+    # 書き込み系エンドポイントで無効化する。
+    now = time.time()
+    if _list_cache["items"] is not None and now - _list_cache["at"] < 5:
+        return _list_cache["items"]
+    items = list_images()
+    _list_cache.update(at=now, items=items)
+    return items
+
+
+def _invalidate_list_cache():
+    _list_cache.update(at=0.0, items=None)
+
+
 @app.route("/api/images")
 def api_images():
-    items = list_images()
+    items = _cached_list_images()
     labeled = sum(1 for i in items if i["labeled"])
     return jsonify({"total": len(items), "labeled": labeled, "images": items})
 
@@ -1697,6 +1716,12 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     candidates, _stats = promote_backfill.collect_candidates(
         sources, dest, {0, 1, 2}, 0, limit=limit)
     selected = promote_backfill.promote(candidates, dest, limit, True)
+    if selected:
+        _invalidate_list_cache()
+        # 次に表示されそうな分だけ中サイズとサムネイルを先に作っておく
+        for item in selected[:20]:
+            _resized_path(item["name"], MEDIUM_DIR, 1440, 82)
+            _resized_path(item["name"], THUMBS_DIR, 320, 70)
     return len(selected)
 
 
