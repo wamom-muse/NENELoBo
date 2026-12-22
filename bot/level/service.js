@@ -34,7 +34,13 @@ MessageFlags,
 import { registerGuildCommandProvider } from '../guild-commands.js';
 import { logger} from './logger.js';
 import { createLogic} from './logic.js';
-import { aggregateRanking, buildRankingEmbed} from './rankingLogic.js';
+import {
+aggregateRanking,
+aggregateLabelingRanking,
+buildRankingEmbed,
+labelingWindowDays,
+parseAuditLog,
+} from './rankingLogic.js';
 import { createLevelDatabase} from './database.js';
 import { createRankDatabase} from './rankDatabase.js';
 
@@ -731,6 +737,46 @@ logger.info(
     }, 30000); // チェック頻度は30秒
   }
 
+  // ラベリング部門: 前回発表時刻をランキングid別に永続化する
+  const labelingStatePath = path.join(dataDir, 'labeling-ranking-state.json');
+  function loadLabelingState() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(labelingStatePath, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function saveLabelingState(state) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = `${labelingStatePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+      fs.renameSync(tmp, labelingStatePath);
+    } catch (err) {
+      logger.error('ラベリング部門の発表時刻の保存に失敗しました:', err.message);
+    }
+  }
+  function labelingTopFor(cfg, announcedAt) {
+    // 監査ログが無い・読めない場合は該当者なし（発表自体は止めない）
+    try {
+      const state = loadLabelingState();
+      const last = state[cfg.id || cfg.table];
+      let since = last ? new Date(last) : null;
+      if (!since || !Number.isFinite(since.getTime())) {
+        const days = labelingWindowDays(cfg.table || cfg.id);
+        since = new Date(announcedAt.getTime() - days * 24 * 60 * 60 * 1000);
+      }
+      const auditPath = process.env.LABELING_AUDIT_LOG_PATH
+        || '/app/data/labeling/audit.jsonl';
+      const records = parseAuditLog(fs.readFileSync(auditPath, 'utf8'));
+      return aggregateLabelingRanking(records, { since, until: announcedAt });
+    } catch (err) {
+      logger.debug('ラベリング部門の集計をスキップします:', err.message);
+      return [];
+    }
+  }
+
   function setupRankingTimer() {
     logger.debug('[RankingCheck] スケジューラー設定を開始するよ');
     let lastProcessedMin = -1;
@@ -801,10 +847,17 @@ logger.info(
         for (const cfg of tasksToRun) {
           const lastCache = rankDb.getCache(cfg.table);
           const results = aggregateRanking(currentSnap, lastCache);
-          const embed = buildRankingEmbed(cfg.title, results);
+          const announcedAt = new Date();
+          const labelingTop = labelingTopFor(cfg, announcedAt);
+          const embed = buildRankingEmbed(cfg.title, results, labelingTop);
 
           await rankingChannel.send({ embeds: [embed] });
           logger.info(`ランキング投稿完了: ${cfg.title}`);
+
+          // 投稿成功後にラベリング部門の前回発表時刻を更新する
+          const labelingState = loadLabelingState();
+          labelingState[cfg.id || cfg.table] = announcedAt.toISOString();
+          saveLabelingState(labelingState);
 
           if (cfg.update_db) {
             rankDb.updateCache(cfg.table, currentSnap);

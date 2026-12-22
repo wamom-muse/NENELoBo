@@ -221,5 +221,219 @@ class LabelingAppTest(unittest.TestCase):
         self.assertEqual(d["coverage"]["total"], 3)
 
 
+class CommunityLabelingTest(unittest.TestCase):
+    """コミュニティ公開（署名・権限・キュー・申告・ランキング）のテスト。"""
+
+    SECRET = "test-internal-secret"
+
+    def setUp(self):
+        self.client = labeling_app.app.test_client()
+        for path in _IMAGES.iterdir():
+            path.unlink()
+        for path in (labeling_app.AUDIT_LOG_PATH,
+                     labeling_app.NOT_RESULT_PATH):
+            if path.exists():
+                path.unlink()
+        labeling_app._claims.clear()
+        labeling_app._skipped.clear()
+        self._saved_env = {
+            k: os.environ.get(k) for k in
+            ("LABELING_REQUIRE_AUTH", "DASHBOARD_INTERNAL_SECRET")}
+        os.environ["LABELING_REQUIRE_AUTH"] = "1"
+        os.environ["DASHBOARD_INTERNAL_SECRET"] = self.SECRET
+
+    def tearDown(self):
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def write_image(self, name, label=None, prediction=None):
+        (_IMAGES / name).write_bytes(b"\x89PNG-fake")
+        if label is not None:
+            (_IMAGES / (name + ".json")).write_text(
+                json.dumps(label, ensure_ascii=False), encoding="utf-8")
+        if prediction is not None:
+            (_IMAGES / (name + ".ocr.json")).write_text(
+                json.dumps(prediction, ensure_ascii=False),
+                encoding="utf-8")
+
+    def headers(self, method, path, user_id="111", username="member1",
+                role="member"):
+        return labeling_app.sign_headers(
+            self.SECRET, method, path, user_id, username, role)
+
+    def get(self, path, **kw):
+        return self.client.get(path, headers=self.headers("GET", path, **kw))
+
+    def post(self, path, body=None, **kw):
+        return self.client.post(
+            path, json=body or {}, headers=self.headers("POST", path, **kw))
+
+    def delete(self, path, **kw):
+        return self.client.delete(
+            path, headers=self.headers("DELETE", path, **kw))
+
+    def prediction(self, title="Calc.", difficulty="MASTER", **extra):
+        row = dict(COUNTS, song_title=title, song_difficulty=difficulty)
+        row.update(extra)
+        return {"results": [row]}
+
+    def test_unsigned_rejected_when_require_auth(self):
+        self.write_image("a.png", prediction=self.prediction())
+        self.assertEqual(self.client.get("/api/queue").status_code, 401)
+        self.assertEqual(self.client.get("/").status_code, 401)
+        # 署名が壊れている場合も 401
+        headers = self.headers("GET", "/api/queue")
+        headers["X-Labeling-Role"] = "owner"
+        resp = self.client.get("/api/queue", headers=headers)
+        self.assertEqual(resp.status_code, 401)
+
+    def test_member_permission_matrix(self):
+        self.write_image("a.png", prediction=self.prediction())
+        # 許可: キュー・画像・予測・ラベル表示・ランキング・申告一覧
+        for path in ("/api/queue", "/images/a.png", "/api/predictions/a.png",
+                     "/api/labels/a.png", "/api/ranking", "/api/not-result",
+                     "/api/titles", "/api/me"):
+            self.assertEqual(self.get(path).status_code, 200, path)
+        # 禁止: オーナー専用
+        self.assertEqual(self.get("/api/images").status_code, 403)
+        self.assertEqual(self.get("/api/export").status_code, 403)
+        self.assertEqual(self.get("/api/evaluate").status_code, 403)
+        self.assertEqual(self.get("/api/discarded").status_code, 403)
+        self.assertEqual(self.delete("/api/labels/a.png").status_code, 403)
+        self.assertEqual(self.post("/api/discard/a.png").status_code, 403)
+        self.assertEqual(self.post("/api/restore/a.png").status_code, 403)
+        self.assertEqual(
+            self.post("/api/evaluate/replay", {"limit": 1}).status_code, 403)
+        self.assertEqual(
+            self.post("/api/sync-card-state/123", {}).status_code, 403)
+
+    def test_owner_and_internal_permissions(self):
+        self.write_image("a.png", prediction=self.prediction())
+        owner = dict(user_id="999", username="owner", role="owner")
+        self.assertEqual(self.get("/api/images", **owner).status_code, 200)
+        self.assertEqual(self.get("/api/export", **owner).status_code, 200)
+        self.assertEqual(self.delete("/api/labels/a.png", **owner).status_code, 200)
+        internal = dict(user_id="111", username="member1", role="internal")
+        # internal は保存・対象外・カード同期のみ
+        self.assertEqual(self.get("/api/export", **internal).status_code, 403)
+        resp = self.post("/api/labels/a.png", {
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+            "source": "manual",
+        }, **internal)
+        self.assertEqual(resp.status_code, 200)
+
+    def test_member_save_records_labeled_by_audit_and_ranking(self):
+        self.write_image("a.png", prediction=self.prediction())
+        resp = self.post("/api/labels/a.png", {
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+            "source": "manual",
+            "base_version": None,
+        })
+        self.assertEqual(resp.status_code, 200)
+        label = json.loads((_IMAGES / "a.png.json").read_text("utf-8"))
+        self.assertEqual(label["labeled_by"],
+                         {"id": "111", "username": "member1"})
+        # discord 情報が無い予測では新規投稿せず skipped
+        self.assertTrue(resp.get_json()["discord_edit"].startswith("skipped"))
+        audit = [json.loads(line) for line in
+                 labeling_app.AUDIT_LOG_PATH.read_text("utf-8").splitlines()]
+        self.assertEqual(audit[-1]["action"], "label_save")
+        self.assertEqual(audit[-1]["user_id"], "111")
+        ranking = self.get("/api/ranking").get_json()["ranking"]
+        self.assertEqual(ranking[0]["username"], "member1")
+        self.assertEqual(ranking[0]["images"], 1)
+
+    def test_version_conflict_409(self):
+        self.write_image("a.png", prediction=self.prediction())
+        body = {
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+            "source": "manual",
+            "base_version": None,
+        }
+        self.assertEqual(self.post("/api/labels/a.png", body).status_code, 200)
+        # 古い版（null）のまま再保存すると 409
+        resp = self.post("/api/labels/a.png", body,
+                         user_id="222", username="member2")
+        self.assertEqual(resp.status_code, 409)
+        # 現在の版を渡せば保存できる
+        version = self.get("/api/labels/a.png").get_json()["version"]
+        body["base_version"] = version
+        resp = self.post("/api/labels/a.png", body,
+                         user_id="222", username="member2")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_queue_order_claim_skip_and_not_result(self):
+        self.write_image("ok.png", prediction=self.prediction())
+        self.write_image("corrected.png", prediction=self.prediction(
+            counts_corrected=True))
+        self.write_image("null-title.png", prediction=self.prediction(
+            title=None))
+        self.write_image("null-diff.png", prediction=self.prediction(
+            difficulty=None))
+        self.write_image("no-result.png", prediction={"results": []})
+        self.write_image("labeled.png", label={
+            "song_title": "Calc.", "source": "manual",
+            "players": [dict(COUNTS, difficulty="MASTER")]},
+            prediction=self.prediction())
+        queue = self.get("/api/queue").get_json()
+        names = [i["name"] for i in queue["queue"]]
+        # tier0（null系・結果なし）が先、次に補正あり、最後に整合性OK
+        self.assertEqual(names[:3],
+                         ["no-result.png", "null-diff.png", "null-title.png"])
+        self.assertEqual(names[3], "corrected.png")
+        self.assertEqual(names[-1], "ok.png")
+        self.assertNotIn("labeled.png", names)
+
+        # 担当ロック: 他人のキューから消え、claim も 409
+        self.assertEqual(
+            self.post("/api/claims/null-title.png").status_code, 200)
+        other_queue = self.get(
+            "/api/queue", user_id="222", username="member2").get_json()
+        self.assertNotIn("null-title.png",
+                         [i["name"] for i in other_queue["queue"]])
+        self.assertEqual(
+            self.post("/api/claims/null-title.png",
+                      user_id="222", username="member2").status_code, 409)
+
+        # スキップ: 自分のキューでは後ろへ回る
+        self.post("/api/queue/skip", {"name": "no-result.png"})
+        queue = self.get("/api/queue").get_json()
+        self.assertNotEqual(queue["queue"][0]["name"], "no-result.png")
+
+        # 申告: キューから消え、自分の申告は取り消せる
+        self.assertEqual(
+            self.post("/api/not-result/null-diff.png").status_code, 200)
+        queue = self.get("/api/queue").get_json()
+        self.assertNotIn("null-diff.png",
+                         [i["name"] for i in queue["queue"]])
+        # 他人は取り消せない
+        self.assertEqual(
+            self.delete("/api/not-result/null-diff.png",
+                        user_id="222", username="member2").status_code, 403)
+        self.assertEqual(
+            self.delete("/api/not-result/null-diff.png").status_code, 200)
+        queue = self.get("/api/queue").get_json()
+        self.assertIn("null-diff.png", [i["name"] for i in queue["queue"]])
+
+    def test_sync_message_without_discord_info_never_posts(self):
+        # discord 情報が無い予測では、Discord API を一切叩かず skipped
+        import discord_edit
+        with mock.patch.object(
+                discord_edit, "_api_request",
+                side_effect=AssertionError("Discord API called")):
+            status = discord_edit.sync_message(
+                {"results": []},
+                {"song_title": "Calc.", "players": []},
+                image_name="a.png")
+        self.assertTrue(status.startswith("skipped"))
+
+
+
 if __name__ == "__main__":
     unittest.main()

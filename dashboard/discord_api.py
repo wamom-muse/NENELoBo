@@ -109,3 +109,32 @@ def fetch_message_author(channel_id, message_id, bot_tokens):
             "guild_id": str(body["guild_id"]) if body.get("guild_id") else None,
         }
     return None
+
+
+def fetch_guild_member(guild_id, user_id, bot_tokens):
+    """ギルドメンバー情報を Bot トークンで引く。
+
+    戻り値: メンバー dict（roles を含む）/ None（メンバーでない・
+    取得失敗）。呼び出し側は None を fail-closed で扱うこと。
+    bot_tokens は順に試す（bot 本体 → bot-mini）。
+    """
+    for token in bot_tokens:
+        if not token:
+            continue
+        for attempt in range(2):
+            status, body = _request(
+                "GET",
+                f"{API_BASE}/guilds/{guild_id}/members/{user_id}",
+                headers={"Authorization": f"Bot {token}"},
+            )
+            if status == 429 and attempt == 0 and isinstance(body, dict):
+                wait = float(body.get("retry_after", 1) or 1)
+                time.sleep(min(wait, 5))
+                continue
+            break
+        if status == 200 and isinstance(body, dict):
+            return body
+        if status == 404:
+            # メンバーでないことが確定。他トークンでも同じ
+            return None
+    return None

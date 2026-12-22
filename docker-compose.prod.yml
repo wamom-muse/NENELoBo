@@ -158,9 +158,13 @@ services:
       - /mnt/hdd1/services/nenelobo-data:/app/data
       - /mnt/hdd1/services/nenelobo-assets:/app/assets
     ports:
-      - "53750:53750"
+      # 直接公開しない。dashboard 配下 /labeling/ から中継する
+      # （署名付きヘッダー必須。LABELING_REQUIRE_AUTH=1）
+      - "127.0.0.1:53750:53750"
     env_file:
       - .env
+    environment:
+      - LABELING_REQUIRE_AUTH=1
     networks:
       - botnet
     restart: always
