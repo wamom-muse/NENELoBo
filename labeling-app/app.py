@@ -1231,6 +1231,34 @@ INDEX_HTML = r"""<!DOCTYPE html>
     animation: spin .8s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  #bulkPanel {
+    position: fixed; inset: 0; z-index: 55; background: var(--bg);
+    display: none; flex-direction: column; padding: 12px;
+  }
+  #bulkPanel.open { display: flex; }
+  #bulkHead {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    padding-bottom: 10px;
+  }
+  #bulkSubmit { background: var(--accent); color: #fff; }
+  #bulkGrid {
+    flex: 1; overflow-y: auto; display: grid; gap: 8px;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    align-content: start;
+  }
+  .bulkItem {
+    border: 3px solid transparent; border-radius: 8px; cursor: pointer;
+    background: var(--surface); padding: 4px; position: relative;
+  }
+  .bulkItem img { width: 100%; height: 84px; object-fit: cover; border-radius: 4px; }
+  .bulkItem .nm { font-size: 11px; color: var(--muted); }
+  .bulkItem.selected { border-color: var(--accent); }
+  .bulkItem.selected::after {
+    content: "✓"; position: absolute; top: 6px; right: 8px;
+    background: var(--accent); color: #fff; border-radius: 50%;
+    width: 22px; height: 22px; text-align: center; line-height: 22px;
+    font-weight: bold;
+  }
   #overlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
   @media (max-width: 760px) {
     .layout { flex-direction: column; padding: 6px; gap: 6px; }
@@ -1290,6 +1318,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="progressBarWrap"><div id="progressBar"></div></div>
   <div id="whoami" style="font-size:12px;color:var(--muted)"></div>
   <button class="sub" id="themeToggle" type="button">テーマ</button>
+  <button class="sub" id="bulkReportBtn" type="button">一括申告</button>
   <button class="sub" id="statsToggle" type="button">精度</button>
   <button class="sub" id="statsCopy" type="button">精度をコピー</button>
   <div id="stats"></div>
@@ -1363,6 +1392,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </div>
 <div id="overlay"><img id="overlayImg" alt=""></div>
 <div id="busy"><div id="busyBox"><div class="spinner"></div>通信中…</div></div>
+<div id="bulkPanel">
+  <div id="bulkHead">
+    <b>リザルトでないものを一括選択</b>
+    <span id="bulkCount"></span>
+    <button class="sub" id="bulkClose" type="button">閉じる</button>
+    <button id="bulkSubmit" type="button">選択したものを申告</button>
+  </div>
+  <div id="bulkGrid"></div>
+</div>
 <script>
 // テーマ: 既定はOS設定、ボタンで切替えて保存する
 try {
@@ -1764,6 +1802,50 @@ async function goNext() {
   const next = pool.find(i => i.cached) || pool[0];
   if (next) await select(next.name, { skipRefresh: true });
 }
+// 一括申告: 未入力サムネイルを並べてまとめて選択・申告する
+const bulkSelected = new Set();
+function bulkUpdateCount() {
+  document.getElementById('bulkCount').textContent =
+    bulkSelected.size ? `${bulkSelected.size} 件選択中` : '';
+  document.getElementById('bulkSubmit').disabled = !bulkSelected.size;
+}
+document.getElementById('bulkReportBtn').onclick = async () => {
+  const panel = document.getElementById('bulkPanel');
+  const grid = document.getElementById('bulkGrid');
+  bulkSelected.clear();
+  bulkUpdateCount();
+  grid.innerHTML = '読み込み中…';
+  panel.classList.add('open');
+  const data = await (await api('/api/queue?limit=100')).json();
+  const items = data.queue || [];
+  grid.innerHTML = items.map(i => `
+    <div class="bulkItem" data-name="${i.name}">
+      <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
+      <div class="nm">${displayDate(i.name)}</div>
+    </div>`).join('') || '（対象なし）';
+  grid.querySelectorAll('.bulkItem').forEach(el => {
+    el.onclick = () => {
+      const name = el.dataset.name;
+      if (bulkSelected.has(name)) bulkSelected.delete(name);
+      else bulkSelected.add(name);
+      el.classList.toggle('selected', bulkSelected.has(name));
+      bulkUpdateCount();
+    };
+  });
+};
+document.getElementById('bulkClose').onclick = () =>
+  document.getElementById('bulkPanel').classList.remove('open');
+document.getElementById('bulkSubmit').onclick = () => withBusy(async () => {
+  let ok = 0;
+  for (const name of bulkSelected) {
+    const r = await api('/api/not-result/' + encodeURIComponent(name),
+      { method: 'POST' });
+    if (r.ok) ok += 1;
+  }
+  document.getElementById('bulkPanel').classList.remove('open');
+  document.getElementById('msg').textContent = `${ok} 件を申告したよ`;
+  await refresh();
+});
 document.getElementById('skip').onclick = () => {
   if (!current) return;
   withBusy(async () => {
