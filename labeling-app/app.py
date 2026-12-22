@@ -693,8 +693,10 @@ def api_titles():
                     readings[song["title"]] = song["songPronunciation"]
     except Exception:
         readings = {}
+    notes = total_notes_map()
     return jsonify({"titles": [
-        {"title": title, "reading": readings.get(title, "")}
+        {"title": title, "reading": readings.get(title, ""),
+         "notes": notes.get(title, {})}
         for title in titles
     ]})
 
@@ -1319,6 +1321,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <label>曲名</label>
             <input type="text" id="song_title" placeholder="曲名（ひらがな読みでも検索可）" autocomplete="off">
             <div id="titleSuggest"></div>
+            <div id="comboRef" style="font-size:12px;color:var(--muted);min-height:16px"></div>
           </div>
           <div class="field">
             <label>判定数（難易度はプレイヤーごと）</label>
@@ -1476,6 +1479,33 @@ function setupTitleSuggest() {
   });
 }
 setupTitleSuggest();
+function updateComboRef() {
+  const el = document.getElementById('comboRef');
+  const title = document.getElementById('song_title').value.trim();
+  const song = titleList.find(t => t.title === title);
+  if (!song || !song.notes || !Object.keys(song.notes).length) {
+    el.textContent = '';
+    return;
+  }
+  const parts = [];
+  document.querySelectorAll('#players tbody tr').forEach((tr, i) => {
+    const diff = tr.querySelector('[data-k="difficulty"]').value;
+    if (!diff || !(diff in song.notes)) return;
+    const official = song.notes[diff];
+    let sum = 0, filled = false;
+    KEYS.forEach(k => {
+      const v = tr.querySelector(`[data-k="${k}"]`).value;
+      if (v !== '') { filled = true; sum += Number(v) || 0; }
+    });
+    let s = `P${i + 1} ${diff} 公式コンボ数 ${official}`;
+    if (filled) s += sum === official ? '（合計一致）' : `（合計 ${sum}・差 ${sum - official}）`;
+    parts.push(s);
+  });
+  el.textContent = parts.join('　');
+}
+document.getElementById('song_title').addEventListener('input', updateComboRef);
+document.querySelector('#players tbody').addEventListener('input', updateComboRef);
+document.querySelector('#players tbody').addEventListener('change', updateComboRef);
 async function loadRanking() {
   try {
     const data = await (await api('/api/ranking')).json();
@@ -1588,8 +1618,9 @@ function addPlayerRow(values = {}) {
     `<td><select data-k="difficulty">${options}</select></td>` +
     KEYS.map(k => `<td><input type="number" min="0" data-k="${k}" value="${values[k] ?? ''}"></td>`).join('') +
     `<td><button class="sub" type="button">✕</button></td>`;
-  tr.querySelector('button').onclick = () => { tr.remove(); renumber(); };
+  tr.querySelector('button').onclick = () => { tr.remove(); renumber(); updateComboRef(); };
   tbody.appendChild(tr);
+  if (typeof updateComboRef === 'function') updateComboRef();
 }
 function renumber() {
   document.querySelectorAll('#players tbody tr').forEach((tr, i) => tr.cells[0].textContent = 'P' + (i+1));
