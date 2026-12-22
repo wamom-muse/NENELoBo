@@ -352,6 +352,26 @@ OCR の 429/503 は `retry_after` を尊重して再試行する。
 メンバー投稿画像の取得になるため、実行前にサーバーで告知し、
 削除希望に対応できるようにしておくこと。
 
+取得済み画像の教師データへの昇格は `promote_backfill.py`
+（labeling-app コンテナ内）で行う。予測サイドカーが書かれた
+OCR完了分だけを、失敗ケース（曲名null・難易度null・結果なし・
+エラー行）と判定数補正ありを優先して、新しい順に
+`labeling/images` へコピーする（移動ではないのでバックフィルの
+再開判定には影響しない）。既存教師データ・チャンネル間の重複は
+sha256 で除外する。OCR 実行中でも完了分から昇格できるため、
+全件OCRと並行してラベリングを始められる。反映は
+`bash ./update.sh labeling-app` のみでよく、bot の更新は不要
+（bot を更新すると実行中のバックフィル exec が止まる）。
+
+```bash
+# 件数確認だけ（dry-run）
+docker compose -f docker-compose.prod.yml exec labeling-app python promote_backfill.py
+# 200件まで昇格（繰り返し実行で追加分だけ進む）
+docker compose -f docker-compose.prod.yml exec labeling-app python promote_backfill.py --execute --limit 200
+```
+
+`--include-ok N` で整合性OKもサンプルとして含められる。
+
 ## 画像ハッシュキャッシュ
 
 通常のリザルト送信で、過去に OCR 済みの同一画像が再投稿された
