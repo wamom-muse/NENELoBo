@@ -2098,6 +2098,7 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     for name in _queue_head_names(20):
         _resized_path(name, MEDIUM_DIR, 1440, 82)
         _resized_path(name, THUMBS_DIR, 320, 70)
+    _invalidate_list_cache()
     return len(selected)
 
 
