@@ -75,7 +75,7 @@ class LabelingAppTest(unittest.TestCase):
 
     def test_titles_only(self):
         data = self.client.get("/api/titles").get_json()
-        self.assertEqual(data, {"titles": ["Calc."]})
+        self.assertEqual(data, {"titles": [{"title": "Calc.", "reading": ""}]})
 
     def test_post_label_new_format(self):
         self.write_image("a.png")
