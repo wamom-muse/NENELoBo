@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   classifyPrediction,
+  convertForSave,
   entriesFromRecords,
   entryKey,
   extensionFor,
   formatSummaryReport,
+  imageBaseName,
   ocrImage,
   parseBackfillArgs,
   processEntries,
@@ -222,4 +224,45 @@ test('sortEntries は新しい順・古い順に並び替える', () => {
   assert.equal(parseBackfillArgs(['--order', 'oldest']).order, 'oldest');
   assert.equal(parseBackfillArgs([]).order, 'newest');
   assert.throws(() => parseBackfillArgs(['--order', 'random']));
+});
+
+test('imageBaseName は投稿日時＋IDで時系列に並ぶ', () => {
+  const [entry] = entriesFromRecords([record()]);
+  // record の timestamp は 2026-12-01T00:00:00Z
+  assert.equal(imageBaseName(entry), '2026-12-01T00-00-00-000Z-m1-a1');
+});
+
+test('convertForSave は PNG をロスレスWebPが小さい場合だけ変換する', async () => {
+  const entry = { contentType: 'image/png', name: 'a.png' };
+  const original = Buffer.alloc(1000, 1);
+  const sharpSmall = () => ({
+    metadata: async () => ({ format: 'png' }),
+    webp: () => ({ toBuffer: async () => Buffer.alloc(400, 2) }),
+  });
+  const converted = await convertForSave(original, entry, sharpSmall);
+  assert.equal(converted.ext, 'webp');
+  assert.equal(converted.converted, true);
+  assert.equal(converted.data.length, 400);
+
+  const sharpLarge = () => ({
+    metadata: async () => ({ format: 'png' }),
+    webp: () => ({ toBuffer: async () => Buffer.alloc(2000, 2) }),
+  });
+  const kept = await convertForSave(original, entry, sharpLarge);
+  assert.equal(kept.ext, 'png');
+  assert.equal(kept.converted, false);
+
+  // JPEG は変換しない
+  const jpeg = await convertForSave(
+    original, { contentType: 'image/jpeg', name: 'a.jpg' }, sharpSmall,
+  );
+  assert.equal(jpeg.ext, 'jpg');
+  assert.equal(jpeg.converted, false);
+
+  // 変換失敗時は元画像のまま
+  const sharpBroken = () => ({
+    metadata: async () => { throw new Error('broken'); },
+  });
+  const fallback = await convertForSave(original, entry, sharpBroken);
+  assert.equal(fallback.ext, 'png');
 });
