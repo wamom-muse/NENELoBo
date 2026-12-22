@@ -923,7 +923,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .thumb:hover { background: #eef; }
   .thumb.selected { background: #dde8ff; }
   .thumb img { width: 56px; height: 34px; object-fit: cover; border-radius: 4px; flex-shrink: 0; }
-  .thumb .nm { font-size: 10px; word-break: break-all; color: #555; }
+  .thumb .nm {
+    font-size: 11px; color: #555; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; max-width: 168px;
+  }
+  .thumb .meta { min-width: 0; }
   #main {
     flex: 1; min-width: 0; background: #fff; border-radius: 8px;
     display: flex; flex-direction: column; overflow: hidden;
@@ -952,9 +956,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
     padding: 7px 8px; font-size: 15px; border: 1px solid #bbb; border-radius: 5px;
   }
   .field input, .field select { width: 100%; }
+  .tableWrap { overflow-x: auto; max-width: 100%; }
   table { border-collapse: collapse; }
   th, td { border: 1px solid #ccc; padding: 2px 3px; font-size: 12px; text-align: center; }
-  th { background: #f0f0f4; font-weight: bold; }
+  th { background: #f0f0f4; font-weight: bold; white-space: nowrap; }
   td select { min-width: 98px; padding: 5px 2px; font-size: 13px; border: none; background: transparent; }
   td input { width: 62px; padding: 5px 4px; font-size: 15px; text-align: right; border: none; }
   button { padding: 9px 16px; font-size: 14px; border: none; border-radius: 6px; cursor: pointer; }
@@ -973,10 +978,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   #overlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
   @media (max-width: 760px) {
-    .layout { flex-direction: column; }
-    #list { width: auto; max-height: 168px; }
-    #imageWrap { min-height: 30dvh; }
-    td input { width: 52px; }
+    .layout { flex-direction: column; padding: 6px; gap: 6px; }
+    /* 作業画面を先に出し、キュー・ランキングは下へ回す */
+    #main { order: -1; }
+    #list { width: auto; max-height: 176px; flex-shrink: 0; }
+    #pending { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
+    #pending .thumb {
+      flex-direction: column; align-items: stretch; width: 112px;
+      flex-shrink: 0; padding: 4px;
+    }
+    #pending .thumb img { width: 100%; height: 56px; }
+    #pending .thumb .nm { max-width: 104px; }
+    #imageWrap { min-height: 26dvh; }
+    #form { padding: 8px 10px 10px; }
+    .field.grow { min-width: 0; flex-basis: 100%; }
+    /* 判定数テーブルを画面幅に収める（列幅を割合で固定） */
+    #players { width: 100%; table-layout: fixed; }
+    #players th { font-size: 10px; padding: 2px 1px; }
+    #players th:nth-child(1) { width: 9%; }
+    #players th:nth-child(2) { width: 21%; }
+    #players th:nth-child(n+3):nth-child(-n+7) { width: 13%; }
+    #players th:nth-child(8) { width: 5%; }
+    #players td { padding: 1px; }
+    #players td select { min-width: 0; width: 100%; font-size: 12px; padding: 5px 0; }
+    #players td input { width: 100%; min-width: 0; padding: 5px 2px; font-size: 14px; }
+    button { padding: 10px 14px; }
   }
 </style>
 </head>
@@ -1025,10 +1051,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field">
             <label>判定数（難易度はプレイヤーごと）</label>
+            <div class="tableWrap">
             <table id="players">
               <thead><tr><th>Player</th><th>難易度</th><th>PERFECT</th><th>GREAT</th><th>GOOD</th><th>BAD</th><th>MISS</th><th></th></tr></thead>
               <tbody></tbody>
             </table>
+            </div>
           </div>
           <button class="sub" id="addPlayer" type="button">＋ プレイヤー追加</button>
         </div>
@@ -1073,6 +1101,11 @@ const KEYS = ['perfect','great','good','bad','miss'];
 const DIFFS = ['EASY','NORMAL','HARD','EXPERT','MASTER','APPEND'];
 let prefilled = false;
 
+// ファイル名先頭の投稿日時（YYYY-MM-DDTHH-MM-...）を短く表示する
+function displayDate(name) {
+  const m = String(name).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})/);
+  return m ? `${m[1]}/${m[2]}/${m[3]} ${m[4]}:${m[5]}` : name;
+}
 function badge(i) {
   if (i.labeled && i.source === 'ocr-confirmed') return '<span class="badge conf">予測で確定</span>';
   if (!i.labeled && i.has_prediction) return '<span class="badge pred">予測あり</span>';
@@ -1098,7 +1131,7 @@ async function loadNotResult() {
     document.getElementById('notResult').innerHTML = (data.items || []).map(i => `
       <div class="thumb">
         <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
-        <div><div class="nm">${i.name}</div>
+        <div class="meta"><div class="nm" title="${i.name}">${displayDate(i.name)}</div>
         <div class="nm">申告: ${(i.reported_by || {}).username || ''}</div>
         <button class="sub" data-unreport="${i.name}" type="button">申告を取り消す</button>
         ${myRole === 'owner' ? `<button class="sub" data-discard-reported="${i.name}" type="button">対象外へ</button>` : ''}
@@ -1124,9 +1157,9 @@ async function refresh() {
     document.getElementById('progress').textContent =
       `未入力 ${data.total_unlabeled} 件（キュー ${data.queue_total} 件）`;
     document.getElementById('pending').innerHTML = queueItems.map(i => `
-      <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}">
+      <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}" title="${i.name}">
         <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
-        <div><div class="nm">${i.name}</div>
+        <div class="meta"><div class="nm">${displayDate(i.name)}</div>
         <span class="badge pred">${i.reason}</span></div>
       </div>`).join('') || '<div class="nm">（なし）</div>';
     document.querySelectorAll('#pending .thumb').forEach(
@@ -1148,7 +1181,7 @@ async function refresh() {
   document.getElementById('discarded').innerHTML = disc.images.map(i => `
     <div class="thumb">
       <img src="${BASE}discarded-images/${encodeURIComponent(i.name)}" loading="lazy">
-      <div><div class="nm">${i.name}</div>
+      <div class="meta"><div class="nm" title="${i.name}">${displayDate(i.name)}</div>
       <button class="sub" data-restore="${i.name}" type="button">戻す</button></div>
     </div>`).join('') || '<div class="nm">（なし）</div>';
   document.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
@@ -1352,8 +1385,9 @@ async function init() {
   try {
     const me = await (await api('/api/me')).json();
     myRole = me.role || 'owner';
+    const roleLabel = myRole === 'owner' ? 'オーナー' : '鯖民';
     document.getElementById('whoami').textContent =
-      (me.username ? me.username + ' / ' : '') + myRole;
+      (me.username ? me.username + '（' + roleLabel + '）' : roleLabel);
   } catch (e) { /* me 取得失敗時は owner 表示のまま */ }
   if (myRole !== 'owner') {
     document.getElementById('replayControls').style.display = 'none';
