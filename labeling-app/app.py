@@ -246,6 +246,10 @@ def release_claim(name, user_id=None):
 
 
 
+_source_cache = {}  # name -> (mtime, source)
+_tier_cache = {}    # name -> (mtime, size, tier, reason)
+
+
 def list_images():
     items = []
     for p in sorted(IMAGES_DIR.iterdir()):
@@ -258,11 +262,22 @@ def list_images():
                 "size": p.stat().st_size,
             }
             if item["labeled"]:
+                # 保存のたびに全ラベル JSON を読み直さないよう mtime でキャッシュ
                 try:
-                    with open(sidecar, encoding="utf-8") as f:
-                        item["source"] = json.load(f).get("source", "manual")
-                except Exception:
-                    item["source"] = "manual"
+                    mtime = sidecar.stat().st_mtime
+                except OSError:
+                    mtime = None
+                cached = _source_cache.get(p.name)
+                if cached and cached[0] == mtime:
+                    item["source"] = cached[1]
+                else:
+                    try:
+                        with open(sidecar, encoding="utf-8") as f:
+                            item["source"] = json.load(f).get(
+                                "source", "manual")
+                    except Exception:
+                        item["source"] = "manual"
+                    _source_cache[p.name] = (mtime, item["source"])
             items.append(item)
     return items
 
@@ -352,6 +367,21 @@ def _queue_tier(prediction):
     return 2, "整合性OK"
 
 
+def _queue_tier_cached(name):
+    p = prediction_path(name)
+    try:
+        stat = p.stat()
+        key = (stat.st_mtime, stat.st_size)
+    except OSError:
+        key = None
+    cached = _tier_cache.get(name)
+    if cached and cached[0] == key:
+        return cached[1], cached[2]
+    tier, reason = _queue_tier(load_prediction(name))
+    _tier_cache[name] = (key, tier, reason)
+    return tier, reason
+
+
 @app.route("/api/queue")
 def api_queue():
     """未ラベルの優先キュー。申告済み・他人の担当中・スキップ済みは除く。"""
@@ -385,7 +415,7 @@ def api_queue():
         claim = claims.get(name)
         if claim and claim["user_id"] != uid:
             continue
-        tier, reason = _queue_tier(load_prediction(name))
+        tier, reason = _queue_tier_cached(name)
         tiers[tier].append({
             "name": name, "tier": tier, "reason": reason,
             "has_prediction": item["has_prediction"],
@@ -1214,9 +1244,13 @@ function setProgress(labeled, total, extra = '') {
   document.getElementById('progress').textContent =
     `進捗: ${labeled} / ${total} 件 入力済み（${pct.toFixed(1)}%）${extra}`;
 }
-async function refresh() {
-  loadRanking();
-  loadNotResult();
+async function refresh(opts = {}) {
+  // light: 保存直後の切り替え用。ランキング・申告・対象外・精度評価は
+  // 重いので通常更新（初期表示と60秒ごとの自動更新）だけに回す
+  if (!opts.light) {
+    loadRanking();
+    loadNotResult();
+  }
   if (myRole !== 'owner') {
     // member は優先キュー中心。オーナー専用一覧・評価は出さない
     const data = await (await api('/api/queue?limit=100')).json();
@@ -1256,6 +1290,7 @@ async function refresh() {
   document.getElementById('done').innerHTML = mk(doneItems);
   document.querySelectorAll('#pending .thumb, #done .thumb').forEach(
     el => el.onclick = () => select(el.dataset.name));
+  if (opts.light) return data;
   const disc = await (await api('/api/discarded')).json();
   document.getElementById('discarded').innerHTML = disc.images.slice(-20).reverse().map(i => `
     <div class="thumb">
@@ -1289,7 +1324,7 @@ function addPlayerRow(values = {}) {
 function renumber() {
   document.querySelectorAll('#players tbody tr').forEach((tr, i) => tr.cells[0].textContent = 'P' + (i+1));
 }
-async function select(name) {
+async function select(name, opts = {}) {
   current = name;
   // 担当ロック（他の人が作業中なら知らせる。表示自体は止めない）
   try {
@@ -1335,7 +1370,7 @@ async function select(name) {
       addPlayerRow();
     }
   }
-  await refresh();
+  if (!opts.skipRefresh) await refresh({ light: true });
 }
 setInterval(() => { refresh().catch(() => {}); }, 60000);
 document.getElementById('editor').addEventListener('input', () => {
@@ -1378,18 +1413,18 @@ async function submit(source) {
   else if (j.discord_edit && j.discord_edit.startsWith('ok')) msg += '（Discord のメッセージは更新したけど注意あり: ' + j.discord_edit + '）';
   else if (j.discord_edit) msg += '（Discord のメッセージは更新できてないよ: ' + j.discord_edit + '）';
   document.getElementById('msg').textContent = msg;
-  const data = await refresh();
+  const data = await refresh({ light: true });
   const next = myRole !== 'owner'
     ? queueItems.find(i => i.name !== current)
     : data.images.find(i => !i.labeled);
-  if (next) select(next.name);
+  if (next) select(next.name, { skipRefresh: true });
 }
 async function goNext() {
-  const data = await refresh();
+  const data = await refresh({ light: true });
   const next = myRole !== 'owner'
     ? queueItems.find(i => i.name !== current)
     : (data.images || []).find(i => !i.labeled && i.name !== current);
-  if (next) select(next.name);
+  if (next) select(next.name, { skipRefresh: true });
 }
 document.getElementById('skip').onclick = async () => {
   if (!current) return;
