@@ -438,15 +438,31 @@ def api_queue():
         _purge_claims_locked(now)
         claims = dict(_claims)
         skipped = set(_skipped.get(uid, {}))
+    # 入力済み画像と同一ハッシュの重複（別チャンネル投稿等）は
+    # 未入力として出さない
+    hash_cache = {}
+    try:
+        with open(IMAGES_DIR / ".hash-cache.json", encoding="utf-8") as f:
+            hash_cache = json.load(f)
+    except Exception:
+        hash_cache = {}
+    name_hash = {n: e.get("hash") for n, e in hash_cache.items()
+                 if isinstance(e, dict)}
     tiers = {0: [], 1: [], 2: []}
     total_unlabeled = 0
     total_images = 0
     total_labeled = 0
-    for item in _cached_list_images():
+    labeled_hashes = set()
+    items_all = _cached_list_images()
+    for item in items_all:
+        if item["labeled"] and name_hash.get(item["name"]):
+            labeled_hashes.add(name_hash[item["name"]])
+    for item in items_all:
         total_images += 1
         if item["labeled"]:
             total_labeled += 1
-        if item["labeled"]:
+            continue
+        if name_hash.get(item["name"]) in labeled_hashes:
             continue
         total_unlabeled += 1
         name = item["name"]
@@ -2060,7 +2076,8 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     if limit is None:
         limit = int(os.environ.get("LABELING_AUTO_PROMOTE_LIMIT", "200"))
     candidates, _stats = promote_backfill.collect_candidates(
-        sources, dest, {0, 1, 2}, 0, limit=limit)
+        sources, dest, {0, 1, 2}, 0, limit=limit,
+        exclude_dirs=[str(DISCARDED_DIR)])
     selected = promote_backfill.promote(candidates, dest, limit, True)
     if selected:
         _invalidate_list_cache()
