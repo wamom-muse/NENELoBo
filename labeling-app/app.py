@@ -354,7 +354,20 @@ def _invalidate_list_cache():
 def api_images():
     items = _cached_list_images()
     labeled = sum(1 for i in items if i["labeled"])
-    return jsonify({"total": len(items), "labeled": labeled, "images": items})
+    a = actor()
+    uid = str(a.get("id") or "")
+    now = time.monotonic()
+    with _state_lock:
+        _purge_claims_locked(now)
+        claims = dict(_claims)
+    out = []
+    for i in items:
+        claim = claims.get(i["name"])
+        if claim:
+            i = {**i, "claimed_by": claim.get("username") or "",
+                 "claimed_by_me": claim["user_id"] == uid}
+        out.append(i)
+    return jsonify({"total": len(items), "labeled": labeled, "images": out})
 
 
 @app.route("/api/me")
@@ -488,7 +501,7 @@ def api_claim(name):
     with _state_lock:
         _purge_claims_locked(now)
         claim = _claims.get(name)
-        if claim and claim["user_id"] != uid and a.get("role") != "owner":
+        if claim and claim["user_id"] != uid:
             return jsonify({
                 "error": "他の人が作業中です",
                 "claimed_by": claim.get("username") or "",
@@ -1676,6 +1689,11 @@ async function select(name, opts = {}) {
   if (!opts.skipRefresh) await refresh({ light: true });
 }
 setInterval(() => { refresh().catch(() => {}); }, 60000);
+// 担当ロックは編集中に定期更新する（15分で切れて他人に回らないように）
+setInterval(() => {
+  if (current) api('/api/claims/' + encodeURIComponent(current),
+    { method: 'POST' }).catch(() => {});
+}, 5 * 60 * 1000);
 document.getElementById('editor').addEventListener('input', () => {
   if (prefilled) document.getElementById('confirm').disabled = true;
 });
@@ -1740,7 +1758,8 @@ async function goNext() {
   const data = await refresh({ light: true });
   const pool = myRole !== 'owner'
     ? queueItems.filter(i => i.name !== current)
-    : (data.images || []).filter(i => !i.labeled && i.name !== current);
+    : (data.images || []).filter(i => !i.labeled && i.name !== current
+        && !(i.claimed_by && !i.claimed_by_me));
   // 中サイズ生成済み（キャッシュあり）を優先して待ち時間を減らす
   const next = pool.find(i => i.cached) || pool[0];
   if (next) await select(next.name, { skipRefresh: true });
