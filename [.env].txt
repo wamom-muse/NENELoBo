@@ -185,6 +185,9 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # OCR_QUEUE_WAIT_SECONDS=110
 
 # --- 公開API認証・制限（python-result-calc、docs/api.md） ---
+# OCR_CACHE_EPOCH は画像ハッシュキャッシュの世代。OCR ロジックを
+# 改善したら値を上げると古い予測キャッシュが無効化される（既定 1）
+# OCR_CACHE_EPOCH=1
 # OCR_API_KEY は運用者キー。設定すると /ocr と /render-card に
 # X-API-Key が必須になる。bot / bot-mini / labeling-app は同じ .env を
 # 読んで自動でヘッダーを付ける。
