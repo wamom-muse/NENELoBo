@@ -73,8 +73,9 @@ class PromoteBackfillTest(unittest.TestCase):
 
         candidates, stats = pb.collect_candidates(
             [self.src1, self.src2], self.dest, {0, 1}, 0)
+        # 重複は新しい方を残す
         self.assertEqual([c["name"] for c in candidates],
-                         ["2026-12-01T00-00-00-a.webp"])
+                         ["2026-12-02T00-00-00-b.webp"])
         self.assertEqual(stats["duplicate"], 2)
         self.assertEqual(stats["no_sidecar"], 1)
         self.assertEqual(stats["existing_name"], 1)
@@ -87,10 +88,13 @@ class PromoteBackfillTest(unittest.TestCase):
             [self.src1], self.dest, {0, 1}, 0)
         selected = pb.promote(candidates, self.dest, 2, execute=False)
         self.assertEqual(len(selected), 2)
-        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertEqual(
+            [p for p in self.dest.iterdir()
+             if not p.name.startswith(".")], [])
 
         selected = pb.promote(candidates, self.dest, 2, execute=True)
-        names = sorted(p.name for p in self.dest.iterdir())
+        names = sorted(p.name for p in self.dest.iterdir()
+                       if not p.name.startswith("."))
         self.assertEqual(len(names), 4)  # 画像2 + サイドカー2
         for item in selected:
             self.assertTrue((self.dest / item["name"]).is_file())
