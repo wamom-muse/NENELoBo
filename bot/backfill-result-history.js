@@ -14,9 +14,15 @@
  *   4. 曲名null・難易度null・整合性NGの割合を月別・アスペクト比別・
  *      形式別に集計して表示する
  *
- * 予測ファイルの有無がチェックポイントになるので、途中で止めても
- * 同じコマンドの再実行で続きから処理できる。保存先は既定で
- * /app/data/backfill（labeling-app の教師データとは分ける）。
+ * 保存形式は labeling-app の教師データと揃える。ファイル名は
+ * 投稿日時（UTC）＋メッセージID＋添付IDで、PNG はロスレスWebPに
+ * 変換して小さい場合のみWebPで保存する（JPEG/WebPはそのまま。
+ * bot 本体の教師データ保存と同じ方式）。予測は画像の隣に
+ * <画像名>.ocr.json として置くので、選んだ分をそのまま
+ * labeling/images へ移せば教師データとしてラベリングできる。
+ * 予測サイドカーの有無がチェックポイントになるので、途中で
+ * 止めても同じコマンドの再実行で続きから処理できる。保存先は
+ * 既定で /app/data/backfill（labeling-app の教師データとは分ける）。
  *
  * 使い方（bot コンテナ内）:
  *   node backfill-result-history.js [--channel <id>] [--since YYYY-MM-DD|all]
@@ -41,6 +47,53 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function entryKey(entry) {
   return `${entry.messageId}-${entry.attachmentId}`;
+}
+
+/**
+ * 保存ファイル名の基底部分。投稿日時（UTC、bot 本体の命名と同じ
+ * ISO 形式）＋メッセージID＋添付IDで、時系列に並び一意になる。
+ */
+export function imageBaseName(entry) {
+  const ts = new Date(entry.timestamp).toISOString().replace(/[:.]/g, '-');
+  return `${ts}-${entry.messageId}-${entry.attachmentId}`;
+}
+
+export function mimeForExtension(ext) {
+  return {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    bmp: 'image/bmp',
+  }[ext] ?? 'image/png';
+}
+
+/**
+ * 保存用に変換する。bot 本体の教師データ保存と同じ方式で、PNG は
+ * ロスレスWebPに変換して小さい場合のみWebPにし、JPEG/WebP等は
+ * そのまま返す（ピクセルは変えないのでリプレイ計測の忠実度は
+ * 落ちない）。sharp は注入可能（テスト用）。
+ */
+export async function convertForSave(buffer, entry, sharpFn) {
+  const originalExt = extensionFor(entry);
+  if (originalExt !== 'png' || !sharpFn) {
+    return { data: buffer, ext: originalExt, converted: false };
+  }
+  try {
+    const meta = await sharpFn(buffer).metadata();
+    if (meta.format !== 'png' || meta.pages > 1) {
+      return { data: buffer, ext: originalExt, converted: false };
+    }
+    const webp = await sharpFn(buffer)
+      .webp({ lossless: true, effort: 6 })
+      .toBuffer();
+    if (webp.length < buffer.length) {
+      return { data: webp, ext: 'webp', converted: true };
+    }
+  } catch {
+    // 変換に失敗したら元画像のまま保存する
+  }
+  return { data: buffer, ext: originalExt, converted: false };
 }
 
 export function extensionFor(entry) {
@@ -380,13 +433,34 @@ async function loadManifest(outDir) {
   }
 }
 
-async function loadPredictions(outDir, entries) {
+async function listSavedImages(imagesDir) {
+  // 基底名 -> ファイル名。拡張子は変換結果で変わるため前方一致で引く
+  const saved = new Map();
+  try {
+    for (const name of await fs.readdir(imagesDir)) {
+      if (name.endsWith('.ocr.json') || name.endsWith('.json')) continue;
+      const base = name.replace(/\.[^.]+$/, '');
+      saved.set(base, name);
+    }
+  } catch {
+    // ディレクトリが無い場合は空
+  }
+  return saved;
+}
+
+async function loadPredictions(imagesDir, entries) {
+  const saved = await listSavedImages(imagesDir);
   const predictions = new Map();
   for (const entry of entries) {
-    const file = path.join(outDir, 'predictions', `${entryKey(entry)}.json`);
+    const imageName = saved.get(imageBaseName(entry));
+    if (!imageName) continue;
     try {
-      const record = JSON.parse(await fs.readFile(file, 'utf8'));
-      if (record.prediction) predictions.set(entryKey(entry), record.prediction);
+      const record = JSON.parse(
+        await fs.readFile(path.join(imagesDir, `${imageName}.ocr.json`), 'utf8'),
+      );
+      if (Array.isArray(record.results)) {
+        predictions.set(entryKey(entry), record);
+      }
     } catch {
       // 未処理
     }
@@ -399,7 +473,7 @@ const USAGE = `使い方: node backfill-result-history.js [--channel <id>] [--si
   [--collect-only|--download-only|--ocr-only|--report-only]
   [--order newest|oldest] [--refresh-manifest] [--delay-ms N] [--json]
 過去のリザルト画像を取得して低優先度OCRを回し、失敗割合を集計する。
-予測ファイルの有無がチェックポイントで、再実行で続きから処理できる。`;
+予測サイドカーの有無がチェックポイントで、再実行で続きから処理できる。`;
 
 async function main() {
   if (process.argv.includes('--help') || process.argv.includes('-h')) {
@@ -408,9 +482,7 @@ async function main() {
   }
   const args = parseBackfillArgs(process.argv.slice(2));
   const imagesDir = path.join(args.outDir, 'images');
-  const predictionsDir = path.join(args.outDir, 'predictions');
   await fs.mkdir(imagesDir, { recursive: true });
-  await fs.mkdir(predictionsDir, { recursive: true });
 
   const needsDiscord = args.mode === 'all' || args.mode === 'collect'
     || args.mode === 'download';
@@ -497,21 +569,20 @@ async function main() {
     if (args.mode === 'collect') return;
 
     const entries = manifest.entries;
-    const imagePathFor = (entry) => path.join(
-      imagesDir, `${entryKey(entry)}.${extensionFor(entry)}`,
-    );
-    const predictionPathFor = (entry) => path.join(
-      predictionsDir, `${entryKey(entry)}.json`,
-    );
+    const savedImages = await listSavedImages(imagesDir);
+    const sidecarPathFor = (imageName) => path.join(imagesDir, `${imageName}.ocr.json`);
 
     // 2. ダウンロード＋OCR（未処理分だけ）
     if (args.mode !== 'report') {
+      const sharpFn = args.mode === 'ocr'
+        ? null
+        : (await import('sharp')).default;
       const pending = [];
       for (const entry of entries) {
-        const hasPrediction = await exists(predictionPathFor(entry));
+        const imageName = savedImages.get(imageBaseName(entry));
         if (args.mode === 'download') {
-          if (!(await exists(imagePathFor(entry)))) pending.push(entry);
-        } else if (!hasPrediction) {
+          if (!imageName) pending.push(entry);
+        } else if (!imageName || !(await exists(sidecarPathFor(imageName)))) {
           pending.push(entry);
         }
       }
@@ -520,10 +591,11 @@ async function main() {
       const startedAt = Date.now();
       let lastProgressAt = 0;
       const { processed, errors } = await processEntries(orderedPending, async (entry) => {
-        const imagePath = imagePathFor(entry);
+        let imageName = savedImages.get(imageBaseName(entry));
         let buffer = null;
-        if (await exists(imagePath)) {
-          buffer = await fs.readFile(imagePath);
+        let originalSha256 = null;
+        if (imageName) {
+          buffer = await fs.readFile(path.join(imagesDir, imageName));
         } else {
           if (args.mode === 'ocr') {
             throw new Error('画像が未ダウンロードです（通常実行で取得してください）');
@@ -535,22 +607,47 @@ async function main() {
             if (!attachment) throw new Error('添付が見つかりません（削除済み？）');
             url = attachment.url;
           }
-          buffer = await downloadImage(url);
-          await writeFileAtomic(imagePath, buffer);
+          const original = await downloadImage(url);
+          originalSha256 = createHash('sha256').update(original).digest('hex');
+          const converted = await convertForSave(original, entry, sharpFn);
+          imageName = `${imageBaseName(entry)}.${converted.ext}`;
+          await writeFileAtomic(path.join(imagesDir, imageName), converted.data);
+          savedImages.set(imageBaseName(entry), imageName);
+          // OCR は元の画像に対して行う（bot 本体と同じ）
+          buffer = original;
         }
         if (args.mode === 'download') return;
-        const prediction = await ocrImage(buffer, entry, {
+        const savedExt = imageName.split('.').pop();
+        const prediction = await ocrImage(buffer, {
+          ...entry,
+          contentType: originalSha256
+            ? entry.contentType
+            : mimeForExtension(savedExt),
+        }, {
           url: config.OCR_API_URL,
           apiKey: config.OCR_API_KEY,
         });
+        // labeling-app の予測サイドカー形式（recognized_at + 予測本体）。
+        // 由来情報は backfill フィールドに寄せ、選んだ分をそのまま
+        // labeling/images へ移して教師データにできるようにする
         const record = {
-          entry,
-          sha256: createHash('sha256').update(buffer).digest('hex'),
-          recognizedAt: new Date().toISOString(),
-          prediction,
+          recognized_at: new Date().toISOString(),
+          ...prediction,
+          backfill: {
+            channelId: manifest.channelId,
+            messageId: entry.messageId,
+            attachmentId: entry.attachmentId,
+            authorId: entry.authorId,
+            postedAt: new Date(entry.timestamp).toISOString(),
+            originalContentType: entry.contentType,
+            sha256Original: originalSha256,
+            sha256Saved: createHash('sha256')
+              .update(await fs.readFile(path.join(imagesDir, imageName)))
+              .digest('hex'),
+          },
         };
         await writeFileAtomic(
-          predictionPathFor(entry), JSON.stringify(record, null, 2),
+          sidecarPathFor(imageName), JSON.stringify(record, null, 2),
         );
       }, {
         concurrency: args.concurrency,
@@ -574,7 +671,7 @@ async function main() {
     }
 
     // 3. 集計レポート
-    const predictions = await loadPredictions(args.outDir, entries);
+    const predictions = await loadPredictions(imagesDir, entries);
     const summary = summarizePredictions(entries, predictions);
     const meta = { channelId: manifest.channelId, channelName: manifest.channelName };
     console.log(args.json
