@@ -1273,5 +1273,151 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertEqual(payload["image_name"], "b.png")
         self.assertEqual(payload["song_title"], "曲B改")
 
+
+class LabelingProxyTest(unittest.TestCase):
+    """コミュニティ・ラベリング中継（ロール確認・CSRF・署名）のテスト。"""
+
+    ROLE_ID = "1173971997798187018"
+    OWNER = "999999999999999999"
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        for name in ("images", "discarded", "card-states", "assets"):
+            (root / name).mkdir(parents=True)
+        (root / "assets" / "musics.json").write_text("[]", encoding="utf-8")
+        (root / "assets" / "musicDifficulties.json").write_text(
+            "[]", encoding="utf-8")
+
+        self.labeling_calls = []
+        calls = self.labeling_calls
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _handle(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                calls.append({
+                    "method": self.command, "path": self.path,
+                    "headers": dict(self.headers), "body": body,
+                })
+                payload = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = _handle
+            do_POST = _handle
+            do_DELETE = _handle
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        port = self.server.server_address[1]
+
+        self.member_roles = {}  # user_id -> roles list / None
+        self.member_calls = []
+
+        def fake_fetch_guild_member(guild_id, user_id, bot_tokens):
+            self.member_calls.append((guild_id, user_id))
+            roles = self.member_roles.get(user_id)
+            if roles is None:
+                return None
+            return {"roles": roles}
+
+        self.app = create_app({
+            "images_dir": root / "images",
+            "discarded_dir": root / "discarded",
+            "card_state_dir": root / "card-states",
+            "assets_dir": root / "assets",
+            "db_path": root / "dashboard" / "db.sqlite3",
+            "api_keys_path": root / "api-keys.json",
+            "labeling_app_url": f"http://127.0.0.1:{port}",
+            "labeling_owner_id": self.OWNER,
+            "fetch_guild_member": fake_fetch_guild_member,
+            "dev_login": True,
+            "internal_secret": "test-internal-secret",
+            "cipher": TokenCipher(Fernet.generate_key().decode()),
+            "sekai_post": lambda *a: None,
+            "fetch_message_author": lambda *a: None,
+            "bot_tokens": ["dummy"],
+        })
+        self.app.config["TESTING"] = True
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.tmp.cleanup()
+
+    def login(self, user_id):
+        self.client.get(f"/dev-login?user_id={user_id}")
+
+    def test_member_with_role_can_proxy_and_signs_headers(self):
+        self.member_roles[USER] = [self.ROLE_ID]
+        self.login(USER)
+        resp = self.client.get("/labeling/api/queue")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(self.labeling_calls), 1)
+        call = self.labeling_calls[0]
+        self.assertEqual(call["path"], "/api/queue")
+        self.assertEqual(call["headers"].get("X-Labeling-Role"), "member")
+        self.assertEqual(call["headers"].get("X-Labeling-User-Id"), USER)
+        self.assertTrue(call["headers"].get("X-Labeling-Signature"))
+        # ロール確認はセッションキャッシュされ、2回目は API を叩かない
+        self.client.get("/labeling/api/queue")
+        self.assertEqual(len(self.member_calls), 1)
+
+    def test_without_role_forbidden_fail_closed(self):
+        self.member_roles[USER] = ["123456789012345678"]  # 別ロールのみ
+        self.login(USER)
+        self.assertEqual(
+            self.client.get("/labeling/api/queue").status_code, 403)
+        self.assertEqual(self.client.get("/labeling/").status_code, 403)
+        self.assertEqual(len(self.labeling_calls), 0)
+
+    def test_not_member_and_api_failure_forbidden(self):
+        self.login(USER)  # member_roles 未設定 = None（取得失敗相当）
+        self.assertEqual(
+            self.client.get("/labeling/api/queue").status_code, 403)
+        self.assertEqual(len(self.labeling_calls), 0)
+
+    def test_owner_bypasses_role_check(self):
+        self.login(self.OWNER)
+        resp = self.client.get("/labeling/api/images")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(self.member_calls), 0)
+        self.assertEqual(
+            self.labeling_calls[0]["headers"].get("X-Labeling-Role"),
+            "owner")
+
+    def test_write_requires_csrf(self):
+        self.member_roles[USER] = [self.ROLE_ID]
+        self.login(USER)
+        # CSRF なしの書き込みは中継前に 400
+        resp = self.client.post("/labeling/api/labels/a.png", json={})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(len(self.labeling_calls), 0)
+        # csrf-token を取って付けると通る
+        token = self.client.get(
+            "/labeling/csrf-token").get_json()["csrf_token"]
+        resp = self.client.post(
+            "/labeling/api/labels/a.png", json={"song_title": "Calc."},
+            headers={"X-CSRF-Token": token})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(self.labeling_calls), 1)
+
+    def test_login_required(self):
+        self.assertEqual(
+            self.client.get("/labeling/api/queue").status_code, 401)
+
+
 if __name__ == "__main__":
     unittest.main()
