@@ -39,7 +39,21 @@ GHCR にはコミット sha タグのイメージも残っている。戻した�
 
 ## 注意
 
-- labeling-app（:53750）は認証なし。LAN の外へ公開しないこと。
+- labeling-app（:53750）は直接公開しない。compose では 127.0.0.1
+  バインド＋ `LABELING_REQUIRE_AUTH=1`（dashboard の署名付きヘッダー
+  必須）にしてあり、公開経路は dashboard 配下の `/labeling/` 中継のみ。
+  鯖民ロール保持者は優先キューのラベル入力と「リザルトでない」申告
+  （取り消し可）ができ、ラベル削除・対象外移動・エクスポート・
+  精度評価はオーナー（.env の `LABELING_OWNER_ID`）のみ。
+  ロール確認は Bot トークンでギルドメンバーを引き、結果を
+  セッションに約10分キャッシュする（剥奪の反映は最大その分遅れる）。
+  Discord 同期は既存メッセージの編集のみで、新規投稿はしない。
+  変更履歴は `data/labeling/audit.jsonl`、申告は
+  `data/labeling/not-result.json` に残る。貢献件数は level 機能の
+  定期ランキング発表（日間/週間/月間/年間）に「🏷️ ラベリング部門」
+  として載る（前回発表時刻からの期間、ユーザー×画像のユニーク件数、
+  オーナー除外。前回発表時刻は level データディレクトリの
+  `labeling-ranking-state.json` に保持）。
 - dashboard（:53751）は Discord ログイン必須の公開用サービス。
   compose では既定で localhost バインドのみにしてあり、公開は Cloudflare
   Tunnel 経由だけにする。cloudflared がコンテナで動く環境では Tunnel
