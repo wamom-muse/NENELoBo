@@ -9,6 +9,7 @@ import {
   ocrImage,
   parseBackfillArgs,
   processEntries,
+  sortEntries,
   summarizePredictions,
 } from './backfill-result-history.js';
 
@@ -204,4 +205,21 @@ test('parseBackfillArgs はモードと上限を解釈する', () => {
   assert.equal(parseBackfillArgs(['--since', 'all'], now).sinceMs, null);
   assert.throws(() => parseBackfillArgs(['--limit', '0'], now));
   assert.throws(() => parseBackfillArgs(['--unknown'], now));
+});
+
+test('sortEntries は新しい順・古い順に並び替える', () => {
+  const entries = entriesFromRecords([
+    record({ id: 'm1', timestamp: Date.UTC(2026, 10, 1) }),
+    record({ id: 'm2', timestamp: Date.UTC(2026, 11, 1) }),
+    record({ id: 'm3', timestamp: Date.UTC(2026, 9, 1) }),
+  ]);
+  assert.deepEqual(
+    sortEntries(entries).map((e) => e.messageId), ['m2', 'm1', 'm3'],
+  );
+  assert.deepEqual(
+    sortEntries(entries, 'oldest').map((e) => e.messageId), ['m3', 'm1', 'm2'],
+  );
+  assert.equal(parseBackfillArgs(['--order', 'oldest']).order, 'oldest');
+  assert.equal(parseBackfillArgs([]).order, 'newest');
+  assert.throws(() => parseBackfillArgs(['--order', 'random']));
 });
