@@ -152,6 +152,17 @@ def create_app(config=None):
         "api_key_reveal_ttl_seconds": 120,
         "labeling_app_url": os.environ.get(
             "LABELING_APP_URL", "http://labeling-app:53750"),
+        # コミュニティ・ラベリング公開（/labeling/ 中継）の設定。
+        # ギルド/ロールは Top of the SEKAI の鯖民ロールが既定。
+        # オーナーは LABELING_OWNER_ID（本人の Discord ユーザーID）を
+        # 設定するとロール確認を迂回して管理者になる
+        "labeling_guild_id": os.environ.get(
+            "LABELING_GUILD_ID", "1069095722781253702"),
+        "labeling_role_id": os.environ.get(
+            "LABELING_ROLE_ID", "1173971997798187018"),
+        "labeling_owner_id": os.environ.get("LABELING_OWNER_ID", ""),
+        "labeling_role_cache_ttl": 600,
+        "fetch_guild_member": discord_api.fetch_guild_member,
         "public_url": os.environ.get(
             "DASHBOARD_PUBLIC_URL", "https://nenelobo.wamom.f5.si").rstrip("/"),
         "discord_client_id": os.environ.get("DASHBOARD_DISCORD_CLIENT_ID")
@@ -397,13 +408,48 @@ def create_app(config=None):
         guild = entry.get("guild_id") or "@me"
         return f"https://discord.com/channels/{guild}/{channel_id}/{message_id}"
 
+    # ---- labeling-app への署名付きヘッダー ----
+    def labeling_headers(method, path, user, role):
+        """labeling-app が検証する署名付きユーザー情報ヘッダーを作る。
+
+        内部シークレットが無い場合は空（labeling 側が
+        LABELING_REQUIRE_AUTH=1 なら 401 になる）。
+        """
+        secret = cfg.get("internal_secret")
+        if not secret:
+            return {}
+        ts = int(time.time())
+        user_id = str((user or {}).get("id") or "")
+        username = (user or {}).get("username") or ""
+        payload = "\n".join([
+            str(ts), method.upper(), path, user_id,
+            urllib.parse.quote(username, safe=""), role,
+        ])
+        signature = hmac.new(
+            secret.encode("utf-8"), payload.encode("utf-8"),
+            hashlib.sha256).hexdigest()
+        return {
+            "X-Labeling-User-Id": user_id,
+            "X-Labeling-Username": urllib.parse.quote(username, safe=""),
+            "X-Labeling-Role": role,
+            "X-Labeling-Timestamp": str(ts),
+            "X-Labeling-Signature": signature,
+        }
+
     # ---- ラベル反映 ----
-    def _labeling_post(path, payload):
-        """labeling-app API を叩き、(HTTPステータス, JSON or None) を返す。"""
+    def _labeling_post(path, payload, user=None):
+        """labeling-app API を叩き、(HTTPステータス, JSON or None) を返す。
+
+        internal 署名を付ける（labeling 側の認証必須化に対応）。
+        user は監査・labeled_by 用に実行ユーザーを渡す。
+        """
         req = urllib.request.Request(
             f"{cfg['labeling_app_url']}{path}",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                **labeling_headers("POST", path, user, "internal"),
+            },
             method="POST",
         )
         try:
@@ -419,7 +465,7 @@ def create_app(config=None):
             except Exception:
                 return e.code, None
 
-    def sync_card_state(entry, song_title, label_players):
+    def sync_card_state(entry, song_title, label_players, user=None):
         """card-state 経由で Discord カードを更新する。状態文字列を返す。
 
         画像・予測が無いエントリや、ラベル経由の同期が skipped だった
@@ -436,7 +482,9 @@ def create_app(config=None):
                     "players": label_players,
                     "image_name": entry.get("image_name"),
                     "medley_index": entry.get("medley_index"),
-                })
+                    "user_id": (user or {}).get("id"),
+                    "username": (user or {}).get("username"),
+                }, user=user)
         except Exception as e:
             app.logger.warning("card-state 同期に失敗: %s", e)
             return f"failed: labeling-app に接続できません（{e}）"
@@ -444,7 +492,7 @@ def create_app(config=None):
             return body["discord_edit"]
         return "failed: labeling-app の応答が読めません"
 
-    def write_label(entry, song_title, players, source):
+    def write_label(entry, song_title, players, source, user=None):
         """修正内容をラベルJSONへ反映し、Discord 表示も更新する。
 
         labeling-app API 経由を優先し、その discord_edit 結果を見る。
@@ -469,7 +517,7 @@ def create_app(config=None):
                         "song_title": song_title,
                         "players": label_players,
                         "source": source,
-                    })
+                    }, user=user)
                 if status == 200 and isinstance(body, dict):
                     sync_status = body.get("discord_edit") or "ok"
                 elif status == 404:
@@ -485,7 +533,7 @@ def create_app(config=None):
         if sync_status is None or sync_status.startswith(
                 ("skipped", "failed")):
             # ラベル経由で更新できなかった分を card-state 経由で試す
-            card_status = sync_card_state(entry, song_title, label_players)
+            card_status = sync_card_state(entry, song_title, label_players, user=user)
             if card_status == "ok":
                 sync_status = "ok"
             elif card_status and sync_status is None:
@@ -507,6 +555,11 @@ def create_app(config=None):
                 "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
                 "source": source,
             }
+            if user and user.get("id"):
+                label["labeled_by"] = {
+                    "id": str(user["id"]),
+                    "username": user.get("username") or "",
+                }
             prediction_path = cfg["images_dir"] / (image_name + ".ocr.json")
             try:
                 with open(prediction_path, encoding="utf-8") as f:
@@ -532,16 +585,19 @@ def create_app(config=None):
             flash(f"{saved_message}ただしDiscordの表示は更新できて"
                   f"いません: {sync_status}", "error")
 
-    def discard_image(entry):
+    def discard_image(entry, user=None):
         image_name = entry.get("image_name")
         if not image_name:
             return
         if cfg["labeling_app_url"]:
             try:
+                discard_path = (
+                    f"/api/discard/{urllib.parse.quote(image_name)}")
                 req = urllib.request.Request(
-                    f"{cfg['labeling_app_url']}/api/discard/"
-                    f"{urllib.parse.quote(image_name)}",
-                    data=b"", method="POST")
+                    f"{cfg['labeling_app_url']}{discard_path}",
+                    data=b"", method="POST",
+                    headers=labeling_headers(
+                        "POST", discard_path, user, "internal"))
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     if resp.status == 200:
                         return
@@ -622,6 +678,115 @@ def create_app(config=None):
             flash("そのAPIキーは見つかりませんでした。", "error")
         return redirect(url_for("index"))
 
+    # ---- コミュニティ・ラベリング（/labeling/ 中継） ----
+    def labeling_role(user):
+        """'owner' / 'member' / None を返す。API障害時は fail-closed。
+
+        ロール確認結果はセッションに TTL キャッシュする
+        （ロールを剥がされた場合は最大 TTL 分だけ遅れて失効）。
+        """
+        owner_id = str(cfg.get("labeling_owner_id") or "")
+        if owner_id and str(user["id"]) == owner_id:
+            return "owner"
+        cached = session.get("labeling_role")
+        now = time.time()
+        if isinstance(cached, dict) and cached.get("user_id") == str(user["id"]) \
+                and now - float(cached.get("checked_at") or 0) \
+                < cfg["labeling_role_cache_ttl"]:
+            return cached.get("role")
+        role = None
+        try:
+            member = cfg["fetch_guild_member"](
+                cfg["labeling_guild_id"], str(user["id"]),
+                cfg["bot_tokens"])
+        except Exception as e:
+            app.logger.warning("ギルドメンバー確認に失敗: %s", e)
+            member = None
+        if isinstance(member, dict):
+            roles = [str(r) for r in (member.get("roles") or [])]
+            if str(cfg["labeling_role_id"]) in roles:
+                role = "member"
+        session["labeling_role"] = {
+            "user_id": str(user["id"]), "role": role, "checked_at": now}
+        return role
+
+    @app.route("/labeling")
+    def labeling_redirect():
+        return redirect("/labeling/", code=302)
+
+    @app.route("/labeling/csrf-token")
+    def labeling_csrf_token():
+        user = current_user()
+        if not user:
+            return {"error": "login_required"}, 401
+        if labeling_role(user) is None:
+            return {"error": "forbidden"}, 403
+        return {"csrf_token": csrf_token()}
+
+    @app.route("/labeling/", defaults={"path": ""},
+               methods=["GET", "POST", "DELETE", "PUT", "PATCH"])
+    @app.route("/labeling/<path:path>",
+               methods=["GET", "POST", "DELETE", "PUT", "PATCH"])
+    def labeling_proxy(path):
+        """labeling-app への中継。ログイン＋鯖民ロール（またはオーナー）必須。
+
+        権限の最終判定は labeling-app 側（署名ヘッダーの role）でも行う。
+        書き込み系はセッション CSRF トークン（X-CSRF-Token）必須。
+        """
+        user = current_user()
+        is_api = path.startswith("api/")
+        if not user:
+            if is_api:
+                return {"error": "login_required"}, 401
+            return redirect(url_for("login"))
+        role = labeling_role(user)
+        if role is None:
+            if is_api:
+                return {"error": "forbidden"}, 403
+            return (
+                "<!DOCTYPE html><html lang=\"ja\"><meta charset=\"utf-8\">"
+                "<title>教師データ入力</title>"
+                "<p>このページは Top of the SEKAI の鯖民ロール保持者"
+                "向けだよ。ロールが付いたらまた来てね。</p>"
+                "<p><a href=\"/\">ダッシュボードへ戻る</a></p>"), 403
+        if request.method not in ("GET", "HEAD"):
+            sent = request.headers.get("X-CSRF-Token", "")
+            if not sent or not secrets.compare_digest(
+                    sent, session.get("csrf", "")):
+                return {"error": "csrf_token_invalid"}, 400
+        if not cfg["labeling_app_url"]:
+            return {"error": "labeling_app_unavailable"}, 503
+        target_path = "/" + urllib.parse.quote(path, safe="/")
+        query = request.query_string.decode("utf-8", "replace")
+        sign_path = target_path + (("?" + query) if query else "")
+        url = cfg["labeling_app_url"].rstrip("/") + sign_path
+        headers = labeling_headers(request.method, sign_path, user, role)
+        headers["X-Forwarded-Prefix"] = "/labeling"
+        if request.content_type:
+            headers["Content-Type"] = request.content_type
+        body = request.get_data() if request.method not in ("GET", "HEAD") else None
+        req = urllib.request.Request(
+            url, data=body, headers=headers, method=request.method)
+        # リプレイ計測（オーナー）は長くかかるため余裕を持たせる
+        timeout = 900 if path.startswith("api/evaluate/replay") else 60
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+                status = resp.status
+                content_type = resp.headers.get("Content-Type")
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            status = e.code
+            content_type = e.headers.get("Content-Type") if e.headers else None
+        except Exception as e:
+            app.logger.warning("labeling-app 中継に失敗: %s", e)
+            return {"error": "labeling_app_unavailable"}, 502
+        response = app.response_class(data, status=status)
+        if content_type:
+            response.headers["Content-Type"] = content_type
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
     @app.route("/healthz")
     def healthz():
         return {"status": "ok"}
@@ -701,7 +866,7 @@ def create_app(config=None):
         sync_status = write_label(
             entry, entry["song_title"], entry["players"],
             entry.get("label_source") if entry.get("has_label")
-            else "ocr-confirmed")
+            else "ocr-confirmed", user=user)
         flash_sync_result(sync_status, "確定しました。")
         store.upsert_entry_state(key, user["id"], status="confirmed",
                                  last_error=None)
@@ -720,7 +885,7 @@ def create_app(config=None):
             flash(error, "error")
             return redirect(url_for("index"))
         sync_status = write_label(entry, parsed["song_title"],
-                                  parsed["players"], "manual")
+                                  parsed["players"], "manual", user=user)
         flash_sync_result(sync_status, "修正を保存しました。")
         store.upsert_entry_state(
             key, user["id"], status="confirmed",
@@ -736,7 +901,7 @@ def create_app(config=None):
         if locked(entry):
             flash("送信済み（記録更新）のため変更できません。", "error")
             return redirect(url_for("index"))
-        discard_image(entry)
+        discard_image(entry, user=user)
         store.upsert_entry_state(key, user["id"], status="not_result")
         flash("リザルトではないものとして一覧から外しました。")
         return redirect(url_for("index"))
@@ -804,7 +969,7 @@ def create_app(config=None):
             if entry.get("image_name") and not entry.get("has_label"):
                 sync_status = write_label(
                     entry, entry["song_title"], entry["players"],
-                    "ocr-confirmed")
+                    "ocr-confirmed", user={"id": user_id})
                 if sync_status != "ok":
                     app.logger.warning(
                         "送信確定時のDiscord同期結果: %s", sync_status)
@@ -1392,6 +1557,7 @@ INDEX_HTML = """<!DOCTYPE html>
 <header>
   <h1>NENELoBo ダッシュボード</h1>
   <span class="meta">{{ user.username }} さん</span>
+  <a href="/labeling/">教師データ入力</a>
   <span class="spacer">""" + _THEME_TOGGLE + """
   <form method="post" action="{{ url_for('logout') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
