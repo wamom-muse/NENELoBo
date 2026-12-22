@@ -265,6 +265,10 @@ def list_images():
                 "size": p.stat().st_size,
                 "cached": (MEDIUM_DIR / (p.name + ".jpg")).is_file(),
             }
+            try:
+                item["ocr_at"] = prediction_path(p.name).stat().st_mtime
+            except OSError:
+                item["ocr_at"] = None
             if item["labeled"]:
                 # 保存のたびに全ラベル JSON を読み直さないよう mtime でキャッシュ
                 try:
@@ -416,10 +420,12 @@ def _queue_tier_cached(name):
         key = None
     cached = _tier_cache.get(name)
     if cached and cached[0] == key:
-        return cached[1], cached[2]
+        return cached[1], cached[2], cached[3]
     tier, reason = _queue_tier(load_prediction(name))
-    _tier_cache[name] = (key, tier, reason)
-    return tier, reason
+    # 予測サイドカーの更新時刻 ≒ OCRした日時。キューの並びに使う
+    ocr_at = key[0] if key else None
+    _tier_cache[name] = (key, tier, reason, ocr_at)
+    return tier, reason, ocr_at
 
 
 @app.route("/api/queue")
@@ -471,19 +477,22 @@ def api_queue():
         claim = claims.get(name)
         if claim and claim["user_id"] != uid:
             continue
-        tier, reason = _queue_tier_cached(name)
+        tier, reason, ocr_at = _queue_tier_cached(name)
         tiers[tier].append({
             "name": name, "tier": tier, "reason": reason,
+            "ocr_at": ocr_at,
             "has_prediction": item["has_prediction"],
             "cached": item.get("cached", False),
             "claimed_by_me": bool(claim and claim["user_id"] == uid),
             "skipped": name in skipped,
         })
     for tier in tiers.values():
-        # 新しいリザルトから処理する（ファイル名先頭が投稿日時）。
-        # スキップ済みは後回し
-        tier.sort(key=lambda i: i["name"], reverse=True)
-        tier.sort(key=lambda i: i["skipped"])
+        # OCRしたのが古い順（新規追加分ばかり見られて
+        # キャッシュ生成が散らかるのを防ぐ）。スキップ済みは後回し
+        tier.sort(key=lambda i: (i["skipped"],
+                                 i["ocr_at"] if i["ocr_at"] is not None
+                                 else float("inf"),
+                                 i["name"]))
     # 整合性OKはサンプル検証用に少量（9件に1件）混ぜる
     priority = tiers[0] + tiers[1]
     samples = tiers[2]
