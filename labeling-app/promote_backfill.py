@@ -79,10 +79,36 @@ def collect_candidates(sources, dest, tiers, include_ok):
     existing_names = set()
     existing_hashes = set()
     if dest.is_dir():
+        # 自動昇格で毎分呼ばれるため、dest 側ハッシュは
+        # サイズ+更新時刻キーでキャッシュして再計算を避ける
+        cache_path = dest / ".hash-cache.json"
+        cache = load_json(cache_path) or {}
+        cache_dirty = False
         for p in dest.iterdir():
             if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
                 existing_names.add(p.name)
-                existing_hashes.add(sha256_file(p))
+                stat = p.stat()
+                entry = cache.get(p.name)
+                if (isinstance(entry, dict)
+                        and entry.get("size") == stat.st_size
+                        and entry.get("mtime") == stat.st_mtime):
+                    existing_hashes.add(entry["hash"])
+                else:
+                    digest = sha256_file(p)
+                    existing_hashes.add(digest)
+                    cache[p.name] = {
+                        "size": stat.st_size, "mtime": stat.st_mtime,
+                        "hash": digest,
+                    }
+                    cache_dirty = True
+        if cache_dirty:
+            try:
+                tmp = cache_path.with_name(
+                    cache_path.name + f".tmp-{os.getpid()}")
+                tmp.write_text(json.dumps(cache), encoding="utf-8")
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
 
     stats = {
         "no_sidecar": 0,      # OCR未完了
