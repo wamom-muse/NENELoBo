@@ -37,7 +37,9 @@ JST = timezone(timedelta(hours=9))
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 DISCARDED_DIR.mkdir(parents=True, exist_ok=True)
 THUMBS_DIR = DATA_DIR / "thumbs"
+MEDIUM_DIR = DATA_DIR / "medium"
 THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+MEDIUM_DIR.mkdir(parents=True, exist_ok=True)
 
 AUDIT_LOG_PATH = DATA_DIR / "audit.jsonl"
 NOT_RESULT_PATH = DATA_DIR / "not-result.json"
@@ -600,38 +602,53 @@ def serve_image(name):
 _thumb_lock = threading.Lock()
 
 
-def _thumbnail_path(name):
+def _resized_path(name, out_dir, max_dim, quality):
     src = safe_image_path(name)
     if src is None:
-        return None
-    thumb = THUMBS_DIR / (name + ".jpg")
+        discarded = _safe_path_in(DISCARDED_DIR, name)
+        if discarded is None or not discarded.is_file():
+            return None
+        src = discarded
+    out = out_dir / (name + ".jpg")
     try:
-        if thumb.is_file() and thumb.stat().st_mtime >= src.stat().st_mtime:
-            return thumb
+        if out.is_file() and out.stat().st_mtime >= src.stat().st_mtime:
+            return out
     except OSError:
         pass
     with _thumb_lock:
         try:
-            if thumb.is_file() and thumb.stat().st_mtime >= src.stat().st_mtime:
-                return thumb
+            if out.is_file() and out.stat().st_mtime >= src.stat().st_mtime:
+                return out
             from PIL import Image
             with Image.open(src) as im:
                 im = im.convert("RGB")
-                im.thumbnail((320, 320))
-                tmp = thumb.with_name(thumb.name + f".tmp-{os.getpid()}")
-                im.save(tmp, "JPEG", quality=70)
-                os.replace(tmp, thumb)
-            return thumb
+                im.thumbnail((max_dim, max_dim))
+                tmp = out.with_name(out.name + f".tmp-{os.getpid()}")
+                im.save(tmp, "JPEG", quality=quality)
+                os.replace(tmp, out)
+            return out
         except Exception:
             return src
 
 
 @app.route("/thumbs/<name>")
 def serve_thumb(name):
-    thumb = _thumbnail_path(name)
+    thumb = _resized_path(name, THUMBS_DIR, 320, 70)
     if thumb is None:
         return jsonify({"error": "not found"}), 404
     resp = send_from_directory(thumb.parent, thumb.name)
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
+
+
+@app.route("/medium/<name>")
+def serve_medium(name):
+    # 編集画面用の中サイズ。フルサイズ（ロスレスWebP等）は
+    # クリック拡大時だけ読み込む。
+    medium = _resized_path(name, MEDIUM_DIR, 1440, 82)
+    if medium is None:
+        return jsonify({"error": "not found"}), 404
+    resp = send_from_directory(medium.parent, medium.name)
     resp.headers["Cache-Control"] = "private, max-age=86400"
     return resp
 
@@ -1366,7 +1383,7 @@ async function refresh(opts = {}) {
         <span class="badge pred">${i.reason}</span></div>
       </div>`).join('') || '<div class="nm">（なし）</div>';
     document.querySelectorAll('#pending .thumb').forEach(
-      el => el.onclick = () => select(el.dataset.name));
+      el => el.onclick = () => withBusy(() => select(el.dataset.name)));
     return data;
   }
   const [data, queueData] = await Promise.all([
@@ -1393,12 +1410,12 @@ async function refresh(opts = {}) {
     `入力済み（直近 ${doneItems.length} / ${data.labeled} 件）`;
   document.getElementById('done').innerHTML = mk(doneItems);
   document.querySelectorAll('#pending .thumb, #done .thumb').forEach(
-    el => el.onclick = () => select(el.dataset.name));
+    el => el.onclick = () => withBusy(() => select(el.dataset.name)));
   if (opts.light) return data;
   const disc = await (await api('/api/discarded')).json();
   document.getElementById('discarded').innerHTML = disc.images.slice(-20).reverse().map(i => `
     <div class="thumb">
-      <img src="${BASE}discarded-images/${encodeURIComponent(i.name)}" loading="lazy">
+      <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
       <div class="meta"><div class="nm" title="${i.name}">${displayDate(i.name)}</div>
       <button class="sub" data-restore="${i.name}" type="button">戻す</button></div>
     </div>`).join('') || '<div class="nm">（なし）</div>';
@@ -1442,7 +1459,7 @@ async function select(name, opts = {}) {
   prefilled = false;
   document.getElementById('empty').style.display = 'none';
   document.getElementById('editor').style.display = 'flex';
-  document.getElementById('view').src = BASE + 'images/' + encodeURIComponent(name);
+  document.getElementById('view').src = BASE + 'medium/' + encodeURIComponent(name);
   document.getElementById('fname').textContent = name;
   document.getElementById('msg').textContent = '';
   const confirmBtn = document.getElementById('confirm');
@@ -1484,7 +1501,7 @@ document.getElementById('addPlayer').onclick = () => addPlayerRow();
 // 画像クリックで全画面拡大（細部確認用）、もう一度クリックで戻る
 const overlay = document.getElementById('overlay');
 document.getElementById('view').onclick = () => {
-  document.getElementById('overlayImg').src = document.getElementById('view').src;
+  document.getElementById('overlayImg').src = BASE + 'images/' + encodeURIComponent(current);
   overlay.style.display = 'flex';
 };
 overlay.onclick = () => { overlay.style.display = 'none'; };
