@@ -169,6 +169,7 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 | `name_image_base64` | string | マルチのみ。名前領域の切り抜き PNG（base64）。目視確認用 |
 | `disconnected` | bool | 切断プレイヤー（判定全0）のときだけ `true` |
 | `counts_corrected` | bool | 総ノーツ数制約で判定カウントを補正したときだけ `true` |
+| `custom_chart_suspected` | bool | カスタム譜面の疑いがあるときだけ `true`（その曲に無い難易度表示、または判定合計が公式総ノーツ数と不一致）。難易度表示がマスターデータに無い場合は総ノーツ数補正を無効化し、表示通りの難易度と判定数を返す |
 | `error` | string | 認識失敗行のみ。`ocr_result`（生の OCR テキスト配列）も付く |
 
 レベル（楽曲Lv）は返さない。必要な場合は曲名×難易度から
