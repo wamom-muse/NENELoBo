@@ -1201,12 +1201,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .field.grow { min-width: 0; flex-basis: 100%; }
     /* 判定数テーブルを画面幅に収める（列幅を割合で固定） */
     #players { width: 100%; table-layout: fixed; }
-    #players th { font-size: 10px; padding: 2px 1px; }
-    #players th:nth-child(1) { width: 9%; }
-    #players th:nth-child(2) { width: 21%; }
-    #players th:nth-child(n+3):nth-child(-n+7) { width: 13%; }
-    #players th:nth-child(8) { width: 5%; }
-    #players td { padding: 1px; }
+    #players th {
+      font-size: 10px; padding: 2px 0; overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #players th:nth-child(1) { width: 8%; font-size: 9px; }
+    #players th:nth-child(2) { width: 20%; }
+    #players th:nth-child(n+3):nth-child(-n+7) { width: 13.2%; }
+    #players th:nth-child(8) { width: 6%; }
+    #players td { padding: 1px; overflow: hidden; }
+    #players td button { padding: 4px 2px; width: 100%; font-size: 12px; }
+    #fname {
+      max-width: 64%; white-space: nowrap; overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #zoomHint { font-size: 10px; padding: 2px 6px; }
+    #progress { white-space: normal; font-size: 13px; }
     #players td select { min-width: 0; width: 100%; font-size: 12px; padding: 5px 0; }
     #players td input { width: 100%; min-width: 0; padding: 5px 2px; font-size: 14px; }
     button { padding: 10px 14px; }
