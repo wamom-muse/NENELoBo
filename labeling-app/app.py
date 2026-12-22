@@ -1,9 +1,16 @@
+import hashlib
+import hmac
 import json
 import os
+import threading
+import time
+import urllib.parse
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template_string, request, send_from_directory
+from flask import (
+    Flask, g, jsonify, render_template_string, request, send_from_directory,
+)
 
 from evaluation import evaluate_pairs, load_pairs, replay_pairs
 from discord_edit import sync_card_state_edit, sync_message
@@ -28,6 +35,212 @@ JST = timezone(timedelta(hours=9))
 
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 DISCARDED_DIR.mkdir(parents=True, exist_ok=True)
+
+AUDIT_LOG_PATH = DATA_DIR / "audit.jsonl"
+NOT_RESULT_PATH = DATA_DIR / "not-result.json"
+CLAIM_TTL_SECONDS = 15 * 60
+SKIP_TTL_SECONDS = 60 * 60
+# dashboard/app.py の INTERNAL_SECRET_LABEL と共通
+INTERNAL_SECRET_LABEL = b"nenelobo-dashboard-internal-v1"
+
+_state_lock = threading.RLock()
+_claims = {}   # image name -> {user_id, username, expires_at(monotonic)}
+_skipped = {}  # user_id -> {image name: expires_at(monotonic)}
+
+
+def _env_bool(name, default=False):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def require_auth():
+    """LABELING_REQUIRE_AUTH=1 のとき署名付きヘッダー必須にする。
+
+    本番 compose では常に 1。ローカル開発・既存テストでは未設定で
+    従来通り認証なし（オーナー扱い）になる。
+    """
+    return _env_bool("LABELING_REQUIRE_AUTH")
+
+
+def internal_secret():
+    """dashboard と共有する内部シークレット（dashboard 側と同導出）。"""
+    explicit = (os.environ.get("DASHBOARD_INTERNAL_SECRET") or "").strip()
+    if explicit:
+        return explicit
+    session_secret = (os.environ.get("DASHBOARD_SESSION_SECRET") or "").strip()
+    if not session_secret:
+        return None
+    return hmac.new(
+        session_secret.encode("utf-8"), INTERNAL_SECRET_LABEL,
+        hashlib.sha256).hexdigest()
+
+
+def signing_payload(method, path, timestamp, user_id, username, role):
+    return "\n".join([
+        str(timestamp), method.upper(), path,
+        str(user_id or ""), urllib.parse.quote(username or "", safe=""),
+        role or "",
+    ])
+
+
+def sign_headers(secret, method, path, user_id, username, role,
+                 timestamp=None):
+    """dashboard 側と共通の署名ヘッダーを作る（テストでも使う）。"""
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    signature = hmac.new(
+        secret.encode("utf-8"),
+        signing_payload(method, path, ts, user_id, username, role)
+        .encode("utf-8"),
+        hashlib.sha256).hexdigest()
+    return {
+        "X-Labeling-User-Id": str(user_id or ""),
+        "X-Labeling-Username": urllib.parse.quote(username or "", safe=""),
+        "X-Labeling-Role": role or "",
+        "X-Labeling-Timestamp": str(ts),
+        "X-Labeling-Signature": signature,
+    }
+
+
+def _actor_from_request():
+    """署名付きヘッダーを検証して actor を返す。不正なら None。"""
+    secret = internal_secret()
+    if not secret:
+        return None
+    user_id = request.headers.get("X-Labeling-User-Id", "")
+    username_quoted = request.headers.get("X-Labeling-Username", "")
+    role = request.headers.get("X-Labeling-Role", "")
+    timestamp = request.headers.get("X-Labeling-Timestamp", "")
+    signature = request.headers.get("X-Labeling-Signature", "")
+    if role not in ("owner", "member", "internal") or not signature:
+        return None
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return None
+    if abs(time.time() - ts) > 300:
+        return None
+    path = request.path
+    if request.query_string:
+        path += "?" + request.query_string.decode("utf-8", "replace")
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        signing_payload(request.method, path, ts, user_id,
+                        urllib.parse.unquote(username_quoted), role)
+        .encode("utf-8"),
+        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return None
+    return {
+        "id": user_id or None,
+        "username": urllib.parse.unquote(username_quoted),
+        "role": role,
+    }
+
+
+# 権限マトリクス。member はキュー作業のみ、internal は dashboard の
+# サーバー側呼び出し（ラベル保存・対象外移動・カード同期）だけ。
+OWNER_ONLY_ENDPOINTS = {
+    "api_images", "delete_label", "api_export", "api_discarded",
+    "serve_discarded_image", "api_discard", "api_restore",
+    "api_evaluate", "api_evaluate_replay",
+}
+INTERNAL_ENDPOINTS = {"save_label", "api_discard", "sync_card_state"}
+
+
+@app.before_request
+def _check_auth():
+    if not require_auth():
+        g.actor = {"id": None, "username": "", "role": "owner"}
+        return None
+    actor = _actor_from_request()
+    if actor is None:
+        return jsonify({"error": "認証が必要です"}), 401
+    g.actor = actor
+    endpoint = request.endpoint or ""
+    if actor["role"] == "owner":
+        return None
+    if actor["role"] == "internal":
+        if endpoint in INTERNAL_ENDPOINTS:
+            return None
+        return jsonify({"error": "権限がありません"}), 403
+    # member
+    if endpoint in OWNER_ONLY_ENDPOINTS or endpoint == "sync_card_state":
+        return jsonify({"error": "権限がありません"}), 403
+    return None
+
+
+def actor():
+    return getattr(g, "actor", {"id": None, "username": "", "role": "owner"})
+
+
+def append_audit(action, image, old=None, new=None, discord_edit=None):
+    """監査ログへ追記のみで記録する（失敗しても本処理は止めない）。"""
+    a = actor()
+    record = {
+        "at": datetime.now(JST).isoformat(timespec="seconds"),
+        "user_id": a.get("id"),
+        "username": a.get("username") or "",
+        "role": a.get("role"),
+        "action": action,
+        "image": image,
+        "old": old,
+        "new": new,
+        "discord_edit": discord_edit,
+    }
+    try:
+        with _state_lock:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as e:
+        app.logger.warning("監査ログの書き込みに失敗: %s", e)
+    return record
+
+
+def load_not_result():
+    try:
+        with open(NOT_RESULT_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_not_result(data):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = NOT_RESULT_PATH.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp.rename(NOT_RESULT_PATH)
+
+
+def label_version(name):
+    """ラベルサイドカーの版（楽観的競合チェック用）。無ければ None。"""
+    sc = sidecar_path(name)
+    if not sc.exists():
+        return None
+    return hashlib.sha256(sc.read_bytes()).hexdigest()
+
+
+def _purge_claims_locked(now):
+    for name in [n for n, c in _claims.items() if c["expires_at"] <= now]:
+        del _claims[name]
+    for uid in list(_skipped):
+        _skipped[uid] = {
+            n: exp for n, exp in _skipped[uid].items() if exp > now}
+        if not _skipped[uid]:
+            del _skipped[uid]
+
+
+def release_claim(name, user_id=None):
+    with _state_lock:
+        claim = _claims.get(name)
+        if claim and (user_id is None
+                      or claim["user_id"] == str(user_id or "")):
+            del _claims[name]
+
 
 
 def list_images():
@@ -99,6 +312,237 @@ def api_images():
     return jsonify({"total": len(items), "labeled": labeled, "images": items})
 
 
+@app.route("/api/me")
+def api_me():
+    a = actor()
+    return jsonify({
+        "user_id": a.get("id"), "username": a.get("username") or "",
+        "role": a.get("role"),
+    })
+
+
+def _queue_tier(prediction):
+    """優先キューの階層と理由。(tier, reason) を返す。
+
+    0: 曲名null / 難易度null / 結果なし・エラー行（要人間入力）
+    1: 判定数補正あり（要確認）
+    2: 整合性OK（サンプル検証用）
+    """
+    if not isinstance(prediction, dict):
+        return 0, "予測なし"
+    results = prediction.get("results")
+    if not isinstance(results, list) or not results:
+        return 0, "結果なし"
+    rows = [r for r in results if isinstance(r, dict)]
+    if len(rows) != len(results) or any(r.get("error") for r in rows):
+        return 0, "エラー行"
+    if any(not r.get("song_title") for r in rows):
+        return 0, "曲名null"
+    for r in rows:
+        total = sum(int(r.get(k) or 0)
+                    for k in ("perfect", "great", "good", "bad", "miss"))
+        # 判定合計0は切断者で難易度nullが正常
+        if total > 0 and not r.get("song_difficulty"):
+            return 0, "難易度null"
+    if any(r.get("counts_corrected") for r in rows):
+        return 1, "判定数補正あり"
+    return 2, "整合性OK"
+
+
+@app.route("/api/queue")
+def api_queue():
+    """未ラベルの優先キュー。申告済み・他人の担当中・スキップ済みは除く。"""
+    try:
+        limit = int(request.args.get("limit", 50))
+    except ValueError:
+        limit = 50
+    limit = max(1, min(limit, 500))
+    a = actor()
+    uid = str(a.get("id") or "")
+    not_result = load_not_result()
+    now = time.monotonic()
+    with _state_lock:
+        _purge_claims_locked(now)
+        claims = dict(_claims)
+        skipped = set(_skipped.get(uid, {}))
+    tiers = {0: [], 1: [], 2: []}
+    total_unlabeled = 0
+    for item in list_images():
+        if item["labeled"]:
+            continue
+        total_unlabeled += 1
+        name = item["name"]
+        if name in not_result:
+            continue
+        claim = claims.get(name)
+        if claim and claim["user_id"] != uid:
+            continue
+        tier, reason = _queue_tier(load_prediction(name))
+        tiers[tier].append({
+            "name": name, "tier": tier, "reason": reason,
+            "has_prediction": item["has_prediction"],
+            "claimed_by_me": bool(claim and claim["user_id"] == uid),
+            "skipped": name in skipped,
+        })
+    for tier in tiers.values():
+        tier.sort(key=lambda i: (i["skipped"], i["name"]))
+    # 整合性OKはサンプル検証用に少量（9件に1件）混ぜる
+    priority = tiers[0] + tiers[1]
+    samples = tiers[2]
+    queue = []
+    pi = si = 0
+    while pi < len(priority) or si < len(samples):
+        take = priority[pi:pi + 9]
+        queue.extend(take)
+        pi += len(take)
+        if si < len(samples):
+            queue.append(samples[si])
+            si += 1
+        if not take and si >= len(samples):
+            break
+    return jsonify({
+        "total_unlabeled": total_unlabeled,
+        "not_result_count": len(not_result),
+        "tier_counts": {str(k): len(v) for k, v in tiers.items()},
+        "queue": queue[:limit],
+        "queue_total": len(queue),
+    })
+
+
+@app.route("/api/claims/<name>", methods=["POST"])
+def api_claim(name):
+    """担当ロックを取得する（約15分）。他人の担当中なら 409。"""
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    a = actor()
+    uid = str(a.get("id") or "")
+    now = time.monotonic()
+    with _state_lock:
+        _purge_claims_locked(now)
+        claim = _claims.get(name)
+        if claim and claim["user_id"] != uid and a.get("role") != "owner":
+            return jsonify({
+                "error": "他の人が作業中です",
+                "claimed_by": claim.get("username") or "",
+            }), 409
+        _claims[name] = {
+            "user_id": uid, "username": a.get("username") or "",
+            "expires_at": now + CLAIM_TTL_SECONDS,
+        }
+    return jsonify({"ok": True, "ttl_seconds": CLAIM_TTL_SECONDS})
+
+
+@app.route("/api/claims/<name>", methods=["DELETE"])
+def api_release_claim(name):
+    a = actor()
+    release_claim(name, None if a.get("role") == "owner" else a.get("id"))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/queue/skip", methods=["POST"])
+def api_queue_skip():
+    """この画像をしばらく自分のキューから外す（担当も解放）。"""
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name") or "")
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    a = actor()
+    uid = str(a.get("id") or "")
+    with _state_lock:
+        _skipped.setdefault(uid, {})[name] = (
+            time.monotonic() + SKIP_TTL_SECONDS)
+    release_claim(name, a.get("id"))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/not-result", methods=["GET"])
+def api_not_result_list():
+    """「リザルトでない」申告の一覧。member は自分の申告のみ。"""
+    a = actor()
+    data = load_not_result()
+    items = []
+    for name, info in sorted(data.items()):
+        if a.get("role") != "owner" and str(
+                (info.get("reported_by") or {}).get("id") or "") != str(
+                a.get("id") or ""):
+            continue
+        items.append({"name": name, **info})
+    return jsonify({"count": len(items), "items": items})
+
+
+@app.route("/api/not-result/<name>", methods=["POST"])
+def api_not_result_report(name):
+    """「リザルトでない」申告（フラグ付けのみ。破棄はオーナーのみ）。"""
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    a = actor()
+    with _state_lock:
+        data = load_not_result()
+        if name not in data:
+            data[name] = {
+                "reported_by": {
+                    "id": a.get("id"),
+                    "username": a.get("username") or "",
+                },
+                "reported_at": datetime.now(JST).isoformat(
+                    timespec="seconds"),
+            }
+            save_not_result(data)
+            append_audit("not_result_report", name, new=data[name])
+    release_claim(name, a.get("id"))
+    return jsonify({"ok": True, "not_result": data[name]})
+
+
+@app.route("/api/not-result/<name>", methods=["DELETE"])
+def api_not_result_clear(name):
+    """申告の取り消し。member は自分の申告のみ、オーナーは全て可。"""
+    a = actor()
+    with _state_lock:
+        data = load_not_result()
+        info = data.get(name)
+        if info is None:
+            return jsonify({"ok": True})
+        if a.get("role") != "owner" and str(
+                (info.get("reported_by") or {}).get("id") or "") != str(
+                a.get("id") or ""):
+            return jsonify({"error": "他の人の申告は取り消せません"}), 403
+        del data[name]
+        save_not_result(data)
+    append_audit("not_result_clear", name, old=info)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/ranking")
+def api_ranking():
+    """貢献ランキング（監査ログのラベル保存件数から集計）。"""
+    per_user = {}
+    try:
+        lines = AUDIT_LOG_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if record.get("action") != "label_save" or not record.get("user_id"):
+            continue
+        uid = str(record["user_id"])
+        entry = per_user.setdefault(uid, {
+            "user_id": uid, "username": record.get("username") or "",
+            "saves": 0, "images": set(),
+        })
+        entry["saves"] += 1
+        if record.get("image"):
+            entry["images"].add(record["image"])
+        if record.get("username"):
+            entry["username"] = record["username"]
+    ranking = sorted(
+        ({**e, "images": len(e["images"])} for e in per_user.values()),
+        key=lambda e: (-e["images"], -e["saves"], e["username"]))
+    return jsonify({"ranking": ranking})
+
+
 @app.route("/images/<name>")
 def serve_image(name):
     if safe_image_path(name) is None:
@@ -136,14 +580,18 @@ def get_label(name):
     if safe_image_path(name) is None:
         return jsonify({"error": "not found"}), 404
     sc = sidecar_path(name)
+    not_result = load_not_result().get(name)
     if not sc.exists():
-        return jsonify({"labeled": False})
+        return jsonify({
+            "labeled": False, "version": None, "not_result": not_result})
     with open(sc, encoding="utf-8") as f:
         label = json.load(f)
     # 旧形式ラベルは正規化して返す（複数人は判定合計から逆引き、
     # できなければ difficulty=null。level は捨てる）
     label = label_format.normalize_label(label, total_notes_map())
-    return jsonify({"labeled": True, "label": label})
+    return jsonify({
+        "labeled": True, "label": label,
+        "version": label_version(name), "not_result": not_result})
 
 
 @app.route("/api/labels/<name>", methods=["POST"])
@@ -151,6 +599,21 @@ def save_label(name):
     if safe_image_path(name) is None:
         return jsonify({"error": "not found"}), 404
     body = request.get_json(force=True)
+
+    # 楽観的競合チェック（UI 経由のみ。dashboard 内部呼び出しは
+    # base_version を送らないため従来通り上書きする）
+    if "base_version" in body and body.get("base_version") != label_version(name):
+        return jsonify({
+            "error": "他の人が先に保存しました。再読み込みしてください",
+            "current_version": label_version(name),
+        }), 409
+    old_label = None
+    if sidecar_path(name).exists():
+        try:
+            old_label = json.loads(
+                sidecar_path(name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old_label = None
 
     players_in = body.get("players")
     if not isinstance(players_in, list) or not (1 <= len(players_in) <= 5):
@@ -189,6 +652,10 @@ def save_label(name):
         # ocr-confirmed = OCR 予測をそのまま確定 / manual = 人間が入力・修正
         "source": body.get("source") if body.get("source") in ("ocr-confirmed", "manual") else "manual",
     }
+    a = actor()
+    if a.get("id"):
+        label["labeled_by"] = {
+            "id": str(a["id"]), "username": a.get("username") or ""}
     # 機械の予測をラベルと一緒に保存し、予測 vs 正解で精度を測れるようにする
     # （旧形式の予測は新形式に揃えて保存する）
     pred = load_prediction(name)
@@ -197,9 +664,15 @@ def save_label(name):
             pred, total_notes_map())
     with open(sidecar_path(name), "w", encoding="utf-8") as f:
         json.dump(label, f, ensure_ascii=False, indent=2)
-    # Discord の認識結果メッセージにも修正を反映する（失敗しても保存は成立）
+    # Discord 同期は既存メッセージの編集のみ。新規投稿はしない
+    # （discord 情報が無いバックフィル分は sync_message が skipped を返す）
     discord_status = sync_message(pred, label, image_name=name)
-    return jsonify({"ok": True, "label": label, "discord_edit": discord_status})
+    append_audit("label_save", name, old=old_label, new=label,
+                 discord_edit=discord_status)
+    release_claim(name, a.get("id"))
+    return jsonify({
+        "ok": True, "label": label, "discord_edit": discord_status,
+        "version": label_version(name)})
 
 
 @app.route("/api/labels/<name>", methods=["DELETE"])
@@ -207,11 +680,19 @@ def delete_label(name):
     if safe_image_path(name) is None:
         return jsonify({"error": "not found"}), 404
     sc = sidecar_path(name)
+    old_label = None
     if sc.exists():
+        try:
+            old_label = json.loads(sc.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old_label = None
         sc.unlink()
     # ラベルが消えたら Discord のメッセージも元の予測表示に戻す
+    # （既存メッセージの編集のみ。新規投稿はしない）
     discord_status = sync_message(load_prediction(name), None,
                                   image_name=name)
+    append_audit("label_delete", name, old=old_label,
+                 discord_edit=discord_status)
     return jsonify({"ok": True, "discord_edit": discord_status})
 
 
@@ -220,8 +701,8 @@ def sync_card_state(message_id):
     """card-state だけがあるエントリ（dashboard）の編集を Discord へ反映する。
 
     画像・予測が無いエントリでも、card-state の channel_id / players を
-    使ってカードを再生成できる。labeling-app の他APIと同じく認証なし
-    （docker ネットワーク内・LAN 前提の既存構成に合わせる）。
+    使ってカードを再生成できる。LABELING_REQUIRE_AUTH=1 のときは
+    dashboard からの internal / owner 署名が必須。
     body: {song_title, players: [{difficulty, 判定...}],
            image_name?, medley_index?}
     """
@@ -278,7 +759,7 @@ def sync_card_state(message_id):
 
 
 @app.route("/api/export")
-def export():
+def api_export():
     out = []
     for item in list_images():
         if item["labeled"]:
@@ -329,6 +810,13 @@ def api_discard(name):
     if safe_image_path(name) is None:
         return jsonify({"error": "not found"}), 404
     _move_image_files(name, IMAGES_DIR, DISCARDED_DIR)
+    with _state_lock:
+        data = load_not_result()
+        if name in data:
+            del data[name]
+            save_not_result(data)
+    release_claim(name)
+    append_audit("discard", name)
     return jsonify({"ok": True})
 
 
@@ -339,6 +827,7 @@ def api_restore(name):
     if (IMAGES_DIR / name).exists():
         return jsonify({"error": "同名の画像が既にあります"}), 409
     _move_image_files(name, DISCARDED_DIR, IMAGES_DIR)
+    append_audit("restore", name)
     return jsonify({"ok": True})
 
 
@@ -495,8 +984,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <header>
   <h1>教師データ入力</h1>
   <div id="progress">読み込み中…</div>
+  <div id="whoami" style="font-size:12px;color:#555"></div>
   <div id="stats"></div>
-  <div class="replay-controls">
+  <div class="replay-controls" id="replayControls">
     <select id="replayLimit" title="リプレイ件数（手入力ラベル優先）">
       <option value="50" selected>50件・手入力優先</option>
       <option value="100">100件・手入力優先</option>
@@ -507,12 +997,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </header>
 <div class="layout">
   <div id="list">
-    <h2>未入力</h2>
+    <h2 id="pendingTitle">未入力</h2>
     <div id="pending"></div>
-    <h2>入力済み</h2>
+    <h2 id="doneTitle">入力済み</h2>
     <div id="done"></div>
-    <h2>対象外</h2>
+    <h2>リザルトでない申告</h2>
+    <div id="notResult"></div>
+    <h2 id="discardedTitle">対象外</h2>
     <div id="discarded"></div>
+    <h2>貢献ランキング</h2>
+    <div id="ranking" style="font-size:12px;color:#444;padding:0 4px"></div>
   </div>
   <div id="main">
     <div id="empty">左のリストから画像を選んでね</div>
@@ -541,6 +1035,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="row" style="margin-top:10px; align-items:center;">
           <button id="confirm" type="button" style="display:none">✓ 予測のまま確定</button>
           <button id="save" type="button">保存して次へ</button>
+          <button class="sub" id="skip" type="button">スキップ</button>
+          <button class="sub" id="notResultBtn" type="button">リザルトでないと申告</button>
           <button class="sub" id="unlabel" type="button">ラベルを消す</button>
           <button class="sub" id="discard" type="button">リザルトじゃない（対象外）</button>
           <span id="hint" style="display:none"></span>
@@ -553,6 +1049,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <div id="overlay"><img id="overlayImg" alt=""></div>
 <script>
 let current = null;
+let baseVersion = null;
+let myRole = 'owner';
+let queueItems = [];
+// dashboard 配下（/labeling/）でも直接アクセスでも動くよう相対化する
+const BASE = location.pathname.startsWith('/labeling/') ? '/labeling/' : '/';
+let csrfToken = '';
+async function loadCsrf() {
+  if (BASE === '/') return;
+  try {
+    const r = await fetch(BASE + 'csrf-token');
+    if (r.ok) csrfToken = (await r.json()).csrf_token || '';
+  } catch (e) { /* CSRF 取得失敗時は書き込みでエラーになる */ }
+}
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET' && csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  return fetch(BASE + path.replace(/^\//, ''), Object.assign({}, opts, { headers }));
+}
 const KEYS = ['perfect','great','good','bad','miss'];
 const DIFFS = ['EASY','NORMAL','HARD','EXPERT','MASTER','APPEND'];
 let prefilled = false;
@@ -564,30 +1080,79 @@ function badge(i) {
 }
 
 async function loadTitles() {
-  const data = await (await fetch('/api/titles')).json();
+  const data = await (await api('/api/titles')).json();
   const titles = Array.isArray(data) ? data : (data.titles || []);
   document.getElementById('titles').innerHTML = titles.map(t => `<option value="${t.replace(/"/g,'&quot;')}">`).join('');
 }
+async function loadRanking() {
+  try {
+    const data = await (await api('/api/ranking')).json();
+    const rows = (data.ranking || []).slice(0, 20).map((r, i) =>
+      `<div>${i + 1}. ${r.username || r.user_id} — ${r.images}件</div>`).join('');
+    document.getElementById('ranking').innerHTML = rows || '（まだなし）';
+  } catch (e) { /* ランキングは補助表示 */ }
+}
+async function loadNotResult() {
+  try {
+    const data = await (await api('/api/not-result')).json();
+    document.getElementById('notResult').innerHTML = (data.items || []).map(i => `
+      <div class="thumb">
+        <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
+        <div><div class="nm">${i.name}</div>
+        <div class="nm">申告: ${(i.reported_by || {}).username || ''}</div>
+        <button class="sub" data-unreport="${i.name}" type="button">申告を取り消す</button>
+        ${myRole === 'owner' ? `<button class="sub" data-discard-reported="${i.name}" type="button">対象外へ</button>` : ''}
+        </div>
+      </div>`).join('') || '<div class="nm">（なし）</div>';
+    document.querySelectorAll('[data-unreport]').forEach(b => b.onclick = async () => {
+      await api('/api/not-result/' + encodeURIComponent(b.dataset.unreport), { method: 'DELETE' });
+      refresh();
+    });
+    document.querySelectorAll('[data-discard-reported]').forEach(b => b.onclick = async () => {
+      await api('/api/discard/' + encodeURIComponent(b.dataset.discardReported), { method: 'POST' });
+      refresh();
+    });
+  } catch (e) { /* 申告一覧は補助表示 */ }
+}
 async function refresh() {
-  const data = await (await fetch('/api/images')).json();
+  loadRanking();
+  loadNotResult();
+  if (myRole !== 'owner') {
+    // member は優先キュー中心。オーナー専用一覧・評価は出さない
+    const data = await (await api('/api/queue?limit=100')).json();
+    queueItems = data.queue || [];
+    document.getElementById('progress').textContent =
+      `未入力 ${data.total_unlabeled} 件（キュー ${data.queue_total} 件）`;
+    document.getElementById('pending').innerHTML = queueItems.map(i => `
+      <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}">
+        <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
+        <div><div class="nm">${i.name}</div>
+        <span class="badge pred">${i.reason}</span></div>
+      </div>`).join('') || '<div class="nm">（なし）</div>';
+    document.querySelectorAll('#pending .thumb').forEach(
+      el => el.onclick = () => select(el.dataset.name));
+    return data;
+  }
+  const data = await (await api('/api/images')).json();
   document.getElementById('progress').textContent = `進捗: ${data.labeled} / ${data.total} 件 入力済み`;
   const mk = (items) => items.map(i => `
     <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}">
-      <img src="/images/${encodeURIComponent(i.name)}" loading="lazy">
+      <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
       <div><div class="nm">${i.name}</div>${badge(i)}</div>
     </div>`).join('') || '<div class="nm">（なし）</div>';
   document.getElementById('pending').innerHTML = mk(data.images.filter(i => !i.labeled));
   document.getElementById('done').innerHTML = mk(data.images.filter(i => i.labeled));
-  document.querySelectorAll('.thumb').forEach(el => el.onclick = () => select(el.dataset.name));
-  const disc = await (await fetch('/api/discarded')).json();
+  document.querySelectorAll('#pending .thumb, #done .thumb').forEach(
+    el => el.onclick = () => select(el.dataset.name));
+  const disc = await (await api('/api/discarded')).json();
   document.getElementById('discarded').innerHTML = disc.images.map(i => `
     <div class="thumb">
-      <img src="/discarded-images/${encodeURIComponent(i.name)}" loading="lazy">
+      <img src="${BASE}discarded-images/${encodeURIComponent(i.name)}" loading="lazy">
       <div><div class="nm">${i.name}</div>
       <button class="sub" data-restore="${i.name}" type="button">戻す</button></div>
     </div>`).join('') || '<div class="nm">（なし）</div>';
   document.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
-    await fetch('/api/restore/' + encodeURIComponent(b.dataset.restore), { method: 'POST' });
+    await api('/api/restore/' + encodeURIComponent(b.dataset.restore), { method: 'POST' });
     refresh();
   });
   loadStats();
@@ -614,17 +1179,27 @@ function renumber() {
 }
 async function select(name) {
   current = name;
+  // 担当ロック（他の人が作業中なら知らせる。表示自体は止めない）
+  try {
+    const cr = await api('/api/claims/' + encodeURIComponent(name), { method: 'POST' });
+    if (cr.status === 409) {
+      const cj = await cr.json();
+      document.getElementById('msg').textContent =
+        '注意: ' + (cj.claimed_by || '他の人') + ' が作業中だよ';
+    }
+  } catch (e) { /* ロック失敗は保存時の版チェックで守る */ }
   prefilled = false;
   document.getElementById('empty').style.display = 'none';
   document.getElementById('editor').style.display = 'flex';
-  document.getElementById('view').src = '/images/' + encodeURIComponent(name);
+  document.getElementById('view').src = BASE + 'images/' + encodeURIComponent(name);
   document.getElementById('fname').textContent = name;
   document.getElementById('msg').textContent = '';
   const confirmBtn = document.getElementById('confirm');
   const hint = document.getElementById('hint');
   confirmBtn.style.display = 'none';
   hint.style.display = 'none';
-  const res = await (await fetch('/api/labels/' + encodeURIComponent(name))).json();
+  const res = await (await api('/api/labels/' + encodeURIComponent(name))).json();
+  baseVersion = res.version ?? null;
   const tbody = document.querySelector('#players tbody');
   tbody.innerHTML = '';
   if (res.labeled) {
@@ -632,7 +1207,7 @@ async function select(name) {
     (res.label.players || [{}]).forEach(p => addPlayerRow(p));
   } else {
     document.getElementById('song_title').value = '';
-    const pr = await (await fetch('/api/predictions/' + encodeURIComponent(name))).json();
+    const pr = await (await api('/api/predictions/' + encodeURIComponent(name))).json();
     const results = (pr.has_prediction && pr.prediction && Array.isArray(pr.prediction.results)) ? pr.prediction.results : [];
     if (results.length > 0) {
       const first = results[0];
@@ -672,36 +1247,65 @@ async function submit(source) {
   const body = {
     song_title: document.getElementById('song_title').value,
     players,
-    source
+    source,
+    base_version: baseVersion
   };
-  const r = await fetch('/api/labels/' + encodeURIComponent(current), {
+  const r = await api('/api/labels/' + encodeURIComponent(current), {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
   });
   const j = await r.json();
-  if (!r.ok) { document.getElementById('msg').textContent = 'エラー: ' + (j.error || r.status); return; }
+  if (!r.ok) {
+    document.getElementById('msg').textContent = 'エラー: ' + (j.error || r.status);
+    if (r.status === 409) select(current);
+    return;
+  }
+  baseVersion = j.version ?? baseVersion;
   let msg = '保存したよ';
   if (j.discord_edit === 'ok') msg += '（Discord のメッセージも更新したよ）';
   else if (j.discord_edit && j.discord_edit.startsWith('ok')) msg += '（Discord のメッセージは更新したけど注意あり: ' + j.discord_edit + '）';
   else if (j.discord_edit) msg += '（Discord のメッセージは更新できてないよ: ' + j.discord_edit + '）';
   document.getElementById('msg').textContent = msg;
   const data = await refresh();
-  const next = data.images.find(i => !i.labeled);
+  const next = myRole !== 'owner'
+    ? queueItems.find(i => i.name !== current)
+    : data.images.find(i => !i.labeled);
   if (next) select(next.name);
 }
+async function goNext() {
+  const data = await refresh();
+  const next = myRole !== 'owner'
+    ? queueItems.find(i => i.name !== current)
+    : (data.images || []).find(i => !i.labeled && i.name !== current);
+  if (next) select(next.name);
+}
+document.getElementById('skip').onclick = async () => {
+  if (!current) return;
+  await api('/api/queue/skip', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ name: current }) });
+  goNext();
+};
+document.getElementById('notResultBtn').onclick = async () => {
+  if (!current) return;
+  const r = await api('/api/not-result/' + encodeURIComponent(current), { method: 'POST' });
+  if (r.ok) {
+    document.getElementById('msg').textContent =
+      '申告したよ（左の「リザルトでない申告」から取り消せる）';
+    goNext();
+  }
+};
 document.getElementById('save').onclick = () => submit('manual');
 document.getElementById('confirm').onclick = () => submit('ocr-confirmed');
 document.getElementById('unlabel').onclick = async () => {
-  const r = await fetch('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
+  const r = await api('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
   const j = await r.json();
   await select(current);
   if (j.discord_edit === 'ok') document.getElementById('msg').textContent = 'ラベルを消して、Discord のメッセージも元の表示に戻したよ';
   else if (j.discord_edit) document.getElementById('msg').textContent = 'ラベルは消したけど、Discord のメッセージは戻せてないよ: ' + j.discord_edit;
 };
 document.getElementById('discard').onclick = async () => {
-  await fetch('/api/discard/' + encodeURIComponent(current), { method: 'POST' });
-  const data = await refresh();
-  const next = data.images.find(i => !i.labeled) || data.images[0];
-  if (next) select(next.name);
+  await api('/api/discard/' + encodeURIComponent(current), { method: 'POST' });
+  goNext();
 };
 function fmtRate(x) { return x.rate === null ? 'n/a' : (x.rate * 100).toFixed(1) + '%'; }
 function renderStats(m, label) {
@@ -721,7 +1325,7 @@ function renderStats(m, label) {
 }
 async function loadStats() {
   try {
-    const m = await (await fetch('/api/evaluate')).json();
+    const m = await (await api('/api/evaluate')).json();
     renderStats(m, '保存済み予測');
   } catch (e) { /* 精度表示は補助機能なので失敗しても無視 */ }
 }
@@ -731,7 +1335,7 @@ document.getElementById('replay').onclick = async () => {
   btn.textContent = '計測中…（画像1件ごとに数秒かかります）';
   try {
     const limit = Number(document.getElementById('replayLimit').value);
-    const r = await fetch('/api/evaluate/replay', {
+    const r = await api('/api/evaluate/replay', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ limit })
     });
@@ -743,9 +1347,30 @@ document.getElementById('replay').onclick = async () => {
     btn.textContent = '現在のコードで再計測（リプレイ）';
   }
 };
-loadTitles();
-refresh();
-loadStats();
+async function init() {
+  await loadCsrf();
+  try {
+    const me = await (await api('/api/me')).json();
+    myRole = me.role || 'owner';
+    document.getElementById('whoami').textContent =
+      (me.username ? me.username + ' / ' : '') + myRole;
+  } catch (e) { /* me 取得失敗時は owner 表示のまま */ }
+  if (myRole !== 'owner') {
+    document.getElementById('replayControls').style.display = 'none';
+    document.getElementById('stats').style.display = 'none';
+    document.getElementById('doneTitle').style.display = 'none';
+    document.getElementById('done').style.display = 'none';
+    document.getElementById('discardedTitle').style.display = 'none';
+    document.getElementById('discarded').style.display = 'none';
+    document.getElementById('unlabel').style.display = 'none';
+    document.getElementById('discard').style.display = 'none';
+    document.getElementById('pendingTitle').textContent = '優先キュー';
+  }
+  loadTitles();
+  const data = await refresh();
+  if (myRole !== 'owner' && queueItems.length > 0) select(queueItems[0].name);
+}
+init();
 </script>
 </body>
 </html>
