@@ -384,8 +384,9 @@ class CommunityLabelingTest(unittest.TestCase):
         queue = self.get("/api/queue").get_json()
         names = [i["name"] for i in queue["queue"]]
         # tier0（null系・結果なし）が先、次に補正あり、最後に整合性OK
+        # tier内は新しい順（ファイル名降順）
         self.assertEqual(names[:3],
-                         ["no-result.png", "null-diff.png", "null-title.png"])
+                         ["null-title.png", "null-diff.png", "no-result.png"])
         self.assertEqual(names[3], "corrected.png")
         self.assertEqual(names[-1], "ok.png")
         self.assertNotIn("labeled.png", names)
