@@ -64,6 +64,88 @@ GET /api/export
 リプレイは botnet 経由で `http://python-result-calc:53744/ocr` を使う
 （環境変数 `RESULT_CALC_URL` で変更可）。
 
+## 認識チューニング Phase 0（データセット固定・ベースライン）
+
+`tuning_report.py` は教師データを読み取り専用で走査し、評価用
+マニフェストと保存済み予測のベースラインレポートを生成する。
+認識ロジックや教師データ自体は変更しない。
+
+labeling-app コンテナ内での実行例:
+
+```sh
+python tuning_report.py \
+  --data-dir /app/data/labeling \
+  --output-dir /app/data/labeling/tuning/phase0 \
+  --assets-dir /app/assets
+```
+
+未昇格のバックフィルも含める場合は、取得元ごとに
+`--extra-images-dir NAME=PATH` を追加する。
+
+```sh
+python tuning_report.py \
+  --data-dir /app/data/labeling \
+  --output-dir /app/data/labeling/tuning/phase0 \
+  --assets-dir /app/assets \
+  --extra-images-dir backfill-1=/app/data/backfill/images \
+  --extra-images-dir backfill-2=/app/data/backfill-2/images
+```
+
+出力は次の3ファイル。
+
+- `manifest.json`: 画像ごとの内容ハッシュ、知覚ハッシュ、重複グループ、
+  取得元、投稿日時、寸法、アスペクト比、形式、画面種別、真値人数、
+  ラベル状態・品質、分割、対象外理由、マスターデータ有無
+- `baseline-report.json`: 機械可読な集計、失敗タグ、件数照合
+- `baseline-report.md`: 人が読む集計表
+
+入力は `<data-dir>/images`、`<data-dir>/discarded`、
+`<data-dir>/not-result.json` と、各画像の `<画像名>.json`（ラベル）・
+`<画像名>.ocr.json`（保存済み予測）。予測の選択と完全一致の定義は
+既存の `evaluation.py` と揃える。
+
+### 分割と重複グループ
+
+完全重複（SHA-256）と、512bit知覚ハッシュの距離が既定24以下の
+近重複を同じグループにする。評価ではグループ代表を1件だけ数え、
+同一グループが `dev` / `validation` / `test` をまたがない。
+
+分割はグループIDと層（時期・アスペクト比・画面種別・取得元）の
+ハッシュによる決定的な分位点方式で、期待比率は60% / 20% / 20%。
+新規画像が増えても既存グループの割当は原則として変わらない。
+ただし小さい層では実際の比率がずれる近似方式である。
+分割規則を変えた場合は `--dataset-version` を上げる。
+
+### ラベル品質区分
+
+- `A`: `verified`、`owner_verified`、`double_checked`、
+  `verification_status`、`label_quality: "A"` など、明示的な
+  確認済み情報があるラベルだけ。入力者がオーナーかどうかでは
+  推測しない
+- `B`: 通常の手入力・コミュニティ入力（旧形式で `source` が
+  無いものを含む）
+- `C`: `source: "ocr-confirmed"` などの予測確定。主評価から外し、
+  別集計する
+- `X`: `discarded/`、「リザルトでない」申告、壊れたラベル、
+  明示的に対象外・海外版・AP画面と記録されたもの。評価しない
+
+主評価は品質A/Bの重複グループ代表。全体・アーカイブ、直近
+（既定180日、`--recent-days` と `--reference-date` で変更可）、
+分割、時期、アスペクト比、解像度帯、形式、画面種別、取得元、
+マスターデータ有無で層別し、曲名・難易度の正解/null/誤判定、
+判定数、結果なし、失敗分類タグ、件数照合を出す。
+
+同じ入力・同じ引数では同じ出力になる。生成日時は既定で省略し、
+必要な場合だけ `--generated-at` で明示する。
+
+### プライバシー
+
+マニフェストとレポートには Discord のユーザーID・メッセージID・
+チャンネルID、プレイヤー名、名前切り抜きを出さない。
+バックフィル画像のファイル名に含まれる長いIDも
+`relative_path` では `redacted` に置き換える。実ファイルとの照合は
+`image_id` / `sha256` で行う。
+
 ## 設定
 
 | 環境変数 | 既定値 | 説明 |
