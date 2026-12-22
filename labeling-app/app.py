@@ -1173,9 +1173,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .field input, .field select { width: 100%; }
   .field { position: relative; }
   #titleSuggest {
-    position: absolute; top: 100%; left: 0; right: 0; z-index: 30;
+    position: absolute; bottom: 100%; left: 0; right: 0; z-index: 30;
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 6px; max-height: 240px; overflow-y: auto; display: none;
+    border-radius: 6px; max-height: 220px; overflow-y: auto; display: none;
     box-shadow: 0 8px 24px rgba(0,0,0,.3);
   }
   #titleSuggest.open { display: block; }
@@ -1518,6 +1518,7 @@ function setupTitleSuggest() {
   input.addEventListener('blur', () => setTimeout(
     () => box.classList.remove('open'), 150));
   input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') { box.classList.remove('open'); return; }
     const hits = box._hits || [];
     if (!box.classList.contains('open') || !hits.length) return;
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
