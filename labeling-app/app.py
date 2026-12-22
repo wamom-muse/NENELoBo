@@ -480,7 +480,10 @@ def api_queue():
             "skipped": name in skipped,
         })
     for tier in tiers.values():
-        tier.sort(key=lambda i: (i["skipped"], i["name"]))
+        # 新しいリザルトから処理する（ファイル名先頭が投稿日時）。
+        # スキップ済みは後回し
+        tier.sort(key=lambda i: i["name"], reverse=True)
+        tier.sort(key=lambda i: i["skipped"])
     # 整合性OKはサンプル検証用に少量（9件に1件）混ぜる
     priority = tiers[0] + tiers[1]
     samples = tiers[2]
