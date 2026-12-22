@@ -324,7 +324,8 @@ docker compose -f docker-compose.prod.yml exec bot node backfill-result-history.
 docker compose -f docker-compose.prod.yml exec bot node backfill-result-history.js --report-only
 ```
 
-`--collect-only`（manifest作成のみ）、`--download-only`、
+`--order newest|oldest`（処理順、既定は新しい順。途中停止しても
+直近分から揃う）、`--collect-only`（manifest作成のみ）、`--download-only`、
 `--ocr-only`（取得済み画像へのOCRのみ）、`--concurrency N`
 （既定2）、`--refresh-manifest`（履歴を取り直す）、
 `--out-dir DIR`、`--since` / `--until` / `--channel` が使える。
