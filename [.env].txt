@@ -345,8 +345,9 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # LABELING_GUILD_ID=1069095722781253702
 # LABELING_ROLE_ID=1173971997798187018
 # オーナー（管理者）として扱う本人の Discord ユーザーID。
-# 設定しないとオーナー専用操作（ラベル削除・対象外・評価等）が
-# dashboard 経由で使えないため、必ず設定すること。
+# 未設定の場合は既存の TTS_OWNER_ID を使うため、そちらが
+# 設定済みなら追加設定は不要。どちらも無いとオーナー専用操作
+# （ラベル削除・対象外・評価等）が dashboard 経由で使えない。
 # LABELING_OWNER_ID=
 # ラベリング部門ランキングが読む監査ログの場所（既定 /app/data/labeling/audit.jsonl）
 # LABELING_AUDIT_LOG_PATH=/app/data/labeling/audit.jsonl
