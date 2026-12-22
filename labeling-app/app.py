@@ -1230,6 +1230,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     #players td input { width: 100%; min-width: 0; padding: 5px 2px; font-size: 14px; }
     button { padding: 10px 14px; }
   }
+  /* スマホ横画面: 高さが足りず画像が潰れるため、全体をスクロール可能に */
+  @media (orientation: landscape) and (max-height: 560px) {
+    body { height: auto; min-height: 100dvh; overflow: auto; }
+    .layout { flex: none; }
+    #main { overflow: visible; }
+    #imageWrap { min-height: 52dvh; flex: none; }
+    #list { max-height: 92dvh; }
+    header { padding: 4px 10px; }
+    #form { padding: 6px 10px 8px; }
+  }
 </style>
 </head>
 <body>
