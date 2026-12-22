@@ -437,3 +437,50 @@ class CommunityLabelingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProgressThumbAutoPromoteTest(unittest.TestCase):
+    def setUp(self):
+        self.client = labeling_app.app.test_client()
+        for path in _IMAGES.iterdir():
+            path.unlink()
+
+    def test_queue_includes_progress_totals_and_bar(self):
+        (_IMAGES / "2026-12-01T00-00-00-a.webp").write_bytes(b"a")
+        (_IMAGES / "2026-12-02T00-00-00-b.webp").write_bytes(b"b")
+        (_IMAGES / "2026-12-02T00-00-00-b.webp.json").write_text(
+            json.dumps({"song_title": "Calc.", "players": []}),
+            encoding="utf-8")
+        data = self.client.get("/api/queue").get_json()
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["labeled"], 1)
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="progressBar"', html)
+        self.assertIn("thumbs/", html)
+
+    def test_thumbnail_generated_and_cached(self):
+        from PIL import Image
+        name = "2026-12-03T00-00-00-c.png"
+        Image.new("RGB", (800, 450), (10, 20, 30)).save(_IMAGES / name)
+        resp = self.client.get(f"/thumbs/{name}")
+        self.assertEqual(resp.status_code, 200)
+        self.assertLess(len(resp.data), 20000)
+        self.assertIn("max-age=86400", resp.headers["Cache-Control"])
+        thumb = labeling_app.THUMBS_DIR / (name + ".jpg")
+        self.assertTrue(thumb.is_file())
+
+    def test_auto_promote_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "backfill" / "images"
+            src.mkdir(parents=True)
+            name = "2026-12-04T00-00-00-d.webp"
+            (src / name).write_bytes(b"d")
+            (src / (name + ".ocr.json")).write_text(json.dumps(
+                {"results": [{"song_title": None}]}), encoding="utf-8")
+            promoted = labeling_app._auto_promote_once(
+                sources=[str(src)], dest=str(_IMAGES), limit=10)
+            self.assertEqual(promoted, 1)
+            self.assertTrue((_IMAGES / name).is_file())
+            # 2回目は昇格済みなので0件
+            self.assertEqual(labeling_app._auto_promote_once(
+                sources=[str(src)], dest=str(_IMAGES), limit=10), 0)

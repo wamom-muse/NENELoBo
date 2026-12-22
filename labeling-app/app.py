@@ -13,6 +13,7 @@ from flask import (
 )
 
 from evaluation import evaluate_pairs, load_pairs, replay_pairs
+import promote_backfill
 from discord_edit import sync_card_state_edit, sync_message
 import label_format
 
@@ -35,6 +36,8 @@ JST = timezone(timedelta(hours=9))
 
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 DISCARDED_DIR.mkdir(parents=True, exist_ok=True)
+THUMBS_DIR = DATA_DIR / "thumbs"
+THUMBS_DIR.mkdir(parents=True, exist_ok=True)
 
 AUDIT_LOG_PATH = DATA_DIR / "audit.jsonl"
 NOT_RESULT_PATH = DATA_DIR / "not-result.json"
@@ -367,7 +370,12 @@ def api_queue():
         skipped = set(_skipped.get(uid, {}))
     tiers = {0: [], 1: [], 2: []}
     total_unlabeled = 0
+    total_images = 0
+    total_labeled = 0
     for item in list_images():
+        total_images += 1
+        if item["labeled"]:
+            total_labeled += 1
         if item["labeled"]:
             continue
         total_unlabeled += 1
@@ -401,6 +409,8 @@ def api_queue():
         if not take and si >= len(samples):
             break
     return jsonify({
+        "total": total_images,
+        "labeled": total_labeled,
         "total_unlabeled": total_unlabeled,
         "not_result_count": len(not_result),
         "tier_counts": {str(k): len(v) for k, v in tiers.items()},
@@ -547,7 +557,48 @@ def api_ranking():
 def serve_image(name):
     if safe_image_path(name) is None:
         return jsonify({"error": "not found"}), 404
-    return send_from_directory(IMAGES_DIR, name)
+    resp = send_from_directory(IMAGES_DIR, name)
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
+
+
+_thumb_lock = threading.Lock()
+
+
+def _thumbnail_path(name):
+    src = safe_image_path(name)
+    if src is None:
+        return None
+    thumb = THUMBS_DIR / (name + ".jpg")
+    try:
+        if thumb.is_file() and thumb.stat().st_mtime >= src.stat().st_mtime:
+            return thumb
+    except OSError:
+        pass
+    with _thumb_lock:
+        try:
+            if thumb.is_file() and thumb.stat().st_mtime >= src.stat().st_mtime:
+                return thumb
+            from PIL import Image
+            with Image.open(src) as im:
+                im = im.convert("RGB")
+                im.thumbnail((320, 320))
+                tmp = thumb.with_name(thumb.name + f".tmp-{os.getpid()}")
+                im.save(tmp, "JPEG", quality=70)
+                os.replace(tmp, thumb)
+            return thumb
+        except Exception:
+            return src
+
+
+@app.route("/thumbs/<name>")
+def serve_thumb(name):
+    thumb = _thumbnail_path(name)
+    if thumb is None:
+        return jsonify({"error": "not found"}), 404
+    resp = send_from_directory(thumb.parent, thumb.name)
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
 
 
 @app.route("/api/titles")
@@ -970,6 +1021,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .badge.pred { background: #fff3cd; color: #7a5b00; }
   .badge.conf { background: #d3f2dc; color: #0a7d2c; }
   #hint { font-size: 12px; color: #7a5b00; }
+  #progressBarWrap {
+    flex: 1 1 220px; min-width: 160px; height: 14px; border-radius: 7px;
+    background: #e5e5ea; overflow: hidden;
+  }
+  #progressBar {
+    height: 100%; width: 0%; border-radius: 7px;
+    background: linear-gradient(90deg, #3b6fe0, #0a7d2c);
+    transition: width .4s ease;
+  }
   .sub { background: #e5e5ea; color: #222; font-size: 12px; padding: 6px 10px; }
   #msg { font-size: 13px; color: #0a7d2c; font-weight: bold; }
   #overlay {
@@ -1010,6 +1070,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <header>
   <h1>教師データ入力</h1>
   <div id="progress">読み込み中…</div>
+  <div id="progressBarWrap"><div id="progressBar"></div></div>
   <div id="whoami" style="font-size:12px;color:#555"></div>
   <div id="stats"></div>
   <div class="replay-controls" id="replayControls">
@@ -1128,9 +1189,9 @@ async function loadRanking() {
 async function loadNotResult() {
   try {
     const data = await (await api('/api/not-result')).json();
-    document.getElementById('notResult').innerHTML = (data.items || []).map(i => `
+    document.getElementById('notResult').innerHTML = (data.items || []).slice(0, 20).map(i => `
       <div class="thumb">
-        <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
+        <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
         <div class="meta"><div class="nm" title="${i.name}">${displayDate(i.name)}</div>
         <div class="nm">申告: ${(i.reported_by || {}).username || ''}</div>
         <button class="sub" data-unreport="${i.name}" type="button">申告を取り消す</button>
@@ -1147,6 +1208,12 @@ async function loadNotResult() {
     });
   } catch (e) { /* 申告一覧は補助表示 */ }
 }
+function setProgress(labeled, total, extra = '') {
+  const pct = total > 0 ? (labeled / total * 100) : 0;
+  document.getElementById('progressBar').style.width = pct.toFixed(1) + '%';
+  document.getElementById('progress').textContent =
+    `進捗: ${labeled} / ${total} 件 入力済み（${pct.toFixed(1)}%）${extra}`;
+}
 async function refresh() {
   loadRanking();
   loadNotResult();
@@ -1154,11 +1221,11 @@ async function refresh() {
     // member は優先キュー中心。オーナー専用一覧・評価は出さない
     const data = await (await api('/api/queue?limit=100')).json();
     queueItems = data.queue || [];
-    document.getElementById('progress').textContent =
-      `未入力 ${data.total_unlabeled} 件（キュー ${data.queue_total} 件）`;
+    setProgress(data.labeled || 0, data.total || 0,
+      ` / 未入力 ${data.total_unlabeled} 件`);
     document.getElementById('pending').innerHTML = queueItems.map(i => `
       <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}" title="${i.name}">
-        <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
+        <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
         <div class="meta"><div class="nm">${displayDate(i.name)}</div>
         <span class="badge pred">${i.reason}</span></div>
       </div>`).join('') || '<div class="nm">（なし）</div>';
@@ -1167,18 +1234,30 @@ async function refresh() {
     return data;
   }
   const data = await (await api('/api/images')).json();
-  document.getElementById('progress').textContent = `進捗: ${data.labeled} / ${data.total} 件 入力済み`;
+  setProgress(data.labeled, data.total);
   const mk = (items) => items.map(i => `
-    <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}">
-      <img src="${BASE}images/${encodeURIComponent(i.name)}" loading="lazy">
-      <div><div class="nm">${i.name}</div>${badge(i)}</div>
+    <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}" title="${i.name}">
+      <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
+      <div><div class="nm">${displayDate(i.name)}</div>${badge(i)}</div>
     </div>`).join('') || '<div class="nm">（なし）</div>';
-  document.getElementById('pending').innerHTML = mk(data.images.filter(i => !i.labeled));
-  document.getElementById('done').innerHTML = mk(data.images.filter(i => i.labeled));
+  // 全件を並べるとスクロール地獄になるため、未入力は優先キュー先頭100件、
+  // 入力済みは直近30件だけ表示する
+  const queueData = await (await api('/api/queue?limit=100')).json();
+  const byName = Object.fromEntries(data.images.map(i => [i.name, i]));
+  const pendingItems = (queueData.queue || [])
+    .map(q => byName[q.name]).filter(Boolean);
+  document.getElementById('pendingTitle').textContent =
+    `未入力（優先キュー ${pendingItems.length} / ${queueData.queue_total} 件）`;
+  document.getElementById('pending').innerHTML = mk(pendingItems);
+  const doneItems = data.images.filter(i => i.labeled)
+    .sort((a, b) => b.name.localeCompare(a.name)).slice(0, 30);
+  document.getElementById('doneTitle').textContent =
+    `入力済み（直近 ${doneItems.length} / ${data.labeled} 件）`;
+  document.getElementById('done').innerHTML = mk(doneItems);
   document.querySelectorAll('#pending .thumb, #done .thumb').forEach(
     el => el.onclick = () => select(el.dataset.name));
   const disc = await (await api('/api/discarded')).json();
-  document.getElementById('discarded').innerHTML = disc.images.map(i => `
+  document.getElementById('discarded').innerHTML = disc.images.slice(-20).reverse().map(i => `
     <div class="thumb">
       <img src="${BASE}discarded-images/${encodeURIComponent(i.name)}" loading="lazy">
       <div class="meta"><div class="nm" title="${i.name}">${displayDate(i.name)}</div>
@@ -1258,6 +1337,7 @@ async function select(name) {
   }
   await refresh();
 }
+setInterval(() => { refresh().catch(() => {}); }, 60000);
 document.getElementById('editor').addEventListener('input', () => {
   if (prefilled) document.getElementById('confirm').disabled = true;
 });
@@ -1409,6 +1489,50 @@ init();
 </body>
 </html>
 """
+
+
+# --- バックフィル自動昇格 -------------------------------------------------
+# OCR が進むにつれて完了分を教師データへ自動で取り込む。
+# LABELING_AUTO_PROMOTE_SECONDS=0 で無効化できる。
+def _auto_promote_once(sources=None, dest=None, limit=None):
+    sources = sources or promote_backfill.DEFAULT_SOURCES
+    dest = dest or str(IMAGES_DIR)
+    if limit is None:
+        limit = int(os.environ.get("LABELING_AUTO_PROMOTE_LIMIT", "200"))
+    candidates, _stats = promote_backfill.collect_candidates(
+        sources, dest, {0, 1, 2}, 0)
+    selected = promote_backfill.promote(candidates, dest, limit, True)
+    return len(selected)
+
+
+def _auto_promote_loop(interval):
+    while True:
+        time.sleep(interval)
+        try:
+            promoted = _auto_promote_once()
+            if promoted:
+                app.logger.info("auto-promoted %d backfill images", promoted)
+        except Exception:
+            app.logger.exception("auto-promote failed")
+
+
+def _start_auto_promote():
+    try:
+        interval = int(os.environ.get("LABELING_AUTO_PROMOTE_SECONDS", "60"))
+    except ValueError:
+        interval = 60
+    if interval <= 0:
+        return None
+    if not any(Path(s).is_dir() for s in promote_backfill.DEFAULT_SOURCES):
+        return None
+    thread = threading.Thread(
+        target=_auto_promote_loop, args=(interval,), daemon=True,
+        name="labeling-auto-promote")
+    thread.start()
+    return thread
+
+
+_auto_promote_thread = _start_auto_promote()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
