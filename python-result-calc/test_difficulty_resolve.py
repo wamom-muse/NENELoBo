@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import difficulty_resolve as dr
 from difficulty_resolve import (
     ASSETS_DIR_ENV,
     assets_dir,
@@ -159,3 +160,30 @@ class MasterDataLoadTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CustomChartSuspectedTest(unittest.TestCase):
+    MAP = {"アンチユー": {"EXPERT": 900, "MASTER": 1100}}
+
+    def test_difficulty_not_in_master(self):
+        self.assertTrue(dr.custom_chart_suspected(
+            "アンチユー", "APPEND", 1042, self.MAP))
+
+    def test_total_mismatch(self):
+        self.assertTrue(dr.custom_chart_suspected(
+            "アンチユー", "MASTER", 1042, self.MAP))
+
+    def test_official_chart(self):
+        self.assertFalse(dr.custom_chart_suspected(
+            "アンチユー", "MASTER", 1100, self.MAP))
+
+    def test_unknown_difficulty_multi(self):
+        self.assertTrue(dr.custom_chart_suspected(
+            "アンチユー", None, 1042, self.MAP))
+        self.assertFalse(dr.custom_chart_suspected(
+            "アンチユー", None, 1100, self.MAP))
+
+    def test_no_material_no_suspicion(self):
+        self.assertFalse(dr.custom_chart_suspected(None, "APPEND", 1042, self.MAP))
+        self.assertFalse(dr.custom_chart_suspected("アンチユー", "APPEND", 0, self.MAP))
+        self.assertFalse(dr.custom_chart_suspected("未知の曲", "APPEND", 1042, self.MAP))
