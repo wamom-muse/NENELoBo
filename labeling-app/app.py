@@ -1128,6 +1128,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
     position: fixed; inset: 0; background: rgba(10,10,16,.94); z-index: 50;
     display: none; align-items: center; justify-content: center; cursor: zoom-out;
   }
+  #busy {
+    position: fixed; inset: 0; background: rgba(10,10,16,.45); z-index: 60;
+    display: none; align-items: center; justify-content: center;
+  }
+  #busy.open { display: flex; }
+  #busyBox {
+    background: var(--surface); color: var(--text); border-radius: 10px;
+    padding: 18px 28px; font-size: 15px; font-weight: bold;
+    display: flex; align-items: center; gap: 12px;
+    box-shadow: 0 8px 30px rgba(0,0,0,.35);
+  }
+  .spinner {
+    width: 20px; height: 20px; border-radius: 50%;
+    border: 3px solid var(--surface-2); border-top-color: var(--accent);
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
   #overlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
   @media (max-width: 760px) {
     .layout { flex-direction: column; padding: 6px; gap: 6px; }
@@ -1237,6 +1254,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 <div id="overlay"><img id="overlayImg" alt=""></div>
+<div id="busy"><div id="busyBox"><div class="spinner"></div>通信中…</div></div>
 <script>
 // テーマ: 既定はOS設定、ボタンで切替えて保存する
 try {
@@ -1505,41 +1523,62 @@ async function submit(source) {
     : data.images.find(i => !i.labeled);
   if (next) select(next.name, { skipRefresh: true });
 }
+let busyDepth = 0;
+async function withBusy(fn) {
+  busyDepth += 1;
+  document.getElementById('busy').classList.add('open');
+  try {
+    return await fn();
+  } finally {
+    busyDepth -= 1;
+    if (busyDepth <= 0) {
+      busyDepth = 0;
+      document.getElementById('busy').classList.remove('open');
+    }
+  }
+}
 async function goNext() {
   const data = await refresh({ light: true });
   const next = myRole !== 'owner'
     ? queueItems.find(i => i.name !== current)
     : (data.images || []).find(i => !i.labeled && i.name !== current);
-  if (next) select(next.name, { skipRefresh: true });
+  if (next) await select(next.name, { skipRefresh: true });
 }
-document.getElementById('skip').onclick = async () => {
+document.getElementById('skip').onclick = () => {
   if (!current) return;
-  await api('/api/queue/skip', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ name: current }) });
-  goNext();
+  withBusy(async () => {
+    await api('/api/queue/skip', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ name: current }) });
+    await goNext();
+  });
 };
-document.getElementById('notResultBtn').onclick = async () => {
+document.getElementById('notResultBtn').onclick = () => {
   if (!current) return;
-  const r = await api('/api/not-result/' + encodeURIComponent(current), { method: 'POST' });
-  if (r.ok) {
-    document.getElementById('msg').textContent =
-      '申告したよ（左の「リザルトでない申告」から取り消せる）';
-    goNext();
-  }
+  withBusy(async () => {
+    const r = await api('/api/not-result/' + encodeURIComponent(current), { method: 'POST' });
+    if (r.ok) {
+      document.getElementById('msg').textContent =
+        '申告したよ（左の「リザルトでない申告」から取り消せる）';
+      await goNext();
+    }
+  });
 };
-document.getElementById('save').onclick = () => submit('manual');
-document.getElementById('confirm').onclick = () => submit('ocr-confirmed');
-document.getElementById('unlabel').onclick = async () => {
+document.getElementById('save').onclick = () => withBusy(() => submit('manual'));
+document.getElementById('confirm').onclick = () => withBusy(() => submit('ocr-confirmed'));
+document.getElementById('unlabel').onclick = () => withBusy(async () => {
   const r = await api('/api/labels/' + encodeURIComponent(current), { method: 'DELETE' });
   const j = await r.json();
   await select(current);
   if (j.discord_edit === 'ok') document.getElementById('msg').textContent = 'ラベルを消して、Discord のメッセージも元の表示に戻したよ';
   else if (j.discord_edit) document.getElementById('msg').textContent = 'ラベルは消したけど、Discord のメッセージは戻せてないよ: ' + j.discord_edit;
-};
-document.getElementById('discard').onclick = async () => {
-  await api('/api/discard/' + encodeURIComponent(current), { method: 'POST' });
-  goNext();
+});
+document.getElementById('discard').onclick = () => {
+  if (!current) return;
+  withBusy(async () => {
+    await api('/api/discard/' + encodeURIComponent(current), { method: 'POST' });
+    await goNext();
+  });
 };
 function fmtRate(x) { return x.rate === null ? 'n/a' : (x.rate * 100).toFixed(1) + '%'; }
 function renderStats(m, label) {
