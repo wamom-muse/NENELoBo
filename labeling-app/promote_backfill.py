@@ -10,6 +10,12 @@ OCR 実行中でも、予測サイドカー（<画像名>.ocr.json）が書か�
 例（labeling-app コンテナ内）:
   python promote_backfill.py                 # 件数確認だけ
   python promote_backfill.py --execute --limit 200
+  # 曲名・難易度が合っていても判定数がずれる場合があるため、
+  # 整合性OKも含めて昇格するなら階層を指定する
+  python promote_backfill.py --execute --tiers 0,1,2 --limit 500
+  # OCR全完了後の掃除（昇格済みのコピーをバックフィル側から消す）
+  python promote_backfill.py --cleanup
+  python promote_backfill.py --cleanup --execute
 """
 import argparse
 import hashlib
@@ -140,6 +146,34 @@ def promote(candidates, dest, limit, execute):
     return selected
 
 
+def cleanup_candidates(sources, dest):
+    """昇格済み（dest に同一ハッシュの画像＋サイドカーがある）元画像一覧。
+
+    OCR 実行中に消すとバックフィルの再開判定（サイドカーの有無）が
+    壊れて再取得・再OCRになるため、掃除は OCR 全完了後に行うこと。
+    """
+    dest = Path(dest)
+    dest_hashes = set()
+    if dest.is_dir():
+        for p in dest.iterdir():
+            if (p.is_file() and p.suffix.lower() in IMAGE_EXTS
+                    and Path(str(p) + ".ocr.json").is_file()):
+                dest_hashes.add(sha256_file(p))
+    targets = []
+    for source in sources:
+        source = Path(source)
+        if not source.is_dir():
+            continue
+        for p in sorted(source.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+                continue
+            if not Path(str(p) + ".ocr.json").is_file():
+                continue
+            if sha256_file(p) in dest_hashes:
+                targets.append(p)
+    return targets
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="バックフィル画像を labeling/images へ昇格する")
@@ -154,10 +188,26 @@ def main(argv=None):
                         help="整合性OKもサンプルとしてこの件数まで含める")
     parser.add_argument("--execute", action="store_true",
                         help="実際にコピーする（無指定は dry-run）")
+    parser.add_argument("--cleanup", action="store_true",
+                        help="昇格済み画像をバックフィル側から削除する"
+                             "（OCR全完了後に使う。既定は dry-run）")
     args = parser.parse_args(argv)
 
     tiers = {int(t) for t in args.tiers.split(",") if t.strip() != ""}
     sources = args.sources or DEFAULT_SOURCES
+    if args.cleanup:
+        targets = cleanup_candidates(sources, args.dest)
+        total_bytes = sum(p.stat().st_size for p in targets)
+        mode = "削除" if args.execute else "dry-run（削除予定）"
+        print(f"{mode}: {len(targets)} 件 / {total_bytes / 1024**3:.2f} GiB")
+        if args.execute:
+            for p in targets:
+                Path(str(p) + ".ocr.json").unlink(missing_ok=True)
+                p.unlink(missing_ok=True)
+        elif targets:
+            print("実際に削除するには --cleanup --execute を付けて"
+                  "再実行してください（OCR全完了後に行うこと）")
+        return 0
     candidates, stats = collect_candidates(
         sources, args.dest, tiers, args.include_ok)
     selected = promote(candidates, args.dest, args.limit, args.execute)

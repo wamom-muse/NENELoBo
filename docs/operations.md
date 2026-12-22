@@ -371,6 +371,13 @@ docker compose -f docker-compose.prod.yml exec labeling-app python promote_backf
 ```
 
 `--include-ok N` で整合性OKもサンプルとして含められる。
+曲名・難易度が合っていても判定数がずれる場合があるため、
+全件を教師データにする場合は `--tiers 0,1,2` で整合性OKも
+昇格対象にできる（キューの優先順位は失敗ケースが先）。
+昇格はコピーであり、元画像の削除は OCR 全完了後に
+`promote_backfill.py --cleanup`（dry-run）→
+`--cleanup --execute` で行う。OCR 実行中に消すと再開判定が
+壊れて再取得・再OCRになるため、掃除は最後にまとめて行う。
 
 ## 画像ハッシュキャッシュ
 
