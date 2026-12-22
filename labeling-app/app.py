@@ -1764,7 +1764,7 @@ async function select(name, opts = {}) {
       addPlayerRow();
     }
   }
-  if (!opts.skipRefresh) await refresh({ light: true });
+  // 一覧の再取得はしない（サムネイル再読み込みの原因になる）
 }
 setInterval(() => { refresh().catch(() => {}); }, 60000);
 // 担当ロックは編集中に定期更新する（15分で切れて他人に回らないように）
@@ -2082,7 +2082,7 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     if selected:
         _invalidate_list_cache()
         # 次に表示されそうな分だけ中サイズとサムネイルを先に作っておく
-        for item in selected[:20]:
+        for item in selected[:5]:
             _resized_path(item["name"], MEDIUM_DIR, 1440, 82)
             _resized_path(item["name"], THUMBS_DIR, 320, 70)
     return len(selected)
