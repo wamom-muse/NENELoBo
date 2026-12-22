@@ -991,7 +991,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   header h1 { font-size: 16px; margin: 0; white-space: nowrap; }
   #progress { font-weight: bold; font-size: 13px; white-space: nowrap; }
-  #stats { font-size: 12px; color: #444; flex: 1; min-width: 200px; }
+  #stats {
+    display: none; flex-basis: 100%; font-size: 12px; color: #444;
+    background: #f0f0f4; border-radius: 6px; padding: 6px 10px;
+  }
+  #stats.open { display: block; }
   .replay-controls { display: flex; gap: 6px; align-items: center; }
   .replay-controls select { padding: 5px; font-size: 13px; }
   .layout { flex: 1; min-height: 0; display: flex; gap: 10px; padding: 10px; }
@@ -1102,6 +1106,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="progress">読み込み中…</div>
   <div id="progressBarWrap"><div id="progressBar"></div></div>
   <div id="whoami" style="font-size:12px;color:#555"></div>
+  <button class="sub" id="statsToggle" type="button">精度</button>
+  <button class="sub" id="statsCopy" type="button">精度をコピー</button>
   <div id="stats"></div>
   <div class="replay-controls" id="replayControls">
     <select id="replayLimit" title="リプレイ件数（手入力ラベル優先）">
@@ -1470,7 +1476,22 @@ function renderStats(m, label) {
     text += `（全${m.replay.total_labels}件中 手入力${m.replay.manual_selected}件＋予測確定${m.replay.confirmed_selected}件を選別）`;
   }
   document.getElementById('stats').innerHTML = text;
+  statsPlainText = document.getElementById('stats').textContent;
 }
+let statsPlainText = '';
+document.getElementById('statsToggle').onclick = () => {
+  document.getElementById('stats').classList.toggle('open');
+};
+document.getElementById('statsCopy').onclick = async (ev) => {
+  const btn = ev.currentTarget;
+  try {
+    await navigator.clipboard.writeText(statsPlainText || '精度データなし');
+    btn.textContent = 'コピーしたよ';
+  } catch (e) {
+    btn.textContent = 'コピー失敗';
+  }
+  setTimeout(() => { btn.textContent = '精度をコピー'; }, 1500);
+};
 async function loadStats() {
   try {
     const m = await (await api('/api/evaluate')).json();
@@ -1507,6 +1528,8 @@ async function init() {
   if (myRole !== 'owner') {
     document.getElementById('replayControls').style.display = 'none';
     document.getElementById('stats').style.display = 'none';
+    document.getElementById('statsToggle').style.display = 'none';
+    document.getElementById('statsCopy').style.display = 'none';
     document.getElementById('doneTitle').style.display = 'none';
     document.getElementById('done').style.display = 'none';
     document.getElementById('discardedTitle').style.display = 'none';
