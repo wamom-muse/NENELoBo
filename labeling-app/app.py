@@ -318,6 +318,11 @@ def safe_image_path(name: str) -> Path | None:
     return p
 
 
+@app.route("/favicon.ico")
+def favicon():
+    return "", 204
+
+
 @app.route("/")
 def index():
     return render_template_string(INDEX_HTML)
@@ -1571,7 +1576,7 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     if limit is None:
         limit = int(os.environ.get("LABELING_AUTO_PROMOTE_LIMIT", "200"))
     candidates, _stats = promote_backfill.collect_candidates(
-        sources, dest, {0, 1, 2}, 0)
+        sources, dest, {0, 1, 2}, 0, limit=limit)
     selected = promote_backfill.promote(candidates, dest, limit, True)
     return len(selected)
 
