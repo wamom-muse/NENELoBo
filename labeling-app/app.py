@@ -1366,7 +1366,7 @@ async function refresh(opts = {}) {
         <span class="badge pred">${i.reason}</span></div>
       </div>`).join('') || '<div class="nm">（なし）</div>';
     document.querySelectorAll('#pending .thumb').forEach(
-      el => el.onclick = () => select(el.dataset.name));
+      el => el.onclick = () => withBusy(() => select(el.dataset.name)));
     return data;
   }
   const [data, queueData] = await Promise.all([
@@ -1393,7 +1393,7 @@ async function refresh(opts = {}) {
     `入力済み（直近 ${doneItems.length} / ${data.labeled} 件）`;
   document.getElementById('done').innerHTML = mk(doneItems);
   document.querySelectorAll('#pending .thumb, #done .thumb').forEach(
-    el => el.onclick = () => select(el.dataset.name));
+    el => el.onclick = () => withBusy(() => select(el.dataset.name)));
   if (opts.light) return data;
   const disc = await (await api('/api/discarded')).json();
   document.getElementById('discarded').innerHTML = disc.images.slice(-20).reverse().map(i => `
