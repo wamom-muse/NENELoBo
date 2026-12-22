@@ -280,6 +280,29 @@ docker compose -f docker-compose.prod.yml exec labeling-app python scan_old_card
 （カンマ区切り）で追加する。履歴取得は `--max-pages`（既定3ページ＝
 チャンネルごと最大300件）で調整できる。
 
+## リザルトチャンネル履歴の件数調査
+
+教師データ拡充（過去のリザルト画像の大量取得）を検討するための
+事前調査。画像はダウンロードせず、メッセージのメタデータだけを
+遡って集計する（月別の投稿数・人間の画像枚数・容量・形式・
+アスペクト比と、ダウンロード容量と OCR 所要時間の概算）。
+投稿者名やメッセージ本文は出力しない。
+
+bot コンテナ内で実行する（`DISCORD_TOKEN` と
+`OCR_ALWAYS_CHANNEL_ID` を .env から読む。Bot に「チャンネルを
+見る」「メッセージ履歴を読む」権限が必要）:
+
+```bash
+docker compose -f docker-compose.prod.yml exec bot node count-result-history.js
+docker compose -f docker-compose.prod.yml exec bot node count-result-history.js --since all --json
+```
+
+既定では `OCR_ALWAYS_CHANNEL_ID` の先頭チャンネルを3年前まで遡る。
+`--channel <id>` で対象変更、`--since YYYY-MM-DD|all` と
+`--until YYYY-MM-DD` で期間指定、`--max-messages N` で上限、
+`--delay-ms N` でページ間の待ち時間（既定200ms）を調整できる。
+途中で失敗した場合は、それまでの集計を出して終了する。
+
 ## bot-mini の外部公開
 
 bot-mini は外部サーバーへ招待して使ってもらう想定の軽量版。
