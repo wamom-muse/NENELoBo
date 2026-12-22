@@ -2093,11 +2093,25 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     selected = promote_backfill.promote(candidates, dest, limit, True)
     if selected:
         _invalidate_list_cache()
-        # 次に表示されそうな分だけ中サイズとサムネイルを先に作っておく
-        for item in selected[:5]:
-            _resized_path(item["name"], MEDIUM_DIR, 1440, 82)
-            _resized_path(item["name"], THUMBS_DIR, 320, 70)
+    # キュー先頭（tier順・OCRした古い順）の中サイズとサムネイルを
+    # 先に作っておく。昇格した分ではなく、次に表示される順に合わせる
+    for name in _queue_head_names(20):
+        _resized_path(name, MEDIUM_DIR, 1440, 82)
+        _resized_path(name, THUMBS_DIR, 320, 70)
     return len(selected)
+
+
+def _queue_head_names(limit=20):
+    not_result = load_not_result()
+    rows = []
+    for item in _cached_list_images():
+        if item["labeled"] or item["name"] in not_result:
+            continue
+        tier, _reason, ocr_at = _queue_tier_cached(item["name"])
+        rows.append((tier, ocr_at if ocr_at is not None else float("inf"),
+                     item["name"]))
+    rows.sort()
+    return [name for _tier, _at, name in rows[:limit]]
 
 
 def _auto_promote_loop(interval):
