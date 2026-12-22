@@ -69,7 +69,7 @@ def load_json(path):
 
 
 def collect_candidates(sources, dest, tiers, include_ok, limit=0,
-                       write_cache=True):
+                       write_cache=True, exclude_dirs=()):
     """昇格候補と除外内訳を返す。
 
     戻り値: (candidates, stats)
@@ -110,6 +110,16 @@ def collect_candidates(sources, dest, tiers, include_ok, limit=0,
                 os.replace(tmp, cache_path)
             except OSError:
                 pass
+
+    # 対象外へ移した画像が自動昇格で戻ってこないよう、除外先も見る
+    for ex in exclude_dirs:
+        ex = Path(ex)
+        if not ex.is_dir():
+            continue
+        for p in ex.iterdir():
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+                existing_names.add(p.name)
+                existing_hashes.add(sha256_file(p))
 
     stats = {
         "no_sidecar": 0,      # OCR未完了
