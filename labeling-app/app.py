@@ -676,7 +676,7 @@ def serve_medium(name):
 
 @app.route("/api/titles")
 def api_titles():
-    # 曲名候補のみ返す（レベルは保存も表示もしないため levels は返さない）
+    # 曲名と読み（ひらがな）を返す。読みは song-pronu 生成データから。
     titles = []
     try:
         with open(MUSICS_JSON, encoding="utf-8") as f:
@@ -684,7 +684,19 @@ def api_titles():
         titles = [s["title"] for s in musics if s.get("title")]
     except Exception:
         titles = []
-    return jsonify({"titles": titles})
+    readings = {}
+    try:
+        pron_path = MUSICS_JSON.parent / "song_pronunciation.json"
+        with open(pron_path, encoding="utf-8") as f:
+            for song in json.load(f):
+                if song.get("title") and song.get("songPronunciation"):
+                    readings[song["title"]] = song["songPronunciation"]
+    except Exception:
+        readings = {}
+    return jsonify({"titles": [
+        {"title": title, "reading": readings.get(title, "")}
+        for title in titles
+    ]})
 
 
 @app.route("/api/predictions/<name>")
@@ -1144,6 +1156,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
     background: var(--surface); color: var(--text);
   }
   .field input, .field select { width: 100%; }
+  .field { position: relative; }
+  #titleSuggest {
+    position: absolute; top: 100%; left: 0; right: 0; z-index: 30;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 6px; max-height: 240px; overflow-y: auto; display: none;
+    box-shadow: 0 8px 24px rgba(0,0,0,.3);
+  }
+  #titleSuggest.open { display: block; }
+  #titleSuggest div {
+    padding: 8px 10px; cursor: pointer; font-size: 14px;
+    display: flex; justify-content: space-between; gap: 10px;
+  }
+  #titleSuggest div:hover, #titleSuggest div.active { background: var(--surface-2); }
+  #titleSuggest .reading { color: var(--muted); font-size: 12px; }
   .tableWrap { overflow-x: auto; max-width: 100%; }
   table { border-collapse: collapse; }
   th, td { border: 1px solid var(--border); padding: 2px 3px; font-size: 12px; text-align: center; }
@@ -1291,8 +1317,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="row">
           <div class="field grow">
             <label>曲名</label>
-            <input type="text" id="song_title" list="titles" placeholder="曲名">
-            <datalist id="titles"></datalist>
+            <input type="text" id="song_title" placeholder="曲名（ひらがな読みでも検索可）" autocomplete="off">
+            <div id="titleSuggest"></div>
           </div>
           <div class="field">
             <label>判定数（難易度はプレイヤーごと）</label>
@@ -1391,11 +1417,65 @@ function badge(i) {
   return '';
 }
 
+let titleList = [];
+function normalizeSearch(s) {
+  return (s || '').toLowerCase()
+    .replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
+    .replace(/[\s・!！?？.,、。'’"“”\-ー〜~]/g, '');
+}
 async function loadTitles() {
   const data = await (await api('/api/titles')).json();
   const titles = Array.isArray(data) ? data : (data.titles || []);
-  document.getElementById('titles').innerHTML = titles.map(t => `<option value="${t.replace(/"/g,'&quot;')}">`).join('');
+  titleList = titles.map(t => typeof t === 'string'
+    ? { title: t, reading: '' } : t);
 }
+function setupTitleSuggest() {
+  const input = document.getElementById('song_title');
+  const box = document.getElementById('titleSuggest');
+  let active = -1;
+  function render() {
+    const q = normalizeSearch(input.value);
+    if (!q) { box.classList.remove('open'); return; }
+    const hits = titleList.filter(t =>
+      normalizeSearch(t.title).includes(q)
+      || normalizeSearch(t.reading).includes(q)).slice(0, 30);
+    if (!hits.length) { box.classList.remove('open'); return; }
+    box.innerHTML = hits.map((t, i) =>
+      `<div data-i="${i}" class="${i === active ? 'active' : ''}">`
+      + `<span>${t.title}</span>`
+      + (t.reading ? `<span class="reading">${t.reading}</span>` : '')
+      + `</div>`).join('');
+    box.classList.add('open');
+    box.querySelectorAll('div[data-i]').forEach(el => {
+      el.onmousedown = (ev) => {
+        ev.preventDefault();
+        input.value = hits[Number(el.dataset.i)].title;
+        box.classList.remove('open');
+        input.dispatchEvent(new Event('input'));
+      };
+    });
+    box._hits = hits;
+  }
+  input.addEventListener('input', () => { active = -1; render(); });
+  input.addEventListener('focus', render);
+  input.addEventListener('blur', () => setTimeout(
+    () => box.classList.remove('open'), 150));
+  input.addEventListener('keydown', (ev) => {
+    const hits = box._hits || [];
+    if (!box.classList.contains('open') || !hits.length) return;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      active = (active + (ev.key === 'ArrowDown' ? 1 : -1) + hits.length)
+        % hits.length;
+      render();
+    } else if (ev.key === 'Enter' && active >= 0) {
+      ev.preventDefault();
+      input.value = hits[active].title;
+      box.classList.remove('open');
+    }
+  });
+}
+setupTitleSuggest();
 async function loadRanking() {
   try {
     const data = await (await api('/api/ranking')).json();
