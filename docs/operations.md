@@ -303,6 +303,41 @@ docker compose -f docker-compose.prod.yml exec bot node count-result-history.js 
 `--delay-ms N` でページ間の待ち時間（既定200ms）を調整できる。
 途中で失敗した場合は、それまでの集計を出して終了する。
 
+### 過去画像の取得＋OCRバッチ
+
+件数調査で規模を確認したら、`backfill-result-history.js` で
+人間の画像だけを取得し、低優先度（`X-Nenelobo-Source:
+labeling-app`）で OCR を回して、曲名null・難易度null・整合性NGの
+割合を月別・アスペクト比別・形式別に集計する。保存先は既定で
+`/app/data/backfill`（`manifest.json` と `images/`。
+labeling-app の教師データとは分ける）。保存形式は教師データと
+揃えてあり、ファイル名は投稿日時＋メッセージID＋添付ID、PNG は
+ロスレスWebPに変換して小さい場合のみWebPで保存（JPEG/WebPは
+そのまま）、予測は画像の隣に `<画像名>.ocr.json` サイドカーで
+置く。選んだ分をそのまま `labeling/images` へ移せば教師データ
+としてラベリングできる。サイドカーの有無がチェックポイントに
+なるので、途中で止めても同じコマンドの再実行で続きから処理
+できる。署名付き添付URLは保存せず、再開時はメッセージを
+取り直して新しいURLを得る。
+
+```bash
+# 試しに50枚だけ
+docker compose -f docker-compose.prod.yml exec bot node backfill-result-history.js --limit 50
+# 全件（夜間など空いている時間に。2026-12-22調査では2748枚・OCR概算2.7〜3.8時間）
+docker compose -f docker-compose.prod.yml exec bot node backfill-result-history.js
+# 集計だけ見直す（Discordログインなし）
+docker compose -f docker-compose.prod.yml exec bot node backfill-result-history.js --report-only
+```
+
+`--order newest|oldest`（処理順、既定は新しい順。途中停止しても
+直近分から揃う）、`--collect-only`（manifest作成のみ）、`--download-only`、
+`--ocr-only`（取得済み画像へのOCRのみ）、`--concurrency N`
+（既定2）、`--refresh-manifest`（履歴を取り直す）、
+`--out-dir DIR`、`--since` / `--until` / `--channel` が使える。
+OCR の 429/503 は `retry_after` を尊重して再試行する。
+メンバー投稿画像の取得になるため、実行前にサーバーで告知し、
+削除希望に対応できるようにしておくこと。
+
 ## bot-mini の外部公開
 
 bot-mini は外部サーバーへ招待して使ってもらう想定の軽量版。
