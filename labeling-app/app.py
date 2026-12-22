@@ -1340,8 +1340,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div id="done"></div>
       <h2>リザルトでない申告</h2>
       <div id="notResult"></div>
-      <h2 id="discardedTitle">対象外</h2>
-      <div id="discarded"></div>
+      <h2 id="discardedTitle" style="cursor:pointer">対象外（クリックで表示）</h2>
+      <div id="discarded" style="display:none"></div>
     </div>
     <div id="rankingBox">
       <h2>貢献ランキング</h2>
@@ -1645,7 +1645,17 @@ async function refresh(opts = {}) {
   document.querySelectorAll('#pending .thumb, #done .thumb').forEach(
     el => el.onclick = () => withBusy(() => select(el.dataset.name)));
   if (opts.light) return data;
+  // 対象外は開いたときだけ取得・描画する（通信量削減）
+  if (document.getElementById('discarded').style.display !== 'none') {
+    await loadDiscarded();
+  }
+  loadStats();
+  return data;
+}
+async function loadDiscarded() {
   const disc = await (await api('/api/discarded')).json();
+  document.getElementById('discardedTitle').textContent =
+    `対象外（${disc.count} 件・クリックで隠す）`;
   document.getElementById('discarded').innerHTML = disc.images.slice(-20).reverse().map(i => `
     <div class="thumb">
       <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
@@ -1656,9 +1666,19 @@ async function refresh(opts = {}) {
     await api('/api/restore/' + encodeURIComponent(b.dataset.restore), { method: 'POST' });
     refresh();
   });
-  loadStats();
-  return data;
 }
+document.getElementById('discardedTitle').onclick = async () => {
+  const el = document.getElementById('discarded');
+  if (el.style.display === 'none') {
+    el.style.display = '';
+    await loadDiscarded();
+  } else {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    document.getElementById('discardedTitle').textContent =
+      '対象外（クリックで表示）';
+  }
+};
 function addPlayerRow(values = {}) {
   const tbody = document.querySelector('#players tbody');
   if (tbody.rows.length >= 5) return;
