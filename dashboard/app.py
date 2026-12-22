@@ -775,17 +775,25 @@ def create_app(config=None):
                 data = resp.read()
                 status = resp.status
                 content_type = resp.headers.get("Content-Type")
+                upstream_cache = resp.headers.get("Cache-Control")
         except urllib.error.HTTPError as e:
             data = e.read()
             status = e.code
             content_type = e.headers.get("Content-Type") if e.headers else None
+            upstream_cache = None
         except Exception as e:
             app.logger.warning("labeling-app 中継に失敗: %s", e)
             return {"error": "labeling_app_unavailable"}, 502
         response = app.response_class(data, status=status)
         if content_type:
             response.headers["Content-Type"] = content_type
-        response.headers["Cache-Control"] = "private, no-store"
+        # 画像・サムネイルは上流のキャッシュ指示を通す
+        # （全部 no-store にすると一覧再描画のたび全サムネイル再取得になる）
+        if (upstream_cache and request.method == "GET" and path.startswith(
+                ("thumbs/", "medium/", "images/"))):
+            response.headers["Cache-Control"] = upstream_cache
+        else:
+            response.headers["Cache-Control"] = "private, no-store"
         return response
 
     @app.route("/healthz")

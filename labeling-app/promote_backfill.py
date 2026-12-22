@@ -116,10 +116,29 @@ def collect_candidates(sources, dest, tiers, include_ok, limit=0,
         ex = Path(ex)
         if not ex.is_dir():
             continue
+        ex_cache_path = ex / ".hash-cache.json"
+        ex_cache = load_json(ex_cache_path) or {}
+        ex_dirty = False
         for p in ex.iterdir():
             if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
                 existing_names.add(p.name)
-                existing_hashes.add(sha256_file(p))
+                st = p.stat()
+                ent = ex_cache.get(p.name)
+                if (isinstance(ent, dict) and ent.get("size") == st.st_size
+                        and ent.get("mtime") == st.st_mtime):
+                    existing_hashes.add(ent["hash"])
+                else:
+                    h = sha256_file(p)
+                    existing_hashes.add(h)
+                    ex_cache[p.name] = {"size": st.st_size,
+                                        "mtime": st.st_mtime, "hash": h}
+                    ex_dirty = True
+        if ex_dirty and write_cache:
+            try:
+                ex_cache_path.write_text(
+                    json.dumps(ex_cache), encoding="utf-8")
+            except OSError:
+                pass
 
     stats = {
         "no_sidecar": 0,      # OCR未完了
