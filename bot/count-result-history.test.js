@@ -85,13 +85,15 @@ test('normalizeMessage は discord.js の Message 形式を変換する', () => 
     id: '123',
     createdTimestamp: 1700000000000,
     author: { id: 'u1', bot: false },
-    attachments: new Map([['a1', img()]]),
+    attachments: new Map([['a1', img({ id: 'att1', url: 'https://example.invalid/a.png' })]]),
   };
   const record = normalizeMessage(message);
   assert.equal(record.id, '123');
   assert.equal(record.authorBot, false);
   assert.equal(record.attachments.length, 1);
   assert.equal(record.attachments[0].contentType, 'image/png');
+  assert.equal(record.attachments[0].id, 'att1');
+  assert.equal(record.attachments[0].url, 'https://example.invalid/a.png');
 });
 
 function makeRecords(count, startTs, stepMs = 60_000) {
@@ -209,4 +211,18 @@ test('formatReport は月別行を含むテキストを返す', () => {
   const text = formatReport(finalizeStats(stats, { channelId: '1', channelName: 'result' }));
   assert.match(text, /リザルトチャンネル履歴 件数調査/);
   assert.match(text, /2026-12: 1 \/ 1 \/ 1 \//);
+});
+
+test('surveyHistory は onRecord で集計対象レコードを渡す', async () => {
+  const all = makeRecords(150, Date.UTC(2026, 11, 1));
+  const fetchPage = async (before) => {
+    const start = before === undefined
+      ? 0
+      : all.findIndex((r) => r.id === before) + 1;
+    return all.slice(start, start + 100);
+  };
+  const seen = [];
+  await surveyHistory(fetchPage, { delayMs: 0, onRecord: (r) => seen.push(r.id) });
+  assert.equal(seen.length, 150);
+  assert.equal(seen[0], all[0].id);
 });
