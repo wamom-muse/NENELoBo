@@ -1395,9 +1395,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <div id="bulkPanel">
   <div id="bulkHead">
     <b id="bulkTitle">リザルトでないものを一括選択</b>
-    <button class="sub" id="bulkModeReport" type="button">申告する</button>
-    <button class="sub" id="bulkModeUnreport" type="button">申告を外す</button>
-    <button class="sub" id="bulkModeDiscard" type="button">対象外へ（オーナー）</button>
     <span id="bulkCount"></span>
     <button class="sub" id="bulkClose" type="button">閉じる</button>
     <button id="bulkSubmit" type="button">選択したものを申告</button>
@@ -1603,6 +1600,9 @@ async function refresh(opts = {}) {
   if (!opts.light) {
     loadRanking();
     loadNotResult();
+  }
+  if (myRole === 'owner') {
+    document.getElementById('bulkReportBtn').textContent = '申告確認';
   }
   if (myRole !== 'owner') {
     // member は優先キュー中心。オーナー専用一覧・評価は出さない
@@ -1826,45 +1826,62 @@ async function goNext() {
   const next = pool.find(i => i.cached) || pool[0];
   if (next) await select(next.name, { skipRefresh: true });
 }
-// 一括申告: 未入力サムネイルを並べてまとめて選択・申告する
+// 一括画面:
+//  鯖民: 未確認画像から「リザルトでない」ものを選んで申告
+//  オーナー: 申告済み画像から「リザルトである」ものを選ぶと、
+//            選択分は申告取り下げ、残りは対象外へ移る
 const bulkSelected = new Set();
+let bulkItems = [];
 function bulkUpdateCount() {
   document.getElementById('bulkCount').textContent =
     bulkSelected.size ? `${bulkSelected.size} 件選択中` : '';
-  document.getElementById('bulkSubmit').disabled = !bulkSelected.size;
+  document.getElementById('bulkSubmit').disabled =
+    myRole === 'owner' ? !bulkItems.length : !bulkSelected.size;
 }
-let bulkMode = 'report';
-async function openBulk(mode) {
-  bulkMode = mode;
+async function openBulk() {
   const panel = document.getElementById('bulkPanel');
   const grid = document.getElementById('bulkGrid');
-  document.getElementById('bulkTitle').textContent =
-    mode === 'report' ? 'リザルトでないものを一括選択'
-    : mode === 'unreport' ? '申告を外すものを一括選択'
-    : '対象外へ移すものを一括選択';
-  document.getElementById('bulkSubmit').textContent =
-    mode === 'report' ? '選択したものを申告'
-    : mode === 'unreport' ? '選択したものの申告を外す'
-    : '選択したものを対象外へ';
+  const owner = myRole === 'owner';
+  document.getElementById('bulkTitle').textContent = owner
+    ? '申告済みから「リザルトである」ものを選択（残りは対象外へ）'
+    : 'リザルトでないものを選択して申告';
+  document.getElementById('bulkSubmit').textContent = owner
+    ? '選択分を取り下げ、残りを対象外へ' : '選択したものを申告';
   bulkSelected.clear();
+  bulkItems = [];
   bulkUpdateCount();
   grid.innerHTML = '読み込み中…';
   panel.classList.add('open');
-  let items;
-  if (mode !== 'unreport') {
-    const data = await (await api('/api/queue?limit=100')).json();
-    items = data.queue || [];
-  } else {
+  if (owner) {
     const data = await (await api('/api/not-result')).json();
-    items = data.items || [];
+    bulkItems = data.items || [];
+  } else {
+    const data = await (await api('/api/queue?limit=100')).json();
+    bulkItems = data.queue || [];
   }
-  grid.innerHTML = items.map(i => `
+  grid.innerHTML = bulkItems.map(i => `
     <div class="bulkItem" data-name="${i.name}">
-      <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
+      <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy" draggable="false">
       <div class="nm">${displayDate(i.name)}</div>
     </div>`).join('') || '（対象なし）';
+  bulkUpdateCount();
   grid.querySelectorAll('.bulkItem').forEach(el => {
+    let timer = null;
+    let longPressed = false;
+    el.addEventListener('pointerdown', () => {
+      longPressed = false;
+      timer = setTimeout(() => {
+        longPressed = true;
+        document.getElementById('overlayImg').src =
+          BASE + 'images/' + encodeURIComponent(el.dataset.name);
+        document.getElementById('overlay').style.display = 'flex';
+      }, 500);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev =>
+      el.addEventListener(ev, () => clearTimeout(timer)));
+    el.addEventListener('contextmenu', ev => ev.preventDefault());
     el.onclick = () => {
+      if (longPressed) { longPressed = false; return; }
       const name = el.dataset.name;
       if (bulkSelected.has(name)) bulkSelected.delete(name);
       else bulkSelected.add(name);
@@ -1873,27 +1890,37 @@ async function openBulk(mode) {
     };
   });
 }
-document.getElementById('bulkReportBtn').onclick = () => openBulk('report');
-document.getElementById('bulkModeReport').onclick = () => openBulk('report');
-document.getElementById('bulkModeUnreport').onclick = () => openBulk('unreport');
-document.getElementById('bulkModeDiscard').onclick = () => openBulk('discard');
+document.getElementById('bulkReportBtn').onclick = openBulk;
 document.getElementById('bulkClose').onclick = () =>
   document.getElementById('bulkPanel').classList.remove('open');
 document.getElementById('bulkSubmit').onclick = () => withBusy(async () => {
   let ok = 0;
-  for (const name of bulkSelected) {
-    const path = bulkMode === 'discard'
-      ? '/api/discard/' + encodeURIComponent(name)
-      : '/api/not-result/' + encodeURIComponent(name);
-    const r = await api(path,
-      { method: bulkMode === 'unreport' ? 'DELETE' : 'POST' });
-    if (r.ok) ok += 1;
+  if (myRole === 'owner') {
+    const keep = bulkItems.filter(i => bulkSelected.has(i.name));
+    const drop = bulkItems.filter(i => !bulkSelected.has(i.name));
+    if (!confirm(`選択した ${keep.length} 件の申告を取り下げ、`
+        + `残り ${drop.length} 件を対象外へ移すよ。いい？`)) return;
+    for (const i of keep) {
+      const r = await api('/api/not-result/' + encodeURIComponent(i.name),
+        { method: 'DELETE' });
+      if (r.ok) ok += 1;
+    }
+    for (const i of drop) {
+      const r = await api('/api/discard/' + encodeURIComponent(i.name),
+        { method: 'POST' });
+      if (r.ok) ok += 1;
+    }
+    document.getElementById('msg').textContent =
+      `${keep.length} 件を取り下げ、${drop.length} 件を対象外へ移したよ`;
+  } else {
+    for (const name of bulkSelected) {
+      const r = await api('/api/not-result/' + encodeURIComponent(name),
+        { method: 'POST' });
+      if (r.ok) ok += 1;
+    }
+    document.getElementById('msg').textContent = `${ok} 件を申告したよ`;
   }
   document.getElementById('bulkPanel').classList.remove('open');
-  document.getElementById('msg').textContent =
-    bulkMode === 'report' ? `${ok} 件を申告したよ`
-    : bulkMode === 'unreport' ? `${ok} 件の申告を外したよ`
-    : `${ok} 件を対象外へ移したよ`;
   await refresh();
 });
 document.getElementById('skip').onclick = () => {
@@ -1996,6 +2023,9 @@ async function init() {
     document.getElementById('whoami').textContent =
       (me.username ? me.username + '（' + roleLabel + '）' : roleLabel);
   } catch (e) { /* me 取得失敗時は owner 表示のまま */ }
+  if (myRole === 'owner') {
+    document.getElementById('bulkReportBtn').textContent = '申告確認';
+  }
   if (myRole !== 'owner') {
     document.getElementById('replayControls').style.display = 'none';
     document.getElementById('stats').style.display = 'none';
@@ -2007,7 +2037,6 @@ async function init() {
     document.getElementById('discarded').style.display = 'none';
     document.getElementById('unlabel').style.display = 'none';
     document.getElementById('discard').style.display = 'none';
-    document.getElementById('bulkModeDiscard').style.display = 'none';
     document.getElementById('pendingTitle').textContent = '優先キュー';
   }
   const data = await refresh({ light: true });
