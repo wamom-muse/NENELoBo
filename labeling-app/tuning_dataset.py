@@ -36,6 +36,7 @@ import label_format
 from evaluation import COUNT_KEYS, IMAGE_EXTS, evaluate_pairs
 
 DATASET_VERSION = "phase0-2026-12-23.2"
+REPORT_FORMAT_VERSION = 2
 DEFAULT_RECENT_DAYS = 180
 DEFAULT_NEAR_DUPLICATE_THRESHOLD = 6  # 512bit 知覚ハッシュのハミング距離
 # 同一画像の再圧縮・リサイズ・軽いノイズは合成検証で距離0〜1程度に
@@ -44,6 +45,81 @@ DEFAULT_NEAR_DUPLICATE_THRESHOLD = 6  # 512bit 知覚ハッシュのハミング
 NEAR_DUPLICATE_ASPECT_TOLERANCE = 0.03
 NEAR_DUPLICATE_MAX_UNIQUE_SHA = 25
 SPLITS = ("dev", "validation", "test")
+SLICE_DIMENSIONS = (
+    "split", "era", "aspect", "resolution", "format", "screen_type",
+    "source_kind", "master_title",
+)
+_DIMENSION_FIELDS = {
+    "split": "split",
+    "era": "era_bucket",
+    "aspect": "aspect_bucket",
+    "resolution": "resolution_bucket",
+    "format": "format",
+    "screen_type": "screen_type",
+    "source_kind": "source_kind",
+}
+_DIMENSION_VALUE_ORDERS = {
+    "split": SPLITS,
+    "aspect": (
+        "portrait", "squareish", "landscape", "wide_16_9",
+        "ultrawide", "unknown"),
+    "resolution": (
+        "under_1mp", "1_to_2mp", "2_to_4mp", "4mp_or_more",
+        "unknown"),
+    "screen_type": ("single", "multi", "medley", "unknown"),
+    "master_title": ("present", "absent", "unknown"),
+    "label_quality": ("A", "B", "C", "unknown"),
+    "recent_period": ("recent", "older_or_unknown"),
+}
+TITLE_STATUS_ORDER = ("match", "null", "wrong", "no_prediction")
+DIFFICULTY_STATUS_ORDER = (
+    "match", "null", "wrong", "unknown_truth", "no_prediction")
+COUNTS_STATUS_ORDER = (
+    "match", "counts_mismatch", "player_count_mismatch",
+    "no_result", "error_row", "no_prediction")
+CROSS_TAB_DEFINITIONS = {
+    "cohorts": {
+        "A_B": (
+            "A/B hand-entered or corrected representatives; biased "
+            "toward cases that needed correction"),
+        "A_B_C": (
+            "A/B/C human-confirmed representatives; C can anchor to "
+            "the saved prediction and the labeling queue is "
+            "failure-prioritized"),
+        "population_accuracy": (
+            "neither cohort is a population accuracy estimate"),
+    },
+    "title_status": {
+        "match": "predicted title equals the label title",
+        "null": "prediction exists but the predicted title is null",
+        "wrong": "predicted title is present but differs from the label",
+        "no_prediction": "no saved prediction object",
+    },
+    "difficulty_status": {
+        "match": (
+            "all players with known truth difficulty match; players "
+            "with unknown truth difficulty are ignored"),
+        "null": (
+            "at least one known-truth player has null predicted "
+            "difficulty and none has a wrong difficulty"),
+        "wrong": (
+            "at least one known-truth player has a non-null wrong "
+            "difficulty (takes priority over null)"),
+        "unknown_truth": "no player has known truth difficulty",
+        "no_prediction": "no saved prediction object",
+    },
+    "counts_status": {
+        "match": "player count and all judgement counts match",
+        "counts_mismatch": (
+            "player count matches but at least one judgement count "
+            "differs"),
+        "player_count_mismatch": (
+            "predicted player-row count differs from the label"),
+        "no_result": "prediction exists but has no result rows",
+        "error_row": "at least one predicted result row is an error row",
+        "no_prediction": "no saved prediction object",
+    },
+}
 
 _LONG_DIGITS_RE = re.compile(r"\d{8,}")
 _BACKFILL_NAME_RE = re.compile(
@@ -859,6 +935,68 @@ def _failure_tags(record, detail):
     return tags
 
 
+def _record_outcome(record, detail):
+    """交差表用に1画像の曲名・難易度・判定数状態を分類する。"""
+    prediction = record.get("_prediction")
+    if not isinstance(prediction, dict) or detail is None:
+        return {
+            "evaluated": False,
+            "full_match": False,
+            "title_status": "no_prediction",
+            "difficulty_status": "no_prediction",
+            "counts_status": "no_prediction",
+        }
+
+    title = detail["title"]
+    if title["ok"]:
+        title_status = "match"
+    elif title["pred"] is None:
+        title_status = "null"
+    else:
+        title_status = "wrong"
+
+    known_difficulty = [
+        player for player in detail["difficulty"]["players"]
+        if player["ok"] is not None]
+    if not known_difficulty:
+        difficulty_status = "unknown_truth"
+    elif any(player["ok"] is False and player["pred"] is not None
+             for player in known_difficulty):
+        difficulty_status = "wrong"
+    elif any(player["ok"] is False for player in known_difficulty):
+        difficulty_status = "null"
+    else:
+        difficulty_status = "match"
+
+    results = prediction.get("results")
+    pred_rows = [
+        row for row in results if isinstance(row, dict)
+    ] if isinstance(results, list) else []
+    label = record.get("_label")
+    truth_rows = label.get("players") if isinstance(label, dict) else None
+    truth_count = (
+        len(truth_rows) if isinstance(truth_rows, list)
+        else record.get("player_count_truth") or 0)
+    if not pred_rows:
+        counts_status = "no_result"
+    elif any(row.get("error") for row in pred_rows):
+        counts_status = "error_row"
+    elif len(pred_rows) != truth_count:
+        counts_status = "player_count_mismatch"
+    elif detail["player_diffs"]:
+        counts_status = "counts_mismatch"
+    else:
+        counts_status = "match"
+
+    return {
+        "evaluated": True,
+        "full_match": bool(detail["full_match"]),
+        "title_status": title_status,
+        "difficulty_status": difficulty_status,
+        "counts_status": counts_status,
+    }
+
+
 def summarize_records(records):
     """代表レコード群を既存 evaluation.evaluate_pairs で集計する。"""
     pairs = [{
@@ -870,8 +1008,10 @@ def summarize_records(records):
     details = {d["image"]: d for d in metrics["details"]}
     failure_tags = Counter()
     failures = []
+    record_outcomes = []
     for record in records:
         detail = details.get(record["image_id"])
+        record_outcomes.append(_record_outcome(record, detail))
         tags = _failure_tags(record, detail)
         failure_tags.update(tags)
         if tags or (detail is not None and not detail["full_match"]):
@@ -912,6 +1052,7 @@ def summarize_records(records):
         "player_rows": metrics["player_rows"],
         "failure_tags": dict(sorted(failure_tags.items())),
         "_failures": failures,
+        "_record_outcomes": record_outcomes,
     }
 
 
@@ -919,15 +1060,167 @@ def _public_summary(summary):
     return {k: v for k, v in summary.items() if not k.startswith("_")}
 
 
-def _grouped_summaries(records, key_name):
+def _dimension_value(record, dimension):
+    if dimension == "master_title":
+        if record.get("master_title_present") is True:
+            return "present"
+        if record.get("master_title_present") is False:
+            return "absent"
+        return "unknown"
+    if dimension == "label_quality":
+        return str(record.get("label_quality") or "unknown")
+    if dimension == "recent_period":
+        return str(record.get("_recent_period") or "older_or_unknown")
+    field = _DIMENSION_FIELDS.get(dimension, dimension)
+    return str(record.get(field) or "unknown")
+
+
+def _dimension_sort_key(dimension, value):
+    order = _DIMENSION_VALUE_ORDERS.get(dimension, ())
+    if value in order:
+        return (0, order.index(value), value)
+    if dimension == "era" and value.isdigit():
+        return (0, int(value), value)
+    if value == "unknown":
+        return (2, 0, value)
+    return (1, 0, value)
+
+
+def _sorted_dimension_values(dimension, values):
+    return sorted(
+        values, key=lambda value: _dimension_sort_key(dimension, value))
+
+
+def _grouped_summaries(records, dimension):
     groups = defaultdict(list)
     for record in records:
-        groups[str(record.get(key_name) or "unknown")].append(record)
+        groups[_dimension_value(record, dimension)].append(record)
     return {
         key: _public_summary(summarize_records(groups[key]))
-        for key in sorted(groups)
+        for key in _sorted_dimension_values(dimension, groups)
     }
 
+
+def _slices_by_cohort(cohort_records):
+    return {
+        cohort: {
+            dimension: _grouped_summaries(records, dimension)
+            for dimension in SLICE_DIMENSIONS
+        }
+        for cohort, records in cohort_records.items()
+    }
+
+
+def _status_cross_tab(records, summary, row_status, column_status,
+                      row_order, column_order, cohort):
+    """画像単位状態の交差表。予測なしも含め対象件数と一致させる。"""
+    cells = {
+        row: {column: 0 for column in column_order}
+        for row in row_order
+    }
+    for outcome in summary["_record_outcomes"]:
+        cells[outcome[row_status]][outcome[column_status]] += 1
+    row_totals = {
+        row: sum(cells[row].values()) for row in row_order}
+    column_totals = {
+        column: sum(cells[row][column] for row in row_order)
+        for column in column_order
+    }
+    return {
+        "cohort": cohort,
+        "row_status": row_status,
+        "column_status": column_status,
+        "rows": list(row_order),
+        "columns": list(column_order),
+        "cells": cells,
+        "row_totals": row_totals,
+        "column_totals": column_totals,
+        "total": len(records),
+        "evaluated": summary["evaluated"],
+        "without_prediction": summary["without_prediction"],
+    }
+
+
+def _cross_summaries(records, row_dimension, column_dimension, cohort):
+    """2次元の交差セル・行合計・列合計を通常summaryで返す。"""
+    groups = defaultdict(list)
+    row_groups = defaultdict(list)
+    column_groups = defaultdict(list)
+    for record in records:
+        row = _dimension_value(record, row_dimension)
+        column = _dimension_value(record, column_dimension)
+        groups[(row, column)].append(record)
+        row_groups[row].append(record)
+        column_groups[column].append(record)
+
+    rows = _sorted_dimension_values(row_dimension, row_groups)
+    columns = _sorted_dimension_values(
+        column_dimension, column_groups)
+    row_totals = {
+        row: _public_summary(summarize_records(row_groups[row]))
+        for row in rows
+    }
+    column_totals = {
+        column: _public_summary(
+            summarize_records(column_groups[column]))
+        for column in columns
+    }
+    total = _public_summary(summarize_records(records))
+
+    def add_shares(summary, row=None, column=None):
+        images = summary["images"]
+        summary["share_of_total"] = (
+            round(images / total["images"], 4) if total["images"]
+            else None)
+        if row is not None:
+            denominator = row_totals[row]["images"]
+            summary["share_of_row_total"] = (
+                round(images / denominator, 4) if denominator else None)
+        if column is not None:
+            denominator = column_totals[column]["images"]
+            summary["share_of_column_total"] = (
+                round(images / denominator, 4) if denominator else None)
+        return summary
+
+    for summary in row_totals.values():
+        add_shares(summary)
+    for summary in column_totals.values():
+        add_shares(summary)
+    add_shares(total)
+
+    cells = {}
+    for row in rows:
+        cells[row] = {}
+        for column in columns:
+            summary = _public_summary(
+                summarize_records(groups.get((row, column), [])))
+            cells[row][column] = add_shares(
+                summary, row=row, column=column)
+
+    return {
+        "cohort": cohort,
+        "row_dimension": row_dimension,
+        "column_dimension": column_dimension,
+        "rows": rows,
+        "columns": columns,
+        "cells": cells,
+        "row_totals": row_totals,
+        "column_totals": column_totals,
+        "total": total,
+    }
+
+
+def _failure_tags_by_dimension(slices_by_cohort):
+    return {
+        cohort: {
+            dimension: {
+                key: summary["failure_tags"]
+                for key, summary in slices[dimension].items()
+            }
+            for dimension in ("era", "screen_type", "aspect")
+        }
+        for cohort, slices in slices_by_cohort.items()
+    }
 
 
 def _group_size_bucket(size):
@@ -1125,23 +1418,57 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
 
     recent, older_or_unknown = split_recent(primary)
     human_recent, human_older_or_unknown = split_recent(human_confirmed)
+    human_recent_ids = {id(r) for r in human_recent}
+    for record in human_confirmed:
+        record["_recent_period"] = (
+            "recent" if id(record) in human_recent_ids
+            else "older_or_unknown")
 
     overall_summary = summarize_records(primary)
     human_overall_summary = summarize_records(human_confirmed)
-    dimensions = {
-        "split": _grouped_summaries(primary, "split"),
-        "era": _grouped_summaries(primary, "era_bucket"),
-        "aspect": _grouped_summaries(primary, "aspect_bucket"),
-        "resolution": _grouped_summaries(primary, "resolution_bucket"),
-        "format": _grouped_summaries(primary, "format"),
-        "screen_type": _grouped_summaries(primary, "screen_type"),
-        "source_kind": _grouped_summaries(primary, "source_kind"),
-        "master_title": _grouped_summaries(
-            [{**r, "_master_key": (
-                "present" if r["master_title_present"] is True else
-                "absent" if r["master_title_present"] is False else
-                "unknown")} for r in primary], "_master_key"),
+    cohort_records = {
+        "A_B": primary,
+        "A_B_C": human_confirmed,
     }
+    cohort_summaries = {
+        "A_B": overall_summary,
+        "A_B_C": human_overall_summary,
+    }
+    slices_by_cohort = _slices_by_cohort(cohort_records)
+    # 後方互換: 既存 slices は主評価A/Bの層別のままにする。
+    dimensions = slices_by_cohort["A_B"]
+    cross_tabs_by_cohort = {
+        cohort: {
+            "title_by_difficulty": _status_cross_tab(
+                cohort_records[cohort], cohort_summaries[cohort],
+                "title_status", "difficulty_status",
+                TITLE_STATUS_ORDER, DIFFICULTY_STATUS_ORDER, cohort),
+            "title_by_counts": _status_cross_tab(
+                cohort_records[cohort], cohort_summaries[cohort],
+                "title_status", "counts_status",
+                TITLE_STATUS_ORDER, COUNTS_STATUS_ORDER, cohort),
+        }
+        for cohort in cohort_records
+    }
+    cross_tabs_by_cohort["A_B_C"].update({
+        "era_by_aspect": _cross_summaries(
+            human_confirmed, "era", "aspect", "A_B_C"),
+        "era_by_screen_type": _cross_summaries(
+            human_confirmed, "era", "screen_type", "A_B_C"),
+        "aspect_by_screen_type": _cross_summaries(
+            human_confirmed, "aspect", "screen_type", "A_B_C"),
+        "quality_by_era": _cross_summaries(
+            human_confirmed, "label_quality", "era", "A_B_C"),
+        "quality_by_recent_period": _cross_summaries(
+            human_confirmed, "label_quality", "recent_period",
+            "A_B_C"),
+    })
+    failure_tags_by_cohort = {
+        cohort: summary["failure_tags"]
+        for cohort, summary in cohort_summaries.items()
+    }
+    failure_tags_by_dimension = _failure_tags_by_dimension(
+        slices_by_cohort)
     quality_summaries = {}
     for quality in ("A", "B", "C"):
         quality_records = [
@@ -1230,9 +1557,67 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
     for dimension, summaries in dimensions.items():
         check(f"{dimension}_slice_total", len(primary),
               sum(s["images"] for s in summaries.values()))
+    for cohort, cohort_total in (
+            ("A_B", len(primary)), ("A_B_C", len(human_confirmed))):
+        for dimension, summaries in slices_by_cohort[cohort].items():
+            check(
+                f"slices_by_cohort_{cohort}_{dimension}_total",
+                cohort_total,
+                sum(s["images"] for s in summaries.values()))
+        for table_name in ("title_by_difficulty", "title_by_counts"):
+            table = cross_tabs_by_cohort[cohort][table_name]
+            cell_total = sum(
+                sum(row.values()) for row in table["cells"].values())
+            check(
+                f"cross_tab_{cohort}_{table_name}_cell_total",
+                cohort_total, cell_total)
+            check(
+                f"cross_tab_{cohort}_{table_name}_row_total",
+                cohort_total, sum(table["row_totals"].values()))
+            check(
+                f"cross_tab_{cohort}_{table_name}_column_total",
+                cohort_total, sum(table["column_totals"].values()))
+            check(
+                f"cross_tab_{cohort}_{table_name}_evaluated_total",
+                cohort_summaries[cohort]["evaluated"],
+                table["evaluated"])
+            check(
+                f"cross_tab_{cohort}_{table_name}_without_prediction",
+                cohort_summaries[cohort]["without_prediction"],
+                table["without_prediction"])
+        for dimension, by_key in (
+                failure_tags_by_dimension[cohort].items()):
+            check(
+                f"failure_tags_by_dimension_{cohort}_{dimension}_total",
+                sum(failure_tags_by_cohort[cohort].values()),
+                sum(sum(tags.values()) for tags in by_key.values()))
+    for table_name in (
+            "era_by_aspect", "era_by_screen_type",
+            "aspect_by_screen_type", "quality_by_era",
+            "quality_by_recent_period"):
+        table = cross_tabs_by_cohort["A_B_C"][table_name]
+        cell_total = sum(
+            cell["images"]
+            for row in table["cells"].values()
+            for cell in row.values())
+        check(
+            f"cross_tab_A_B_C_{table_name}_cell_total",
+            len(human_confirmed), cell_total)
+        check(
+            f"cross_tab_A_B_C_{table_name}_row_total",
+            len(human_confirmed),
+            sum(s["images"] for s in table["row_totals"].values()))
+        check(
+            f"cross_tab_A_B_C_{table_name}_column_total",
+            len(human_confirmed),
+            sum(s["images"] for s in table["column_totals"].values()))
+        check(
+            f"cross_tab_A_B_C_{table_name}_total",
+            len(human_confirmed), table["total"]["images"])
 
     return {
         "dataset_version": manifest["dataset_version"],
+        "report_format_version": REPORT_FORMAT_VERSION,
         "generated_at": generated_at,
         "parameters": {
             "recent_days": recent_days,
@@ -1273,9 +1658,14 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
         },
         "label_quality": quality_summaries,
         "slices": dimensions,
+        "slices_by_cohort": slices_by_cohort,
+        "cross_tab_definitions": CROSS_TAB_DEFINITIONS,
+        "cross_tabs_by_cohort": cross_tabs_by_cohort,
         "failure_tags": overall_summary["failure_tags"],
         "human_confirmed_failure_tags": (
             human_overall_summary["failure_tags"]),
+        "failure_tags_by_cohort": failure_tags_by_cohort,
+        "failure_tags_by_dimension": failure_tags_by_dimension,
         "failures": overall_summary["_failures"],
         "reconciliation": checks,
     }
@@ -1285,14 +1675,20 @@ def _pct(rate):
     return "n/a" if rate is None else f"{rate * 100:.1f}%"
 
 
-def _summary_row(name, summary):
+def _zero_summary():
+    return _public_summary(summarize_records([]))
+
+
+def _summary_row(name, summary, cohort=None):
     full = summary["full_match"]
     title = summary["title"]
     difficulty = summary["difficulty"]
     rows = summary["player_rows"]
     safe_name = str(name).replace("|", "\\|")
+    cohort_cell = f" {cohort} |" if cohort else ""
     return (
-        f"| {safe_name} | {summary['images']} | {summary['evaluated']} | "
+        f"| {safe_name} |{cohort_cell} {summary['images']} | "
+        f"{summary['evaluated']} | "
         f"{full['match']}/{full['total']} ({_pct(full['rate'])}) | "
         f"{title['match']}/{title['null']}/{title['wrong']} | "
         f"{difficulty['match']}/{difficulty['null']}/"
@@ -1307,6 +1703,98 @@ _SUMMARY_HEADER = (
     "難易度 正解/null/誤 | 判定行完全一致 | 予測なし |\n"
     "|---|---:|---:|---:|---:|---:|---:|---:|"
 )
+_COHORT_SUMMARY_HEADER = (
+    "| 区分 | コホート | 対象 | 評価 | 完全一致 | "
+    "曲名 正解/null/誤 | 難易度 正解/null/誤 | "
+    "判定行完全一致 | 予測なし |\n"
+    "|---|---|---:|---:|---:|---:|---:|---:|---:|"
+)
+_STATUS_LABELS = {
+    "match": "正解",
+    "null": "null",
+    "wrong": "誤",
+    "unknown_truth": "真値不明",
+    "no_prediction": "予測なし",
+    "counts_mismatch": "判定数不一致",
+    "player_count_mismatch": "人数不一致",
+    "no_result": "結果なし",
+    "error_row": "エラー行",
+}
+_DIMENSION_LABELS = {
+    "split": "分割",
+    "era": "時期",
+    "aspect": "アスペクト比",
+    "resolution": "解像度帯",
+    "format": "形式",
+    "screen_type": "画面種別",
+    "source_kind": "取得元",
+    "master_title": "マスターデータ有無",
+    "label_quality": "ラベル品質",
+    "recent_period": "直近区分",
+}
+
+
+def _status_cross_tab_lines(title, table):
+    columns = table["columns"]
+    header = "| 曲名状態 | " + " | ".join(
+        _STATUS_LABELS.get(column, column) for column in columns)
+    header += " | 合計 |"
+    separator = "|---|" + "---:|" * (len(columns) + 1)
+    lines = [f"### {title}", "", header, separator]
+    for row in table["rows"]:
+        cells = " | ".join(
+            str(table["cells"][row][column]) for column in columns)
+        lines.append(
+            f"| {_STATUS_LABELS.get(row, row)} | {cells} | "
+            f"{table['row_totals'][row]} |")
+    totals = " | ".join(
+        str(table["column_totals"][column]) for column in columns)
+    lines.append(f"| 合計 | {totals} | {table['total']} |")
+    return lines
+
+
+def _cross_summary_lines(title, table):
+    row_label = _DIMENSION_LABELS.get(
+        table["row_dimension"], table["row_dimension"])
+    column_label = _DIMENSION_LABELS.get(
+        table["column_dimension"], table["column_dimension"])
+    lines = [
+        f"### {title}",
+        "",
+        f"| {row_label} | {column_label} | 対象 | 完全一致 | "
+        "曲名null | 難易度null行 | 列内構成比 |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ]
+    emitted = False
+    for row in table["rows"]:
+        for column in table["columns"]:
+            summary = table["cells"][row][column]
+            if not summary["images"]:
+                continue
+            emitted = True
+            full = summary["full_match"]
+            lines.append(
+                f"| {row} | {column} | {summary['images']} | "
+                f"{full['match']}/{full['total']} "
+                f"({_pct(full['rate'])}) | "
+                f"{summary['title']['null']} | "
+                f"{summary['difficulty']['null']} | "
+                f"{_pct(summary.get('share_of_column_total'))} |")
+    if not emitted:
+        lines.append("| （対象なし） | - | 0 | 0/0 (n/a) | 0 | 0 | n/a |")
+    return lines
+
+
+def _top_failure_tags(tags, limit=4):
+    ranked = sorted(
+        ((tag, count) for tag, count in tags.items()
+         if tag != "duplicate_group_member"),
+        key=lambda item: (-item[1], item[0]))
+    if not ranked:
+        return "なし"
+    return ", ".join(
+        f"`{tag}` {count}" for tag, count in ranked[:limit])
+
 
 
 def render_markdown(report):
@@ -1317,6 +1805,7 @@ def render_markdown(report):
         "# NENELoBo 認識チューニング Phase 0 ベースライン",
         "",
         f"- データセット版: `{report['dataset_version']}`",
+        f"- レポート形式版: `{report.get('report_format_version', 1)}`",
         f"- 生成日時: {report['generated_at'] or '（決定的出力のため省略）'}",
         f"- 直近期間: {params['recent_days']}日"
         f"（基準日時: {params['reference_date'] or '不明'}）",
@@ -1431,23 +1920,141 @@ def render_markdown(report):
         "source_kind": "取得元別",
         "master_title": "マスターデータ有無別",
     }
+    slices_by_cohort = report.get("slices_by_cohort") or {
+        "A_B": report["slices"],
+        "A_B_C": {},
+    }
     for dimension, title in dimension_titles.items():
-        lines.extend(["", f"## {title}（主評価A/B）", "", _SUMMARY_HEADER])
-        summaries = report["slices"][dimension]
-        if summaries:
-            for key in sorted(summaries):
-                lines.append(_summary_row(key, summaries[key]))
+        lines.extend([
+            "",
+            f"## {title}（A/B・A/B/C比較）",
+            "",
+            _COHORT_SUMMARY_HEADER,
+        ])
+        cohort_summaries = {
+            cohort: slices_by_cohort.get(cohort, {}).get(dimension, {})
+            for cohort in ("A_B", "A_B_C")
+        }
+        keys = _sorted_dimension_values(dimension, {
+            key
+            for summaries in cohort_summaries.values()
+            for key in summaries
+        })
+        if keys:
+            for key in keys:
+                for cohort, label in (
+                        ("A_B", "A/B"), ("A_B_C", "A/B/C")):
+                    summary = cohort_summaries[cohort].get(
+                        key, _zero_summary())
+                    lines.append(_summary_row(key, summary, label))
         else:
-            lines.append("| （対象なし） | 0 | 0 | 0/0 (n/a) | 0/0/0 | "
-                         "0/0/0 | 0/0 (n/a) | 0 |")
+            lines.append(
+                "| （対象なし） | A/B | 0 | 0 | 0/0 (n/a) | "
+                "0/0/0 | 0/0/0 | 0/0 (n/a) | 0 |")
+            lines.append(
+                "| （対象なし） | A/B/C | 0 | 0 | 0/0 (n/a) | "
+                "0/0/0 | 0/0/0 | 0/0 (n/a) | 0 |")
 
-    lines.extend(["", "## 失敗分類（主評価A/B、複数タグ可）", ""])
-    if report["failure_tags"]:
-        lines.extend(["| タグ | 件数 |", "|---|---:|"])
-        for tag, count in sorted(report["failure_tags"].items()):
-            lines.append(f"| `{tag}` | {count} |")
+    cross_tabs = report.get("cross_tabs_by_cohort", {})
+    if cross_tabs:
+        lines.extend([
+            "",
+            "## 交差表",
+            "",
+            "曲名・難易度・判定数状態は画像単位で分類する。"
+            "難易度は真値不明のプレイヤーを除き、誤ありをnullありより"
+            "優先する。判定数はエラー行、人数不一致、判定数不一致の"
+            "順に優先する。予測なしも含めるため、交差表の合計は"
+            "対象件数と一致する。A/B/C交差表も母集団精度ではない。",
+            "",
+        ])
+        for cohort, label in (("A_B", "A/B"), ("A_B_C", "A/B/C")):
+            tables = cross_tabs.get(cohort, {})
+            if "title_by_difficulty" in tables:
+                lines.extend(_status_cross_tab_lines(
+                    f"曲名状態 × 難易度状態（{label}）",
+                    tables["title_by_difficulty"]))
+                lines.append("")
+            if "title_by_counts" in tables:
+                lines.extend(_status_cross_tab_lines(
+                    f"曲名状態 × 判定数状態（{label}）",
+                    tables["title_by_counts"]))
+                lines.append("")
+        human_tables = cross_tabs.get("A_B_C", {})
+        for table_name, title in (
+                ("era_by_aspect", "時期 × アスペクト比（A/B/C）"),
+                ("era_by_screen_type", "時期 × 画面種別（A/B/C）"),
+                ("aspect_by_screen_type",
+                 "アスペクト比 × 画面種別（A/B/C）"),
+                ("quality_by_era", "ラベル品質 × 時期（A/B/C）"),
+                ("quality_by_recent_period",
+                 "ラベル品質 × 直近区分（A/B/C）")):
+            if table_name in human_tables:
+                lines.extend(_cross_summary_lines(
+                    title, human_tables[table_name]))
+                lines.append("")
+        if lines and lines[-1] == "":
+            lines.pop()
+
+    failure_by_cohort = report.get("failure_tags_by_cohort") or {
+        "A_B": report["failure_tags"],
+        "A_B_C": report.get("human_confirmed_failure_tags", {}),
+    }
+    lines.extend([
+        "",
+        "## 失敗分類（A/B・A/B/C、複数タグ可）",
+        "",
+    ])
+    all_tags = {
+        tag
+        for tags in failure_by_cohort.values()
+        for tag in tags
+    }
+    if all_tags:
+        lines.extend([
+            "| タグ | A/B | A/B/C |",
+            "|---|---:|---:|",
+        ])
+        for tag in sorted(
+                all_tags,
+                key=lambda item: (
+                    -failure_by_cohort.get("A_B_C", {}).get(item, 0),
+                    item)):
+            lines.append(
+                f"| `{tag}` | "
+                f"{failure_by_cohort.get('A_B', {}).get(tag, 0)} | "
+                f"{failure_by_cohort.get('A_B_C', {}).get(tag, 0)} |")
     else:
         lines.append("失敗タグはありません。")
+
+    failure_by_dimension = report.get(
+        "failure_tags_by_dimension", {}).get("A_B_C", {})
+    if failure_by_dimension:
+        lines.extend([
+            "",
+            "### 主要失敗タグ（A/B/C、次元別）",
+            "",
+            "`duplicate_group_member` は除き、上位4タグだけを示す。"
+            "全タグはJSONの `failure_tags_by_dimension` にある。",
+            "",
+        ])
+        for dimension in ("era", "screen_type", "aspect"):
+            by_key = failure_by_dimension.get(dimension, {})
+            lines.extend([
+                f"#### {_DIMENSION_LABELS[dimension]}別",
+                "",
+                f"| {_DIMENSION_LABELS[dimension]} | 主要失敗タグ |",
+                "|---|---|",
+            ])
+            if by_key:
+                for key in _sorted_dimension_values(dimension, by_key):
+                    lines.append(
+                        f"| {key} | {_top_failure_tags(by_key[key])} |")
+            else:
+                lines.append("| （対象なし） | なし |")
+            lines.append("")
+        if lines and lines[-1] == "":
+            lines.pop()
 
     lines.extend([
         "",
@@ -1469,7 +2076,8 @@ def render_markdown(report):
         "リプレイ結果ではない。",
         "- A/Bは修正が必要だったケースへ偏り、Cは保存済み予測への"
         "アンカリングがあり得る。A/B、C、A/B/Cのどれも全画像に"
-        "対する母集団精度ではない。",
+        "対する母集団精度ではない。A/B/C層別・交差表も、"
+        "失敗優先キューで確認された範囲の集計である。",
         "- 近重複は完全連結のリーダークラスタリングで、処理順は"
         "SHA順に固定している。新規画像追加で境界が変わる場合は"
         "dataset_versionを上げて比較する。",
