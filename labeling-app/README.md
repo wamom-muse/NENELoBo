@@ -208,14 +208,61 @@ nullありを「null」、真値が判明した行が無い場合を「真値不
 匿名では `trace=1` を付けても取得できない。常時保存はせず、リプレイ時に
 保存先を明示した場合だけJSONLへ書く。
 
-```sh
-# 収集時だけ result-calc の OCR_ALLOW_TRACE=1 を有効化して反映する
-python evaluate.py --replay   --trace-output /app/data/labeling/tuning/traces.jsonl
+収集は上限と層別サンプルを付け、まず dry-run で内訳を見る。
+`--manifest` 指定時は Phase 0 の `evaluation_representative` だけが候補になり、
+backfill 原本など `labeling/images` に対応するラベル付き pair が無い代表は
+「対応pairが無い件数」として表示される（黙って落とさない）。
+主層はラベル品質×主要失敗タグで比例配分し、非空層には可能な範囲で
+最低1件を割り当てる。副次的に時期・アスペクト比・画面種別・split の
+未充足値を優先し、結果なし、曲名null、portrait、multi、2023年以前、
+Bラベルなどの重要層を先に1件ずつ確保する。上限が重要層の数より小さい
+場合は、その順序が優先順位になる。同じ入力・同じ `--seed`
+（既定 `20261223`）では同じ集合になる。
 
+```sh
+# 収集時だけ .env に OCR_ALLOW_TRACE=1 を追加し、result-calc を再作成する
+# bash ./update.sh python-result-calc
+
+# 20件スモーク: まず dry-run（OCR送信もファイル書き込みもしない）
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 20 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-smoke.jsonl --dry-run
+
+# 20件スモーク収集
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 20 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-smoke.jsonl
+
+# 300件層別収集（dry-run で内訳と再開スキップ件数を確認してから本実行）
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl --dry-run
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl
+```
+
+トレースJSONLは1件ごとに追記・flushされる。途中失敗や中断の後は、
+同じコマンドを再実行すると収録済み `image_id` をスキップして再開する。
+既存ファイルは既定で上書きしない。作り直す場合だけ
+`--overwrite-trace` を付け、その場合も最初のトレース取得に成功するまでは
+既存ファイルを消さない。壊れた既存JSONLは行番号付きでエラーになる。
+進捗は10件ごとに成功・スキップ・失敗・経過時間と、実測からの概算ETAを表示する。
+
+```sh
 # 保存済み候補だけから閾値を変えて再評価する（OCR再実行なし）
-python trace_evaluate.py /app/data/labeling/tuning/traces.jsonl
-python trace_evaluate.py /app/data/labeling/tuning/traces.jsonl   --set jacket_min_margin=3
-python trace_evaluate.py /app/data/labeling/tuning/traces.jsonl   --thresholds-json '{"title_levenshtein_max_distance": 3}' --json
+python trace_evaluate.py /app/data/labeling/tuning/traces-300.jsonl
+python trace_evaluate.py /app/data/labeling/tuning/traces-300.jsonl \
+  --set jacket_min_margin=3
+python trace_evaluate.py /app/data/labeling/tuning/traces-300.jsonl \
+  --thresholds-json '{"title_levenshtein_max_distance": 3}' --json
+
+# 収集が終わったら .env から OCR_ALLOW_TRACE を外し、result-calc を再作成する
+# bash ./update.sh python-result-calc
 ```
 
 JSONLは1画像1行で、`{"trace": {...}, "label": {...}}` envelope。

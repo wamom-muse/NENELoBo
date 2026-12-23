@@ -204,15 +204,43 @@ PERFECT/MISS領域、判定数候補、最終仲裁、段階別所要時間、�
 マスターデータ版・設定ハッシュを含む。候補数には上限があり、切り捨ては
 `truncation` に明示される。
 
-通常の収集は labeling-app のリプレイから明示保存する。
+通常の収集は labeling-app のリプレイから明示保存する。上限・層別・
+dry-run・再開が使えるので、全件リプレイではなくまず20件スモーク、
+次に300件層別収集の順が安全である。`--manifest` 指定時は Phase 0 の
+評価代表だけが候補になり、対応するラベル付き画像が無い代表件数も表示される。
 
 ```bash
-# result-calc 側で OCR_ALLOW_TRACE=1 を一時的に有効化して反映した後
-docker compose -f docker-compose.prod.yml exec labeling-app   python evaluate.py --replay   --trace-output /app/data/labeling/tuning/traces.jsonl
+# .env に OCR_ALLOW_TRACE=1 を追加し、result-calc を再作成した後
+# bash ./update.sh python-result-calc
+
+# 20件スモーク（dry-run → 本実行）
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 20 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-smoke.jsonl --dry-run
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 20 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-smoke.jsonl
+
+# 300件層別収集（dry-run → 本実行）
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl --dry-run
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json \
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl
 ```
 
+トレースJSONLは1件ごとに追記される。中断後は同じコマンドを再実行すると
+収録済み `image_id` をスキップして再開する。既存ファイルの上書きは
+`--overwrite-trace` を明示した場合だけ行う。
+
 保存は明示指定時だけ行い、常時保存はしない。収集が終わったら
-`OCR_ALLOW_TRACE` を外して result-calc を再作成すること。
+`.env` から `OCR_ALLOW_TRACE` を外して result-calc を再作成すること
+（`bash ./update.sh python-result-calc`）。
 
 ## POST /render-card
 

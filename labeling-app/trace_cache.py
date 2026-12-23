@@ -544,6 +544,25 @@ def evaluate_trace_records(records, overrides=None, *,
     }
 
 
+def load_existing_trace_ids(path):
+    """既存トレースJSONLの image_id 集合を返す。
+
+    ファイルが無ければ空集合。壊れた行や image_id の無い行は、
+    再開時に黙って再送・重複させないよう行番号付きでエラーにする。
+    """
+    path = Path(path)
+    if not path.exists():
+        return set()
+    image_ids = set()
+    for record in load_trace_records(path):
+        image_id = record["trace"].get("image_id")
+        if not isinstance(image_id, str) or not image_id:
+            raise TraceCacheError(
+                f"{path}:{record['line']}: trace.image_id がありません")
+        image_ids.add(image_id)
+    return image_ids
+
+
 def write_trace_jsonl(path, envelopes):
     """{trace, label} envelope をJSONLへ原子的に書く。"""
     path = Path(path)
