@@ -1,0 +1,415 @@
+"""リプレイ上限・層別サンプル・トレース再開のテスト。"""
+
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+import evaluate
+import evaluation
+import replay_sampling
+import trace_cache
+
+COUNTS = {"perfect": 90, "great": 10, "good": 0, "bad": 0, "miss": 0}
+
+
+def make_label(source="manual", players=1):
+    return {
+        "song_title": "Song A",
+        "players": [
+            dict(COUNTS, difficulty="MASTER") for _ in range(players)
+        ],
+        "source": source,
+    }
+
+
+def success_prediction(players=1, **extra):
+    prediction = {"results": [
+        dict(COUNTS, player=i + 1, song_title="Song A",
+             song_difficulty="MASTER")
+        for i in range(players)
+    ]}
+    prediction.update(extra)
+    return prediction
+
+
+def write_image(images, name, size=(320, 180), color=(20, 30, 40)):
+    path = images / name
+    Image.new("RGB", size, color).save(path)
+    return path
+
+
+def make_pair(images, name, *, source="manual", players=1,
+              prediction=None, size=(320, 180), color=(20, 30, 40)):
+    write_image(images, name, size=size, color=color)
+    return {
+        "image": name,
+        "label": make_label(source=source, players=players),
+        "prediction": (
+            success_prediction(players=players)
+            if prediction is None else prediction),
+    }
+
+
+def make_trace(image_id):
+    return {
+        "trace_version": 1,
+        "image_id": image_id,
+        "final": {"results": [
+            dict(COUNTS, player=1, song_title="Song A",
+                 song_difficulty="MASTER", score=290)]},
+    }
+
+
+class ReplaySamplingTest(unittest.TestCase):
+    def test_limit_exact_and_unlimited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            images = Path(tmp)
+            pairs = [
+                make_pair(images, f"{i:02d}.png", color=(i, i, i))
+                for i in range(5)
+            ]
+            candidates, _info = replay_sampling.annotate_pairs(
+                images, pairs)
+            self.assertEqual(
+                len(replay_sampling.select_pairs(candidates)), 5)
+            selected = replay_sampling.select_pairs(candidates, limit=3)
+            self.assertEqual(
+                [p["image"] for p in selected],
+                ["00.png", "01.png", "02.png"])
+            with self.assertRaises(replay_sampling.ReplaySamplingError):
+                replay_sampling.select_pairs(candidates, limit=0)
+
+    def test_seed_is_deterministic_and_changes_within_stratum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            images = Path(tmp)
+            pairs = [
+                make_pair(
+                    images, f"{i:02d}.png", source="ocr-confirmed",
+                    color=(i, i, i))
+                for i in range(50)
+            ]
+            candidates, _info = replay_sampling.annotate_pairs(
+                images, pairs)
+            first = replay_sampling.select_pairs(
+                candidates, limit=10, stratified=True, seed=1)
+            again = replay_sampling.select_pairs(
+                candidates, limit=10, stratified=True, seed=1)
+            other = replay_sampling.select_pairs(
+                candidates, limit=10, stratified=True, seed=2)
+            self.assertEqual(
+                [p["image"] for p in first],
+                [p["image"] for p in again])
+            self.assertNotEqual(
+                {p["image"] for p in first},
+                {p["image"] for p in other})
+
+    def test_rare_strata_are_included(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            images = Path(tmp)
+            pairs = [
+                make_pair(
+                    images, f"filler-{i:03d}.png",
+                    source="ocr-confirmed", color=(i % 256, 10, 10))
+                for i in range(100)
+            ]
+            pairs.append(make_pair(
+                images, "portrait.png", source="ocr-confirmed",
+                size=(90, 160), color=(1, 2, 3)))
+            pairs.append(make_pair(
+                images, "multi.png", source="ocr-confirmed", players=2,
+                color=(4, 5, 6)))
+            pairs.append(make_pair(
+                images, "old.png", source="ocr-confirmed",
+                prediction=success_prediction(
+                    backfill={"postedAt": "2023-05-01T00:00:00Z"}),
+                color=(7, 8, 9)))
+            pairs.append(make_pair(
+                images, "quality-b.png", source="manual",
+                color=(10, 11, 12)))
+            title_null = success_prediction()
+            title_null["results"][0]["song_title"] = None
+            pairs.append(make_pair(
+                images, "title-null.png", source="ocr-confirmed",
+                prediction=title_null, color=(13, 14, 15)))
+            pairs.append(make_pair(
+                images, "no-result.png", source="ocr-confirmed",
+                prediction={"results": []}, color=(16, 17, 18)))
+
+            candidates, _info = replay_sampling.annotate_pairs(
+                images, pairs)
+            selected = replay_sampling.select_pairs(
+                candidates, limit=20, stratified=True, seed=20261223)
+            names = {p["image"] for p in selected}
+            self.assertEqual(len(selected), 20)
+            self.assertTrue({
+                "portrait.png", "multi.png", "old.png", "quality-b.png",
+                "title-null.png", "no-result.png",
+            }.issubset(names))
+
+    def test_manifest_representatives_and_unavailable_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            pairs = [
+                make_pair(images, "a.png", color=(1, 1, 1)),
+                make_pair(images, "b.png", color=(2, 2, 2)),
+                make_pair(images, "c.png", color=(3, 3, 3)),
+            ]
+            sha = {
+                name: hashlib.sha256(
+                    (images / name).read_bytes()).hexdigest()
+                for name in ("a.png", "b.png", "c.png")
+            }
+
+            def record(name, representative, group):
+                return {
+                    "image_id": "sha256:" + sha[name],
+                    "sha256": sha[name],
+                    "relative_path": f"images/{name}",
+                    "evaluation_representative": representative,
+                    "group_id": group,
+                    "label_quality": "B",
+                    "split": "dev",
+                    "era_bucket": "2024",
+                    "aspect_bucket": "wide_16_9",
+                    "screen_type": "single",
+                    "source_kind": "live",
+                }
+
+            unavailable_sha = "f" * 64
+            manifest = {
+                "dataset_version": "test",
+                "records": [
+                    record("a.png", True, "group:1"),
+                    record("b.png", False, "group:1"),
+                    record("c.png", False, "group:2"),
+                    {
+                        "image_id": "sha256:" + unavailable_sha,
+                        "sha256": unavailable_sha,
+                        "relative_path": "backfill-1/redacted.png",
+                        "evaluation_representative": True,
+                        "group_id": "group:3",
+                        "label_quality": "C",
+                        "split": "test",
+                        "era_bucket": "2023",
+                        "aspect_bucket": "portrait",
+                        "screen_type": "multi",
+                        "source_kind": "backfill-1",
+                    },
+                ],
+            }
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(manifest), encoding="utf-8")
+
+            candidates, info = replay_sampling.annotate_pairs(
+                images, pairs, manifest_path=manifest_path)
+            self.assertEqual([p["image"] for p in candidates], ["a.png"])
+            self.assertEqual(info["manifest_unavailable"], 1)
+            self.assertEqual(
+                candidates[0]["_sampling"]["split"], "dev")
+
+    def test_manifest_missing_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(replay_sampling.ReplaySamplingError):
+                replay_sampling.annotate_pairs(
+                    Path(tmp), [], manifest_path=Path(tmp) / "none.json")
+
+
+class ReplayResumeTest(unittest.TestCase):
+    def test_append_resume_skips_existing_image_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            pairs = [
+                make_pair(images, "a.png", color=(1, 1, 1)),
+                make_pair(images, "b.png", color=(2, 2, 2)),
+            ]
+            candidates, _info = replay_sampling.annotate_pairs(
+                images, pairs)
+            trace_path = root / "nested" / "traces.jsonl"
+            trace_path.parent.mkdir()
+            existing_id = "sha256:" + candidates[0]["_sha256"]
+            trace_path.write_text(json.dumps({
+                "trace": make_trace(existing_id),
+                "label": make_label(),
+            }) + "\n", encoding="utf-8")
+            response = {
+                "results": success_prediction()["results"],
+                "trace": make_trace("sha256:" + candidates[1]["_sha256"]),
+            }
+            with patch.object(
+                    evaluation, "fetch_prediction",
+                    return_value=response) as fetch:
+                out = evaluation.replay_pairs(
+                    images, candidates, "http://example.invalid/ocr",
+                    trace_path=trace_path)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(len(out), 2)
+            self.assertEqual(
+                out[0]["prediction"]["results"][0]["song_title"],
+                "Song A")
+            self.assertEqual(
+                len(trace_cache.load_trace_records(trace_path)), 2)
+
+    def test_trace_is_appended_before_later_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            pairs = [
+                make_pair(images, "a.png", color=(1, 1, 1)),
+                make_pair(images, "b.png", color=(2, 2, 2)),
+            ]
+            candidates, _info = replay_sampling.annotate_pairs(
+                images, pairs)
+            trace_path = root / "traces.jsonl"
+            response = {
+                "results": success_prediction()["results"],
+                "trace": make_trace("sha256:" + candidates[0]["_sha256"]),
+            }
+            with patch.object(
+                    evaluation, "fetch_prediction",
+                    side_effect=[response, RuntimeError("boom")]):
+                out = evaluation.replay_pairs(
+                    images, candidates, "http://example.invalid/ocr",
+                    trace_path=trace_path)
+            self.assertEqual(len(trace_cache.load_trace_records(trace_path)), 1)
+            self.assertIsNone(out[1]["prediction"])
+            self.assertEqual(out[1]["_replay_error"], "boom")
+
+    def test_broken_existing_trace_is_line_numbered_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            pairs = [make_pair(images, "a.png")]
+            candidates, _info = replay_sampling.annotate_pairs(
+                images, pairs)
+            trace_path = root / "traces.jsonl"
+            trace_path.write_text(
+                json.dumps({"trace": make_trace("sha256:" + "a" * 64)})
+                + "\n{broken\n",
+                encoding="utf-8")
+            with self.assertRaises(trace_cache.TraceCacheError) as ctx:
+                evaluation.replay_pairs(
+                    images, candidates, "http://example.invalid/ocr",
+                    trace_path=trace_path)
+            self.assertIn(":2:", str(ctx.exception))
+
+    def test_overwrite_waits_for_first_successful_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            pairs = [make_pair(images, "a.png")]
+            candidates, _info = replay_sampling.annotate_pairs(
+                images, pairs)
+            trace_path = root / "traces.jsonl"
+            original = json.dumps({
+                "trace": make_trace("sha256:" + "a" * 64),
+                "label": make_label(),
+            }) + "\n"
+            trace_path.write_text(original, encoding="utf-8")
+            with patch.object(
+                    evaluation, "fetch_prediction",
+                    return_value={"results": []}):
+                with self.assertRaises(RuntimeError):
+                    evaluation.replay_pairs(
+                        images, candidates,
+                        "http://example.invalid/ocr",
+                        trace_path=trace_path, overwrite_trace=True)
+            self.assertEqual(
+                trace_path.read_text(encoding="utf-8"), original)
+
+
+class EvaluateCliTest(unittest.TestCase):
+    def _write_dataset(self, root):
+        images = root / "images"
+        images.mkdir(parents=True)
+        for i in range(3):
+            name = f"{i}.png"
+            write_image(images, name, color=(i, i, i))
+            label = make_label()
+            label["prediction"] = success_prediction()
+            (images / (name + ".json")).write_text(
+                json.dumps(label), encoding="utf-8")
+        return images
+
+    def test_dry_run_sends_nothing_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_dataset(root)
+            trace_path = root / "traces.jsonl"
+            out = io.StringIO()
+            with patch.object(evaluate, "replay_pairs") as replay, \
+                    redirect_stdout(out):
+                evaluate.main([
+                    "--data-dir", str(root),
+                    "--replay", "--limit", "2", "--stratified",
+                    "--seed", "20261223",
+                    "--trace-output", str(trace_path),
+                    "--dry-run",
+                ])
+            replay.assert_not_called()
+            self.assertFalse(trace_path.exists())
+            self.assertIn("選択: 2件", out.getvalue())
+            self.assertIn("dry-run", out.getvalue())
+
+    def test_cli_trace_collection_resumes_with_same_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = self._write_dataset(root)
+            trace_path = root / "traces.jsonl"
+            argv = [
+                "--data-dir", str(root),
+                "--replay", "--limit", "2", "--stratified",
+                "--seed", "20261223",
+                "--trace-output", str(trace_path),
+            ]
+
+            def fake_fetch(_url, filename, data, timeout=180, trace=False):
+                self.assertTrue(trace)
+                image_id = "sha256:" + hashlib.sha256(data).hexdigest()
+                return {
+                    "results": success_prediction()["results"],
+                    "trace": make_trace(image_id),
+                }
+
+            with patch.object(
+                    evaluation, "fetch_prediction",
+                    side_effect=fake_fetch) as fetch, \
+                    redirect_stdout(io.StringIO()):
+                evaluate.main(argv)
+                evaluate.main(argv)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(
+                len(trace_cache.load_trace_records(trace_path)), 2)
+            self.assertTrue(images.is_dir())
+
+    def test_invalid_combinations_are_errors(self):
+        cases = [
+            ["--replay", "--limit", "0"],
+            ["--replay", "--stratified"],
+            ["--replay", "--seed", "1"],
+            ["--limit", "1"],
+            ["--replay", "--overwrite-trace"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                with redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        evaluate.main(argv)
+
+
+if __name__ == "__main__":
+    unittest.main()
