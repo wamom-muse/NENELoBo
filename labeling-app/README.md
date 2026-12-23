@@ -270,6 +270,11 @@ python trace_evaluate.py /app/data/labeling/tuning/traces-300.jsonl \
 python trace_evaluate.py /app/data/labeling/tuning/traces-300.jsonl \
   --thresholds-json '{"title_levenshtein_max_distance": 3}' --json
 
+# 最初のチューニング仮説を選ぶための集計（識別子・曲名は出さない）
+docker compose -f docker-compose.prod.yml exec labeling-app \
+  python trace_analyze.py /app/data/labeling/tuning/traces-300.jsonl \
+  --manifest /app/data/labeling/tuning/phase0/manifest.json
+
 # 収集が終わったら .env から OCR_ALLOW_TRACE を外し、result-calc を再作成する
 # bash ./update.sh python-result-calc
 ```
