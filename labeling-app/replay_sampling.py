@@ -1,0 +1,529 @@
+"""リプレイ対象の上限・層別サンプル選択。
+
+Phase 0 manifest がある場合は evaluation_representative の画像だけを
+候補にし、manifest の品質・split・時期・アスペクト比・画面種別を使う。
+manifest のレコード自体には失敗タグが無いため、主要失敗タグは
+labeling/images 側の保存済み予測とラベルを突き合わせて導出する。
+
+manifest が無い場合は、ラベル source、保存済み予測、画像寸法、
+投稿メタデータ／ファイル名／ファイル更新時刻から得られる範囲だけを使う。
+得られない split 等は unknown とし、推測で埋めない。
+"""
+
+import hashlib
+import json
+import math
+import re
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+import evaluation
+
+DEFAULT_SEED = 20261223
+
+_FAILURE_PRIORITY = (
+    "no_result",
+    "title_null",
+    "difficulty_null",
+    "error_row",
+    "title_wrong",
+    "difficulty_wrong",
+    "player_count_mismatch",
+    "counts_mismatch",
+    "no_prediction",
+    "full_mismatch_other",
+)
+
+# 上限が小さいときに先に確保する重要層。順序そのものが優先順位。
+_IMPORTANT_CATEGORIES = (
+    ("no_result", lambda m: "no_result" in m["failure_tags"]),
+    ("title_null", lambda m: "title_null" in m["failure_tags"]),
+    ("portrait", lambda m: m["aspect"] == "portrait"),
+    ("multi", lambda m: m["screen_type"] == "multi"),
+    ("era_2023_or_earlier",
+     lambda m: m["era"].isdigit() and int(m["era"]) <= 2023),
+    ("quality_B", lambda m: m["label_quality"] == "B"),
+    ("quality_A", lambda m: m["label_quality"] == "A"),
+    ("difficulty_null", lambda m: "difficulty_null" in m["failure_tags"]),
+    ("error_row", lambda m: "error_row" in m["failure_tags"]),
+)
+
+_DATE_PREFIX_RE = re.compile(r"^(\d{4})-\d{2}-\d{2}")
+
+
+class ReplaySamplingError(ValueError):
+    pass
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _label_quality(label):
+    if not isinstance(label, dict):
+        return "unknown"
+    explicit = str(label.get("label_quality") or "").strip().upper()
+    if explicit in ("A", "B", "C"):
+        return explicit
+    verified = (
+        label.get("verified") is True
+        or label.get("owner_verified") is True
+        or label.get("double_checked") is True
+        or label.get("reviewed_by_owner") is True
+        or str(label.get("verification_status") or "").strip().lower()
+        in ("verified", "owner-verified", "owner_verified",
+            "double-checked", "double_checked")
+    )
+    if verified:
+        return "A"
+    source = str(label.get("source") or "").strip().lower()
+    if source in ("ocr-confirmed", "ocr_confirmed",
+                  "prediction-confirmed", "prediction_confirmed"):
+        return "C"
+    return "B"
+
+
+def _failure_tags(pair, detail):
+    prediction = pair.get("prediction")
+    if not isinstance(prediction, dict):
+        return {"no_prediction"}
+    results = prediction.get("results")
+    tags = set()
+    if not isinstance(results, list) or not results:
+        tags.add("no_result")
+    elif any(isinstance(r, dict) and r.get("error") for r in results):
+        tags.add("error_row")
+    if detail is None:
+        return tags
+    if not detail["title"]["ok"]:
+        tags.add(
+            "title_null" if detail["title"]["pred"] is None
+            else "title_wrong")
+    for player in detail["difficulty"]["players"]:
+        if player["ok"] is False:
+            tags.add(
+                "difficulty_null" if player["pred"] is None
+                else "difficulty_wrong")
+    label = pair.get("label") or {}
+    truth_rows = label.get("players") or []
+    pred_rows = [r for r in results if isinstance(r, dict)] \
+        if isinstance(results, list) else []
+    if len(pred_rows) != len(truth_rows):
+        tags.add("player_count_mismatch")
+    if detail["player_diffs"] or detail["extra_pred_players"]:
+        tags.add("counts_mismatch")
+    if not detail["full_match"] and not tags:
+        tags.add("full_mismatch_other")
+    return tags
+
+
+def _primary_failure(tags):
+    for tag in _FAILURE_PRIORITY:
+        if tag in tags:
+            return tag
+    return "success"
+
+
+def _aspect_bucket(width, height):
+    if not width or not height:
+        return "unknown"
+    ratio = width / height
+    if ratio < 0.9:
+        return "portrait"
+    if ratio < 1.2:
+        return "squareish"
+    if ratio < 1.6:
+        return "landscape"
+    if ratio < 1.9:
+        return "wide_16_9"
+    return "ultrawide"
+
+
+def _image_aspect(path):
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(path) as image:
+            image = ImageOps.exif_transpose(image)
+            width, height = image.size
+        return _aspect_bucket(width, height)
+    except Exception:
+        return "unknown"
+
+
+def _posted_year(pair, path):
+    """投稿メタデータ、ファイル名日付、更新時刻の順で年を返す。"""
+    for container in (pair.get("prediction"), pair.get("label")):
+        if not isinstance(container, dict):
+            continue
+        candidates = [container]
+        for key in ("backfill", "discord"):
+            nested = container.get(key)
+            if isinstance(nested, dict):
+                candidates.append(nested)
+        for item in candidates:
+            for key in ("postedAt", "posted_at"):
+                value = item.get(key)
+                if isinstance(value, str) and len(value) >= 4 \
+                        and value[:4].isdigit():
+                    return value[:4]
+                if isinstance(value, (int, float)) \
+                        and not isinstance(value, bool):
+                    seconds = value / 1000 if value > 10_000_000_000 else value
+                    try:
+                        return str(datetime.fromtimestamp(
+                            seconds, tz=timezone.utc).year)
+                    except (OverflowError, OSError, ValueError):
+                        pass
+    match = _DATE_PREFIX_RE.match(path.name)
+    if match:
+        return match.group(1)
+    try:
+        return str(datetime.fromtimestamp(
+            path.stat().st_mtime, tz=timezone.utc).year)
+    except OSError:
+        return "unknown"
+
+
+def _screen_type(pair):
+    for container in (pair.get("prediction"), pair.get("label")):
+        if not isinstance(container, dict):
+            continue
+        discord = container.get("discord")
+        fmt = str(discord.get("format") or "") \
+            if isinstance(discord, dict) else ""
+        if fmt.startswith("medley"):
+            return "medley"
+        if fmt.startswith("team"):
+            return "multi"
+        if fmt.startswith("single"):
+            return "single"
+    players = (pair.get("label") or {}).get("players")
+    if isinstance(players, list) and players:
+        return "multi" if len(players) > 1 else "single"
+    return "unknown"
+
+
+def load_manifest_representatives(path):
+    """manifest を読み、代表レコードを sha256 で引ける形にする。"""
+    path = Path(path)
+    if not path.is_file():
+        raise ReplaySamplingError(f"manifest が見つかりません: {path}")
+    try:
+        with open(path, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ReplaySamplingError(
+            f"manifest を読めません: {path}: {e}") from e
+    records = manifest.get("records") if isinstance(manifest, dict) else None
+    if not isinstance(records, list):
+        raise ReplaySamplingError(
+            f"manifest に records 配列がありません: {path}")
+    representatives = {}
+    representative_count = 0
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if record.get("evaluation_representative") is not True:
+            continue
+        representative_count += 1
+        sha256 = str(record.get("sha256") or "").strip().lower()
+        if not sha256:
+            image_id = str(record.get("image_id") or "")
+            if image_id.startswith("sha256:"):
+                sha256 = image_id.removeprefix("sha256:").lower()
+        if sha256 and sha256 not in representatives:
+            representatives[sha256] = record
+    return {
+        "records": len(records),
+        "representative_count": representative_count,
+        "by_sha256": representatives,
+        "dataset_version": manifest.get("dataset_version"),
+    }
+
+
+def annotate_pairs(images_dir, pairs, manifest_path=None):
+    """各 pair に _sha256 / _sampling を付け、候補と診断情報を返す。
+
+    manifest 指定時は代表画像に対応する pair だけを候補にする。
+    backfill 原本など labeling/images に対応 pair が無い代表は
+    unavailable として数え、黙って落とさない。
+    """
+    images_dir = Path(images_dir)
+    metrics = evaluation.evaluate_pairs(pairs)
+    details = {d["image"]: d for d in metrics["details"]}
+    manifest = (
+        load_manifest_representatives(manifest_path)
+        if manifest_path else None)
+
+    candidates = []
+    matched_representatives = set()
+    for pair in pairs:
+        path = images_dir / pair["image"]
+        try:
+            sha256 = _sha256_file(path)
+        except OSError as e:
+            raise ReplaySamplingError(
+                f"画像を読めません: {path}: {e}") from e
+        pair["_sha256"] = sha256
+        tags = _failure_tags(pair, details.get(pair["image"]))
+        record = None
+        if manifest is not None:
+            record = manifest["by_sha256"].get(sha256)
+            if record is None:
+                continue
+            matched_representatives.add(sha256)
+        if record is not None:
+            metadata = {
+                "label_quality": str(
+                    record.get("label_quality") or "unknown"),
+                "split": str(record.get("split") or "unknown"),
+                "era": str(record.get("era_bucket") or "unknown"),
+                "aspect": str(record.get("aspect_bucket") or "unknown"),
+                "screen_type": str(
+                    record.get("screen_type") or "unknown"),
+                "source_kind": str(
+                    record.get("source_kind") or "unknown"),
+                "group_id": record.get("group_id"),
+            }
+        else:
+            metadata = {
+                "label_quality": _label_quality(pair.get("label")),
+                "split": "unknown",
+                "era": _posted_year(pair, path),
+                "aspect": _image_aspect(path),
+                "screen_type": _screen_type(pair),
+                "source_kind": "labeling-images",
+                "group_id": None,
+            }
+        metadata["failure_tags"] = sorted(tags)
+        metadata["primary_failure"] = _primary_failure(tags)
+        pair["_sampling"] = metadata
+        candidates.append(pair)
+
+    candidates.sort(key=lambda p: p["image"])
+    info = {
+        "pair_total": len(pairs),
+        "candidate_total": len(candidates),
+        "manifest": None,
+        "manifest_unavailable": 0,
+    }
+    if manifest is not None:
+        unavailable = (
+            manifest["representative_count"] - len(matched_representatives))
+        info["manifest"] = {
+            "records": manifest["records"],
+            "representatives": manifest["representative_count"],
+            "dataset_version": manifest["dataset_version"],
+        }
+        info["manifest_unavailable"] = unavailable
+    return candidates, info
+
+
+def _seed_rank(seed, pair):
+    key = pair.get("_sha256") or pair["image"]
+    digest = hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()
+    return int(digest[:16], 16) / float(1 << 64)
+
+
+def _stratum(pair):
+    metadata = pair["_sampling"]
+    return (metadata["label_quality"], metadata["primary_failure"])
+
+
+def _stratum_priority(stratum):
+    quality, failure = stratum
+    quality_rank = {"A": 0, "B": 1, "C": 2}.get(quality, 3)
+    failure_rank = (
+        _FAILURE_PRIORITY.index(failure)
+        if failure in _FAILURE_PRIORITY else len(_FAILURE_PRIORITY))
+    return (failure_rank, quality_rank, stratum)
+
+
+def _allocate_strata(strata, limit):
+    """品質×主要失敗タグへ比例配分する。
+
+    上限が層数以上なら非空層へ最低1件。残りは層サイズ比例の
+    最大剰余法で配り、層サイズを超えない。
+    上限が層数未満なら、失敗の重さと品質の優先順に1件ずつ配る。
+    """
+    allocation = {stratum: 0 for stratum in strata}
+    if limit <= 0 or not strata:
+        return allocation
+    if limit < len(strata):
+        ordered = sorted(
+            strata,
+            key=lambda s: (_stratum_priority(s), -len(strata[s])))
+        for stratum in ordered[:limit]:
+            allocation[stratum] = 1
+        return allocation
+
+    for stratum in strata:
+        allocation[stratum] = 1
+    remaining = limit - len(strata)
+    total = sum(len(items) for items in strata.values())
+    while remaining > 0:
+        eligible = [
+            s for s in strata if allocation[s] < len(strata[s])]
+        if not eligible:
+            break
+        # 比例目標との不足が大きい層から1件ずつ。決定的な同点処理。
+        def deficit(stratum):
+            target = limit * len(strata[stratum]) / total
+            return target - allocation[stratum]
+
+        chosen = sorted(
+            eligible,
+            key=lambda s: (-deficit(s), _stratum_priority(s)))[0]
+        allocation[chosen] += 1
+        remaining -= 1
+    return allocation
+
+
+def select_pairs(candidates, limit=None, stratified=False,
+                 seed=DEFAULT_SEED):
+    """上限・層別条件で候補を選ぶ。戻り値はファイル名順。"""
+    ordered = sorted(candidates, key=lambda p: p["image"])
+    if limit is not None and (not isinstance(limit, int)
+                              or isinstance(limit, bool) or limit <= 0):
+        raise ReplaySamplingError("limit は正の整数で指定してください")
+    if not stratified:
+        return ordered[:limit] if limit is not None else ordered
+    if limit is None:
+        raise ReplaySamplingError(
+            "--stratified には --limit の指定が必要です")
+    if limit >= len(ordered):
+        return ordered
+
+    strata = defaultdict(list)
+    for pair in ordered:
+        strata[_stratum(pair)].append(pair)
+    allocation = _allocate_strata(strata, limit)
+    remaining_allocation = dict(allocation)
+    selected = {}
+    selected_counts = {
+        dimension: Counter()
+        for dimension in ("era", "aspect", "screen_type", "split")
+    }
+    dimension_totals = {
+        dimension: Counter(
+            pair["_sampling"][dimension] for pair in ordered)
+        for dimension in selected_counts
+    }
+
+    def add(pair):
+        selected[pair["image"]] = pair
+        for dimension, counter in selected_counts.items():
+            counter[pair["_sampling"][dimension]] += 1
+
+    def rarity_score(pair):
+        score = 0.0
+        for dimension in selected_counts:
+            value = pair["_sampling"][dimension]
+            total = dimension_totals[dimension][value]
+            score += -math.log(total / len(ordered)) if total else 0.0
+        return score
+
+    # 希少・重要層を先に1件ずつ確保する。1枚で複数カテゴリを
+    # 満たせる候補を優先し、同点は希少な副次属性と seed で決める。
+    for _name, predicate in _IMPORTANT_CATEGORIES:
+        if len(selected) >= limit:
+            break
+        if any(predicate(pair["_sampling"])
+               for pair in selected.values()):
+            continue
+        pool = [
+            pair for pair in ordered
+            if pair["image"] not in selected
+            and predicate(pair["_sampling"])
+        ]
+        if not pool:
+            continue
+        uncovered = [
+            pred for _cat, pred in _IMPORTANT_CATEGORIES
+            if not any(pred(pair["_sampling"])
+                       for pair in selected.values())
+        ]
+
+        def mandatory_key(pair):
+            coverage = sum(
+                1 for pred in uncovered if pred(pair["_sampling"]))
+            return (-coverage, -rarity_score(pair),
+                    _seed_rank(seed, pair), pair["image"])
+
+        chosen = sorted(pool, key=mandatory_key)[0]
+        add(chosen)
+        stratum = _stratum(chosen)
+        if remaining_allocation.get(stratum, 0) > 0:
+            remaining_allocation[stratum] -= 1
+        else:
+            # 比例配分外から確保した分は、残枠が最も多い層から引く。
+            donors = [
+                s for s, count in remaining_allocation.items()
+                if count > 0 and s != stratum
+            ]
+            if donors:
+                donor = sorted(
+                    donors,
+                    key=lambda s: (-remaining_allocation[s],
+                                   _stratum_priority(s)))[0]
+                remaining_allocation[donor] -= 1
+
+    # 残りは主層の配分内で、時期・アスペクト比・画面種別・split の
+    # 未充足値を優先して埋める。seed は同程度の候補間の選択を変える。
+    while len(selected) < limit:
+        pool = [
+            pair for pair in ordered
+            if pair["image"] not in selected
+            and remaining_allocation.get(_stratum(pair), 0) > 0
+        ]
+        if not pool:
+            # 配分計算と重要層確保の端数で枠が残った場合の保険。
+            pool = [
+                pair for pair in ordered
+                if pair["image"] not in selected
+            ]
+            if not pool:
+                break
+
+        def fill_key(pair):
+            novelty = 0.0
+            for dimension, counter in selected_counts.items():
+                value = pair["_sampling"][dimension]
+                novelty += 1.0 / (1 + counter[value])
+            stratum = _stratum(pair)
+            deficit_ratio = (
+                remaining_allocation.get(stratum, 0)
+                / max(1, allocation.get(stratum, 0)))
+            score = novelty + deficit_ratio
+            # seed の影響は小さい揺らぎに留め、希少層の優先を壊さない。
+            score += (1.0 - _seed_rank(seed, pair)) * 0.01
+            return (-score, pair["image"])
+
+        chosen = sorted(pool, key=fill_key)[0]
+        add(chosen)
+        stratum = _stratum(chosen)
+        if remaining_allocation.get(stratum, 0) > 0:
+            remaining_allocation[stratum] -= 1
+
+    return sorted(selected.values(), key=lambda p: p["image"])
+
+
+def breakdown(pairs):
+    """選択結果の層別内訳を返す。"""
+    result = {}
+    for dimension in (
+            "label_quality", "split", "primary_failure", "era",
+            "aspect", "screen_type", "source_kind"):
+        result[dimension] = dict(sorted(Counter(
+            pair["_sampling"][dimension] for pair in pairs).items()))
+    tags = Counter()
+    for pair in pairs:
+        tags.update(pair["_sampling"]["failure_tags"])
+    result["failure_tags"] = dict(sorted(tags.items()))
+    return result
