@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""保存済みPhase 1トレースを集計分析するCLI。
+
+300件トレースから最初のチューニング仮説を選ぶための集計だけを出す。
+生トレース／ラベルにはファイル名やDiscord ID等が混ざり得るため、
+image_id・ファイル名・曲名・候補曲名・labeled_by・author IDは出力しない。
+
+例:
+  python trace_analyze.py /app/data/labeling/tuning/traces-300.jsonl \
+      --manifest /app/data/labeling/tuning/phase0/manifest.json
+  python trace_analyze.py traces.jsonl --manifest manifest.json --json
+
+split別の見方:
+  devで仮説を作り、validationで確認する。testはholdoutであり、
+  チューニング判断には使わない。
+"""
+
+import argparse
+import json
+import re
+import sys
+import unicodedata
+from collections import Counter, defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import label_format  # noqa: E402
+import trace_cache  # noqa: E402
+
+COUNT_KEYS = trace_cache.COUNT_KEYS
+SPLITS = ("dev", "validation", "test", "unknown")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_YEAR_RE = re.compile(r"^(20\d{2})")
+
+
+class TraceAnalyzeError(ValueError):
+    pass
+
+
+def _safe_token(value, default="unknown"):
+    if value is None:
+        return default
+    text = str(value).strip()
+    return text if _SAFE_TOKEN_RE.fullmatch(text) else default
+
+
+def _norm_title(value):
+    if value is None:
+        return None
+    text = unicodedata.normalize("NFC", str(value)).strip()
+    return text or None
+
+
+def _norm_difficulty(value):
+    return label_format.normalize_difficulty(value)
+
+
+def _counter_dict(counter):
+    return {key: counter[key] for key in sorted(counter)}
+
+
+def _aspect_bucket(ratio):
+    if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
+        return "unknown"
+    if ratio <= 0:
+        return "unknown"
+    if ratio < 0.9:
+        return "portrait"
+    if ratio < 1.2:
+        return "squareish"
+    if ratio < 1.6:
+        return "landscape"
+    if ratio < 1.9:
+        return "wide_16_9"
+    return "ultrawide"
+
+
+def _screen_dimension(value):
+    text = _safe_token(value).lower()
+    if text.startswith("single"):
+        return "single"
+    if text in ("multi", "medley", "versus"):
+        return text
+    return "unknown"
+
+
+def _label_quality(label, manifest_record):
+    if manifest_record:
+        quality = str(
+            manifest_record.get("label_quality") or "").strip().upper()
+        if quality in ("A", "B", "C", "X"):
+            return quality
+    if not isinstance(label, dict):
+        return "unknown"
+    explicit = str(label.get("label_quality") or "").strip().upper()
+    if explicit in ("A", "B", "C", "X"):
+        return explicit
+    source = str(label.get("source") or "").strip().lower()
+    if source in (
+            "ocr-confirmed", "ocr_confirmed",
+            "prediction-confirmed", "prediction_confirmed"):
+        return "C"
+    if source in ("manual", "community"):
+        return "B"
+    return "unknown"
+
+
+def _era(label, manifest_record):
+    if manifest_record:
+        era = _safe_token(manifest_record.get("era_bucket"))
+        if era != "unknown":
+            return era
+        posted_at = manifest_record.get("posted_at")
+        if isinstance(posted_at, str):
+            match = _YEAR_RE.match(posted_at)
+            if match:
+                return match.group(1)
+    if isinstance(label, dict):
+        prediction = label.get("prediction")
+        containers = [label]
+        if isinstance(prediction, dict):
+            containers.append(prediction)
+            for key in ("backfill", "discord"):
+                nested = prediction.get(key)
+                if isinstance(nested, dict):
+                    containers.append(nested)
+        for container in containers:
+            for key in ("postedAt", "posted_at"):
+                value = container.get(key)
+                if isinstance(value, str):
+                    match = _YEAR_RE.match(value)
+                    if match:
+                        return match.group(1)
+    return "unknown"
+
+
+def _source_kind(label, manifest_record):
+    if manifest_record:
+        source = _safe_token(manifest_record.get("source_kind"))
+        if source != "unknown":
+            return source
+    if isinstance(label, dict):
+        prediction = label.get("prediction")
+        if isinstance(prediction, dict) and isinstance(
+                prediction.get("backfill"), dict):
+            return "backfill"
+    return "unknown"
+
+
+def _sha256_from_record(record):
+    image_id = str(record.get("image_id") or "").strip().lower()
+    if image_id.startswith("sha256:"):
+        image_id = image_id.removeprefix("sha256:")
+    if _SHA_RE.fullmatch(image_id):
+        return image_id
+    sha256 = str(record.get("sha256") or "").strip().lower()
+    return sha256 if _SHA_RE.fullmatch(sha256) else None
+
+
+def load_manifest(path):
+    """manifestをsha256で引ける形にする。代表レコードを優先する。"""
+    if path is None:
+        return {
+            "provided": False,
+            "records": 0,
+            "representative_records": 0,
+            "by_sha256": {},
+            "dataset_version": None,
+        }
+    path = Path(path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except OSError as e:
+        raise TraceAnalyzeError(f"manifestを読めません: {e}") from e
+    except ValueError as e:
+        raise TraceAnalyzeError(
+            f"manifestがJSONとして読めません: {e}") from e
+    records = manifest.get("records") if isinstance(manifest, dict) else None
+    if not isinstance(records, list):
+        raise TraceAnalyzeError("manifestにrecords配列がありません")
+
+    def priority(record):
+        quality = str(record.get("label_quality") or "").upper()
+        return (
+            0 if record.get("evaluation_representative") is True else 1,
+            {"A": 0, "B": 1, "C": 2}.get(quality, 3),
+            0 if record.get("label_status") == "labeled" else 1,
+        )
+
+    by_sha256 = {}
+    representative_records = 0
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if record.get("evaluation_representative") is True:
+            representative_records += 1
+        sha256 = _sha256_from_record(record)
+        if not sha256:
+            continue
+        current = by_sha256.get(sha256)
+        if current is None or priority(record) < priority(current):
+            by_sha256[sha256] = record
+    return {
+        "provided": True,
+        "records": len(records),
+        "representative_records": representative_records,
+        "unique_sha256": len(by_sha256),
+        "by_sha256": by_sha256,
+        "dataset_version": _safe_token(
+            manifest.get("dataset_version"), default=None),
+    }
+
+
+def _pred_rows(trace):
+    final = trace.get("final") or {}
+    results = final.get("results") if isinstance(final, dict) else None
+    if not isinstance(results, list):
+        return []
+    rows = [row for row in results if isinstance(row, dict)]
+    if rows and all(isinstance(row.get("player"), int) for row in rows):
+        rows = sorted(rows, key=lambda row: row["player"])
+    return rows
+
+
+def _truth_rows(label):
+    if not isinstance(label, dict):
+        return []
+    normalized = label_format.normalize_label(label)
+    rows = normalized.get("players") if isinstance(normalized, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [row if isinstance(row, dict) else {} for row in rows]
+
+
+def _counts_tuple(row):
+    if not isinstance(row, dict):
+        return None
+    values = []
+    for key in COUNT_KEYS:
+        value = row.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            return None
+        values.append(value)
+    return tuple(values)
+
+
+def _candidate_values(candidate):
+    if not isinstance(candidate, dict):
+        return None
+    values = candidate.get("values")
+    if not isinstance(values, list) or len(values) != len(COUNT_KEYS):
+        return None
+    if any(not isinstance(v, int) or isinstance(v, bool) for v in values):
+        return None
+    return tuple(values)
+
+
+def _record_view(record, manifest_by_sha256):
+    trace = record["trace"]
+    label = record.get("label") if isinstance(record.get("label"), dict) else None
+    image_id = str(trace.get("image_id") or "").strip().lower()
+    sha256 = image_id.removeprefix("sha256:")
+    manifest_record = (
+        manifest_by_sha256.get(sha256)
+        if _SHA_RE.fullmatch(sha256) else None)
+    pred_rows = _pred_rows(trace)
+    truth_rows = _truth_rows(label)
+    truth_title = _norm_title(label.get("song_title")) if label else None
+    pred_title = _norm_title(pred_rows[0].get("song_title")) if pred_rows else None
+    if label is None:
+        title_status = "unlabeled"
+    elif pred_title is None:
+        title_status = "null"
+    elif pred_title == truth_title:
+        title_status = "match"
+    else:
+        title_status = "wrong"
+
+    difficulty_rows = []
+    counts_rows = []
+    full_match = label is not None and title_status == "match"
+    if len(pred_rows) != len(truth_rows):
+        full_match = False
+    for index, truth in enumerate(truth_rows):
+        pred = pred_rows[index] if index < len(pred_rows) else {}
+        truth_difficulty = _norm_difficulty(truth.get("difficulty"))
+        pred_difficulty = _norm_difficulty(pred.get("song_difficulty"))
+        if truth_difficulty is None:
+            difficulty_status = "unknown_truth"
+        elif pred_difficulty is None:
+            difficulty_status = "null"
+            full_match = False
+        elif pred_difficulty == truth_difficulty:
+            difficulty_status = "match"
+        else:
+            difficulty_status = "wrong"
+            full_match = False
+        difficulty_rows.append({
+            "index": index,
+            "truth": truth_difficulty,
+            "pred": pred_difficulty,
+            "status": difficulty_status,
+            "pred_row": pred,
+            "truth_row": truth,
+        })
+        truth_counts = _counts_tuple(truth)
+        pred_counts = _counts_tuple(pred)
+        counts_match = (
+            truth_counts is not None and pred_counts == truth_counts)
+        if not counts_match:
+            full_match = False
+        counts_rows.append({
+            "index": index,
+            "truth": truth_counts,
+            "pred": pred_counts,
+            "match": counts_match,
+        })
+
+    failure_tags = set()
+    if label is not None:
+        if not pred_rows:
+            failure_tags.add("no_result")
+        if any(row.get("error") for row in pred_rows):
+            failure_tags.add("error_row")
+        if title_status == "null":
+            failure_tags.add("title_null")
+        elif title_status == "wrong":
+            failure_tags.add("title_wrong")
+        if any(row["status"] == "null" for row in difficulty_rows):
+            failure_tags.add("difficulty_null")
+        if any(row["status"] == "wrong" for row in difficulty_rows):
+            failure_tags.add("difficulty_wrong")
+        if len(pred_rows) != len(truth_rows):
+            failure_tags.add("player_count_mismatch")
+        if any(not row["match"] for row in counts_rows) or (
+                len(pred_rows) > len(truth_rows)):
+            failure_tags.add("counts_mismatch")
+        if not full_match and not failure_tags:
+            failure_tags.add("full_mismatch_other")
+
+    primary_failure = "unlabeled" if label is None else "success"
+    for tag in (
+            "no_result", "title_null", "difficulty_null", "error_row",
+            "title_wrong", "difficulty_wrong", "player_count_mismatch",
+            "counts_mismatch", "full_mismatch_other"):
+        if tag in failure_tags:
+            primary_failure = tag
+            break
+
+    split = "unknown"
+    if manifest_record:
+        candidate = str(manifest_record.get("split") or "").strip().lower()
+        if candidate in SPLITS:
+            split = candidate
+    image = trace.get("image") or {}
+    aspect = "unknown"
+    if manifest_record:
+        aspect = _safe_token(manifest_record.get("aspect_bucket"))
+    if aspect == "unknown":
+        aspect = _aspect_bucket(image.get("aspect_ratio"))
+    screen_type = "unknown"
+    if manifest_record:
+        screen_type = _screen_dimension(manifest_record.get("screen_type"))
+    if screen_type == "unknown":
+        screen_type = _screen_dimension(trace.get("screen_type"))
+
+    return {
+        "trace": trace,
+        "label": label,
+        "manifest_record": manifest_record,
+        "manifest_matched": manifest_record is not None,
+        "split": split,
+        "era": _era(label, manifest_record),
+        "aspect": aspect,
+        "screen_type": screen_type,
+        "label_quality": _label_quality(label, manifest_record),
+        "source_kind": _source_kind(label, manifest_record),
+        "primary_failure": primary_failure,
+        "failure_tags": failure_tags,
+        "pred_rows": pred_rows,
+        "truth_rows": truth_rows,
+        "truth_title": truth_title,
+        "pred_title": pred_title,
+        "title_status": title_status,
+        "difficulty_rows": difficulty_rows,
+        "counts_rows": counts_rows,
+        "full_match": bool(full_match),
+    }
+
+
+def _empty_summary():
+    return {
+        "records": 0,
+        "labeled": 0,
+        "unlabeled": 0,
+        "title": Counter(),
+        "difficulty": Counter(),
+        "full_match": 0,
+        "no_result": 0,
+        "no_player_candidates": 0,
+        "player_count_mismatch": 0,
+        "error_row_images": 0,
+        "counts_rows_match": 0,
+        "counts_rows_total": 0,
+    }
+
+
+def _add_summary(summary, view):
+    summary["records"] += 1
+    if view["label"] is None:
+        summary["unlabeled"] += 1
+        return
+    summary["labeled"] += 1
+    summary["title"][view["title_status"]] += 1
+    for row in view["difficulty_rows"]:
+        summary["difficulty"][row["status"]] += 1
+    if view["full_match"]:
+        summary["full_match"] += 1
+    if not view["pred_rows"]:
+        summary["no_result"] += 1
+    if not (view["trace"].get("players") or []):
+        summary["no_player_candidates"] += 1
+    if len(view["pred_rows"]) != len(view["truth_rows"]):
+        summary["player_count_mismatch"] += 1
+    if any(row.get("error") for row in view["pred_rows"]):
+        summary["error_row_images"] += 1
+    summary["counts_rows_total"] += len(view["counts_rows"])
+    summary["counts_rows_match"] += sum(
+        1 for row in view["counts_rows"] if row["match"])
+
+
+def _public_summary(summary):
+    title = summary["title"]
+    difficulty = summary["difficulty"]
+    return {
+        "records": summary["records"],
+        "labeled": summary["labeled"],
+        "unlabeled": summary["unlabeled"],
+        "title": {
+            "match": title["match"],
+            "null": title["null"],
+            "wrong": title["wrong"],
+            "total": summary["labeled"],
+        },
+        "difficulty": {
+            "match": difficulty["match"],
+            "null": difficulty["null"],
+            "wrong": difficulty["wrong"],
+            "total": (
+                difficulty["match"] + difficulty["null"]
+                + difficulty["wrong"]),
+            "unknown_truth": difficulty["unknown_truth"],
+        },
+        "full_match": {
+            "match": summary["full_match"],
+            "total": summary["labeled"],
+        },
+        "no_result": summary["no_result"],
+        "no_player_candidates": summary["no_player_candidates"],
+        "player_count_mismatch": summary["player_count_mismatch"],
+        "error_row_images": summary["error_row_images"],
+        "counts_rows": {
+            "match": summary["counts_rows_match"],
+            "total": summary["counts_rows_total"],
+        },
+    }
+
+
+def _summarize_groups(views, key):
+    groups = defaultdict(_empty_summary)
+    for view in views:
+        _add_summary(groups[view[key]], view)
+    return {
+        name: _public_summary(groups[name])
+        for name in sorted(groups)
+    }
+
+
+def _rank_band(rank):
+    if rank is None:
+        return "absent"
+    if rank <= 3:
+        return str(rank)
+    if rank <= 5:
+        return "4-5"
+    if rank <= 10:
+        return "6-10"
+    return "11+"
+
+
+def _jacket_distance_band(distance):
+    if not isinstance(distance, (int, float)) or isinstance(distance, bool):
+        return "unknown"
+    if distance <= 8:
+        return "<=8"
+    if distance <= 16:
+        return "9-16"
+    if distance <= 24:
+        return "17-24"
+    if distance <= 40:
+        return "25-40"
+    return "41+"
+
+
+def _title_distance_band(distance):
+    if not isinstance(distance, (int, float)) or isinstance(distance, bool):
+        return "none"
+    if distance <= 2:
+        return str(int(distance)) if float(distance).is_integer() else "<=2"
+    if distance == 3:
+        return "3"
+    if distance <= 5:
+        return "4-5"
+    return "6+"
+
+
+def _phrase_length_band(length):
+    if not isinstance(length, (int, float)) or isinstance(length, bool):
+        return "none"
+    if length <= 2:
+        return "<=2"
+    if length == 3:
+        return "3"
+    if length <= 5:
+        return "4-5"
+    return "6+"
+
+
+def _selected_titles(trace):
+    jacket = trace.get("jacket") or {}
+    title = trace.get("title") or {}
+    arbitration = trace.get("arbitration") or {}
+    jacket_selected = _norm_title(
+        jacket.get("selected") or arbitration.get("jacket_title"))
+    ocr_selected = _norm_title(
+        title.get("ocr_selected") or arbitration.get("ocr_title"))
+    return jacket_selected, ocr_selected
+
+
+def _title_failure_analysis(views):
+    failures = [
+        view for view in views
+        if view["title_status"] in ("null", "wrong")
+    ]
+    result = {
+        "total": len(failures),
+        "null": sum(1 for v in failures if v["title_status"] == "null"),
+        "wrong": sum(1 for v in failures if v["title_status"] == "wrong"),
+        "presence": Counter(),
+        "jacket_truth_rank_band": Counter(),
+        "jacket_truth_distance_band": Counter(),
+        "jacket_reason": Counter(),
+        "ocr_truth_rank_band": Counter(),
+        "ocr_truth_method": Counter(),
+        "ocr_truth_distance_band": Counter(),
+        "ocr_truth_phrase_length_band": Counter(),
+        "ocr_reason": Counter(),
+        "arbitration": Counter(),
+        "truncated_among_neither": Counter(),
+    }
+    for view in failures:
+        trace = view["trace"]
+        truth = view["truth_title"]
+        jacket = trace.get("jacket") or {}
+        title = trace.get("title") or {}
+        jacket_candidates = [
+            c for c in jacket.get("candidates") or []
+            if isinstance(c, dict) and _norm_title(c.get("title"))
+        ]
+        jacket_candidates.sort(key=lambda c: (
+            c.get("distance", 10 ** 9), _norm_title(c.get("title")) or ""))
+        jacket_truth = [
+            (index + 1, candidate)
+            for index, candidate in enumerate(jacket_candidates)
+            if _norm_title(candidate.get("title")) == truth
+        ]
+        ocr_candidates = [
+            c for c in title.get("candidates") or []
+            if isinstance(c, dict) and _norm_title(c.get("title"))
+        ]
+        ocr_truth = [
+            (index + 1, candidate)
+            for index, candidate in enumerate(ocr_candidates)
+            if _norm_title(candidate.get("title")) == truth
+        ]
+
+        if jacket_truth and ocr_truth:
+            presence = "both"
+        elif jacket_truth:
+            presence = "jacket_only"
+        elif ocr_truth:
+            presence = "ocr_only"
+        else:
+            presence = "neither"
+        result["presence"][presence] += 1
+        if presence == "neither":
+            if jacket.get("truncated"):
+                result["truncated_among_neither"]["jacket"] += 1
+            if title.get("truncated"):
+                result["truncated_among_neither"]["ocr"] += 1
+            if not jacket.get("truncated") and not title.get("truncated"):
+                result["truncated_among_neither"]["none"] += 1
+
+        if jacket_truth:
+            rank, candidate = jacket_truth[0]
+            result["jacket_truth_rank_band"][_rank_band(rank)] += 1
+            result["jacket_truth_distance_band"][
+                _jacket_distance_band(candidate.get("distance"))] += 1
+        else:
+            result["jacket_truth_rank_band"]["absent"] += 1
+            result["jacket_truth_distance_band"]["absent"] += 1
+        result["jacket_reason"][_safe_token(jacket.get("reason"))] += 1
+
+        if ocr_truth:
+            rank, candidate = ocr_truth[0]
+            result["ocr_truth_rank_band"][_rank_band(rank)] += 1
+            result["ocr_truth_method"][
+                _safe_token(candidate.get("method"))] += 1
+            result["ocr_truth_distance_band"][
+                _title_distance_band(candidate.get("distance"))] += 1
+            result["ocr_truth_phrase_length_band"][
+                _phrase_length_band(candidate.get("phrase_length"))] += 1
+        else:
+            result["ocr_truth_rank_band"]["absent"] += 1
+            result["ocr_truth_method"]["absent"] += 1
+            result["ocr_truth_distance_band"]["absent"] += 1
+            result["ocr_truth_phrase_length_band"]["absent"] += 1
+        result["ocr_reason"][_safe_token(title.get("ocr_reason"))] += 1
+
+        jacket_selected, ocr_selected = _selected_titles(trace)
+        jacket_wrong = (
+            jacket_selected is not None and jacket_selected != truth)
+        ocr_wrong = ocr_selected is not None and ocr_selected != truth
+        if jacket_wrong and ocr_truth:
+            result["arbitration"][
+                "jacket_selected_wrong_ocr_has_truth"] += 1
+        if jacket_wrong and ocr_selected == truth:
+            result["arbitration"][
+                "jacket_selected_wrong_ocr_selected_truth"] += 1
+        if ocr_wrong and jacket_truth:
+            result["arbitration"][
+                "ocr_selected_wrong_jacket_has_truth"] += 1
+        if ocr_wrong and jacket_selected == truth:
+            result["arbitration"][
+                "ocr_selected_wrong_jacket_selected_truth"] += 1
+        if jacket_wrong and ocr_wrong:
+            result["arbitration"]["both_selected_wrong"] += 1
+        if jacket_selected is None and ocr_selected is None:
+            result["arbitration"]["neither_selected"] += 1
+        if jacket_selected == truth and view["title_status"] != "match":
+            result["arbitration"][
+                "jacket_selected_truth_but_final_not_match"] += 1
+        if ocr_selected == truth and view["title_status"] != "match":
+            result["arbitration"][
+                "ocr_selected_truth_but_final_not_match"] += 1
+
+    return {
+        key: _counter_dict(value) if isinstance(value, Counter) else value
+        for key, value in result.items()
+    }
+
+
+def _reverse_lookup_count(view, row):
+    trace = view["trace"]
+    difficulty = trace.get("difficulty") or {}
+    players = difficulty.get("players") or []
+    if row["index"] < len(players) and isinstance(
+            players[row["index"]], dict):
+        candidates = players[row["index"]].get(
+            "reverse_lookup_candidates")
+        if isinstance(candidates, list):
+            return len(candidates)
+    pred_title = view["pred_title"]
+    pred_counts = _counts_tuple(row["pred_row"])
+    if not pred_title or pred_counts is None:
+        return None
+    chart = (trace.get("master_charts") or {}).get(pred_title)
+    if not isinstance(chart, dict):
+        return None
+    total = sum(pred_counts)
+    return sum(1 for notes in chart.values() if notes == total)
+
+
+def _difficulty_null_analysis(views):
+    result = {
+        "total": 0,
+        "primary_reason": Counter(),
+        "flags": Counter(),
+        "trace_reason": Counter(),
+    }
+    for view in views:
+        trace = view["trace"]
+        difficulty = trace.get("difficulty") or {}
+        is_multi = bool(
+            difficulty.get("is_multi")
+            or view["screen_type"] == "multi"
+            or _safe_token(trace.get("screen_type")) == "multi")
+        label_difficulty = _norm_difficulty(
+            difficulty.get("label_difficulty"))
+        trace_players = difficulty.get("players") or []
+        for row in view["difficulty_rows"]:
+            if row["status"] != "null":
+                continue
+            result["total"] += 1
+            pred_counts = _counts_tuple(row["pred_row"])
+            counts_missing = (
+                pred_counts is None or sum(pred_counts) == 0)
+            reverse_count = _reverse_lookup_count(view, row)
+            chart_missing = bool(
+                view["pred_title"]
+                and view["pred_title"] not in (
+                    trace.get("master_charts") or {}))
+            flags = []
+            if not view["pred_rows"] or row["index"] >= len(view["pred_rows"]):
+                flags.append("no_result_or_missing_row")
+            if view["title_status"] == "null":
+                flags.append("title_null")
+            if view["title_status"] == "wrong":
+                flags.append("title_wrong")
+            if is_multi:
+                flags.append("multi")
+            flags.append(
+                "screen_label_present" if label_difficulty
+                else "screen_label_absent")
+            if counts_missing:
+                flags.append("counts_missing_or_zero")
+            if chart_missing:
+                flags.append("master_chart_missing")
+            if reverse_count == 0:
+                flags.append("reverse_lookup_none")
+            elif reverse_count == 1:
+                flags.append("reverse_lookup_unique")
+            elif isinstance(reverse_count, int) and reverse_count > 1:
+                flags.append("reverse_lookup_ambiguous")
+            else:
+                flags.append("reverse_lookup_unknown")
+            for flag in flags:
+                result["flags"][flag] += 1
+
+            if "no_result_or_missing_row" in flags:
+                primary = "no_result_or_missing_row"
+            elif "title_null" in flags:
+                primary = "title_null"
+            elif counts_missing:
+                primary = "counts_missing_or_zero"
+            elif reverse_count is not None and reverse_count > 1:
+                primary = "reverse_lookup_ambiguous"
+            elif reverse_count == 1 and is_multi and label_difficulty:
+                primary = "multi_screen_label_unused_reverse_unique"
+            elif reverse_count == 1:
+                primary = "reverse_lookup_unique_available"
+            elif chart_missing:
+                primary = "master_chart_missing"
+            elif reverse_count == 0:
+                primary = "reverse_lookup_none"
+            elif is_multi and label_difficulty:
+                primary = "multi_screen_label_unused"
+            elif not label_difficulty:
+                primary = "screen_label_absent"
+            else:
+                primary = "unknown"
+            result["primary_reason"][primary] += 1
+
+            trace_reason = None
+            if row["index"] < len(trace_players) and isinstance(
+                    trace_players[row["index"]], dict):
+                trace_reason = trace_players[row["index"]].get("reason")
+            result["trace_reason"][_safe_token(trace_reason)] += 1
+    return {
+        key: _counter_dict(value) if isinstance(value, Counter) else value
+        for key, value in result.items()
+    }
+
+
+def _counts_analysis(views):
+    labeled = [view for view in views if view["label"] is not None]
+    result = {
+        "images": {
+            "total": len(labeled),
+            "no_result": sum(1 for v in labeled if not v["pred_rows"]),
+            "no_player_candidates": sum(
+                1 for v in labeled
+                if not (v["trace"].get("players") or [])),
+            "player_count_mismatch": sum(
+                1 for v in labeled
+                if len(v["pred_rows"]) != len(v["truth_rows"])),
+            "trace_player_count_mismatch": sum(
+                1 for v in labeled
+                if len(v["trace"].get("players") or [])
+                != len(v["truth_rows"])),
+            "error_row_images": sum(
+                1 for v in labeled
+                if any(row.get("error") for row in v["pred_rows"])),
+        },
+        "rows": Counter(),
+        "truth_candidate_rank_band": Counter(),
+        "truth_candidate_phase": Counter(),
+        "no_result_screen_type": Counter(),
+        "no_result_label_detection_failure_reason": Counter(),
+        "player_failure_reason": Counter(),
+        "trace_error_type": Counter(),
+    }
+    for view in labeled:
+        trace = view["trace"]
+        trace_players = trace.get("players") or []
+        if not view["pred_rows"]:
+            result["no_result_screen_type"][
+                _safe_token(trace.get("screen_type"))] += 1
+            regions = trace.get("regions") or {}
+            result["no_result_label_detection_failure_reason"][
+                _safe_token(
+                    regions.get("label_detection_failure_reason"))] += 1
+        for player in trace_players:
+            if isinstance(player, dict) and player.get("failure_reason"):
+                result["player_failure_reason"][
+                    _safe_token(player.get("failure_reason"))] += 1
+        for error in trace.get("errors") or []:
+            if isinstance(error, dict):
+                result["trace_error_type"][
+                    _safe_token(error.get("type") or error.get("code"))] += 1
+            elif error:
+                result["trace_error_type"]["unknown"] += 1
+
+        for row in view["counts_rows"]:
+            result["rows"]["total"] += 1
+            if row["truth"] is None:
+                result["rows"]["truth_unknown"] += 1
+                continue
+            if row["match"]:
+                result["rows"]["selected_correct"] += 1
+            elif row["pred"] is None:
+                result["rows"]["selected_missing"] += 1
+            else:
+                result["rows"]["selected_wrong"] += 1
+
+            candidates = []
+            if row["index"] < len(trace_players) and isinstance(
+                    trace_players[row["index"]], dict):
+                candidates = trace_players[row["index"]].get(
+                    "counts_candidates") or []
+            candidates = [
+                candidate for candidate in candidates
+                if isinstance(candidate, dict)
+            ]
+            if not candidates:
+                result["rows"]["no_candidates"] += 1
+                result["truth_candidate_rank_band"]["absent"] += 1
+                result["truth_candidate_phase"]["absent"] += 1
+                continue
+            truth_candidates = [
+                (index + 1, candidate)
+                for index, candidate in enumerate(candidates)
+                if _candidate_values(candidate) == row["truth"]
+            ]
+            if truth_candidates:
+                result["rows"]["candidate_contains_truth"] += 1
+                if not row["match"]:
+                    result["rows"][
+                        "candidate_contains_truth_but_not_selected"] += 1
+                rank, candidate = truth_candidates[0]
+                result["truth_candidate_rank_band"][_rank_band(rank)] += 1
+                result["truth_candidate_phase"][
+                    _safe_token(candidate.get("generation_phase"))] += 1
+            else:
+                result["rows"]["candidate_missing_truth"] += 1
+                result["truth_candidate_rank_band"]["absent"] += 1
+                result["truth_candidate_phase"]["absent"] += 1
+    return {
+        key: _counter_dict(value) if isinstance(value, Counter) else value
+        for key, value in result.items()
+    }
+
+
+def analyze_records(records, manifest=None):
+    manifest = manifest or load_manifest(None)
+    views = [
+        _record_view(record, manifest["by_sha256"])
+        for record in records
+    ]
+    overall = _empty_summary()
+    for view in views:
+        _add_summary(overall, view)
+    by_split_views = {
+        split: [view for view in views if view["split"] == split]
+        for split in SPLITS
+    }
+    failure_tags = Counter()
+    for view in views:
+        failure_tags.update(view["failure_tags"])
+    return {
+        "records": len(views),
+        "labeled_records": sum(
+            1 for view in views if view["label"] is not None),
+        "manifest": {
+            "provided": manifest["provided"],
+            "records": manifest["records"],
+            "representative_records": manifest["representative_records"],
+            "unique_sha256": manifest.get("unique_sha256", 0),
+            "matched_records": sum(
+                1 for view in views if view["manifest_matched"]),
+            "unmatched_records": sum(
+                1 for view in views if not view["manifest_matched"]),
+            "dataset_version": manifest.get("dataset_version"),
+        },
+        "split_policy": {
+            "dev": "hypothesis",
+            "validation": "confirmation",
+            "test": "holdout_do_not_tune",
+            "unknown": "no_manifest_split",
+        },
+        "overall": _public_summary(overall),
+        "by_split": {
+            split: _public_summary(_summarize_views(by_split_views[split]))
+            for split in SPLITS
+        },
+        "dimensions": {
+            dimension: _summarize_groups(views, dimension)
+            for dimension in (
+                "era", "aspect", "screen_type", "label_quality",
+                "source_kind", "primary_failure")
+        },
+        "failure_tags": _counter_dict(failure_tags),
+        "title_failures": {
+            "overall": _title_failure_analysis(views),
+            "by_split": {
+                split: _title_failure_analysis(by_split_views[split])
+                for split in SPLITS
+            },
+        },
+        "difficulty_null": {
+            "overall": _difficulty_null_analysis(views),
+            "by_split": {
+                split: _difficulty_null_analysis(by_split_views[split])
+                for split in SPLITS
+            },
+        },
+        "counts": {
+            "overall": _counts_analysis(views),
+            "by_split": {
+                split: _counts_analysis(by_split_views[split])
+                for split in SPLITS
+            },
+        },
+    }
+
+
+def _summarize_views(views):
+    summary = _empty_summary()
+    for view in views:
+        _add_summary(summary, view)
+    return summary
+
+
+def _format_counter(counter):
+    if not counter:
+        return "なし"
+    return ", ".join(
+        f"{key}={counter[key]}" for key in sorted(counter))
+
+
+def _summary_line(name, summary):
+    title = summary["title"]
+    difficulty = summary["difficulty"]
+    full = summary["full_match"]
+    return (
+        f"{name}: records={summary['records']} labeled={summary['labeled']} "
+        f"曲名 match/null/wrong={title['match']}/{title['null']}/"
+        f"{title['wrong']} 難易度 match/null/wrong="
+        f"{difficulty['match']}/{difficulty['null']}/{difficulty['wrong']}"
+        f" (真値不明{difficulty['unknown_truth']}) "
+        f"完全一致={full['match']}/{full['total']} "
+        f"結果なし={summary['no_result']} "
+        f"候補なし={summary['no_player_candidates']} "
+        f"人数不一致={summary['player_count_mismatch']}"
+    )
+
+
+def render_text(result):
+    lines = []
+    manifest = result["manifest"]
+    lines.append(
+        f"トレース分析: {result['records']}件 / "
+        f"ラベル付き{result['labeled_records']}件")
+    if manifest["provided"]:
+        lines.append(
+            f"manifest: records={manifest['records']} "
+            f"代表={manifest['representative_records']} "
+            f"照合={manifest['matched_records']} "
+            f"未照合={manifest['unmatched_records']}")
+    else:
+        lines.append("manifest: なし（splitはunknown）")
+    lines.append(
+        "split方針: devで仮説、validationで確認、"
+        "testはholdout（チューニングに使わない）")
+    lines.append("")
+    lines.append("[全体・split別]")
+    lines.append(_summary_line("overall", result["overall"]))
+    for split in SPLITS:
+        suffix = " (holdout)" if split == "test" else ""
+        lines.append(_summary_line(
+            f"{split}{suffix}", result["by_split"][split]))
+    lines.append(f"失敗タグ: {_format_counter(result['failure_tags'])}")
+
+    lines.append("")
+    lines.append("[層別]")
+    dimension_labels = {
+        "era": "時期",
+        "aspect": "アスペクト比",
+        "screen_type": "画面種別",
+        "label_quality": "ラベル品質",
+        "source_kind": "取得元",
+        "primary_failure": "主要失敗",
+    }
+    for dimension, label in dimension_labels.items():
+        lines.append(f"{label}:")
+        for name, summary in result["dimensions"][dimension].items():
+            lines.append("  " + _summary_line(name, summary))
+
+    lines.append("")
+    lines.append("[曲名null/誤の候補内訳]")
+    for split in ("overall",) + SPLITS:
+        data = (
+            result["title_failures"]["overall"] if split == "overall"
+            else result["title_failures"]["by_split"][split])
+        lines.append(
+            f"{split}: total={data['total']} null={data['null']} "
+            f"wrong={data['wrong']} "
+            f"候補所在={_format_counter(data['presence'])}")
+        lines.append(
+            "  ジャケット正解 rank="
+            f"{_format_counter(data['jacket_truth_rank_band'])} "
+            f"距離={_format_counter(data['jacket_truth_distance_band'])} "
+            f"reason={_format_counter(data['jacket_reason'])}")
+        lines.append(
+            "  OCR正解 rank="
+            f"{_format_counter(data['ocr_truth_rank_band'])} "
+            f"method={_format_counter(data['ocr_truth_method'])} "
+            f"距離={_format_counter(data['ocr_truth_distance_band'])} "
+            "phrase長="
+            f"{_format_counter(data['ocr_truth_phrase_length_band'])} "
+            f"reason={_format_counter(data['ocr_reason'])}")
+        lines.append(
+            f"  仲裁={_format_counter(data['arbitration'])} "
+            "候補なし側の切り捨て="
+            f"{_format_counter(data['truncated_among_neither'])}")
+
+    lines.append("")
+    lines.append("[難易度null理由]")
+    for split in ("overall",) + SPLITS:
+        data = (
+            result["difficulty_null"]["overall"] if split == "overall"
+            else result["difficulty_null"]["by_split"][split])
+        lines.append(
+            f"{split}: total={data['total']} "
+            f"主理由={_format_counter(data['primary_reason'])}")
+        lines.append(
+            f"  flags={_format_counter(data['flags'])} "
+            f"trace理由={_format_counter(data['trace_reason'])}")
+
+    lines.append("")
+    lines.append("[判定数候補・結果なし経路]")
+    for split in ("overall",) + SPLITS:
+        data = (
+            result["counts"]["overall"] if split == "overall"
+            else result["counts"]["by_split"][split])
+        images = data["images"]
+        lines.append(
+            f"{split}: images={images['total']} "
+            f"結果なし={images['no_result']} "
+            f"候補なし={images['no_player_candidates']} "
+            f"人数不一致={images['player_count_mismatch']} "
+            f"trace人数不一致={images['trace_player_count_mismatch']} "
+            f"error行画像={images['error_row_images']}")
+        lines.append(
+            f"  rows={_format_counter(data['rows'])} "
+            "正解候補rank="
+            f"{_format_counter(data['truth_candidate_rank_band'])} "
+            "phase="
+            f"{_format_counter(data['truth_candidate_phase'])}")
+        lines.append(
+            "  結果なしscreen="
+            f"{_format_counter(data['no_result_screen_type'])} "
+            "領域失敗="
+            f"{_format_counter(data['no_result_label_detection_failure_reason'])} "
+            "player失敗="
+            f"{_format_counter(data['player_failure_reason'])} "
+            f"trace error={_format_counter(data['trace_error_type'])}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Phase 1トレースJSONLを集計分析する（識別子は出さない）")
+    parser.add_argument("input", help="トレースJSONL")
+    parser.add_argument(
+        "--manifest", default=None,
+        help="Phase 0 manifest JSON（split等の層別に使う）")
+    parser.add_argument("--json", action="store_true", help="JSONで出す")
+    args = parser.parse_args(argv)
+    try:
+        records = trace_cache.load_trace_records(args.input)
+        manifest = load_manifest(args.manifest)
+        result = analyze_records(records, manifest)
+    except (OSError, trace_cache.TraceCacheError,
+            TraceAnalyzeError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(render_text(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
