@@ -385,13 +385,17 @@ class CommunityLabelingTest(unittest.TestCase):
             prediction=self.prediction())
         queue = self.get("/api/queue").get_json()
         names = [i["name"] for i in queue["queue"]]
-        # tier0（null系・結果なし）が先、次に補正あり、最後に整合性OK
-        # tier内は新しい順（ファイル名降順）
-        self.assertEqual(names[:3],
-                         ["null-title.png", "null-diff.png", "no-result.png"])
-        self.assertEqual(names[3], "corrected.png")
-        self.assertEqual(names[-1], "ok.png")
+        # 鯖民: 整合性OKと結果なしが先、null系・補正ありは後
+        self.assertEqual(set(names[:2]), {"ok.png", "no-result.png"})
+        self.assertEqual(set(names[2:]),
+                         {"null-title.png", "null-diff.png", "corrected.png"})
         self.assertNotIn("labeled.png", names)
+        # オーナー: null系・補正ありが先、整合性OKと結果なしは後
+        owner_queue = self.get("/api/queue", role="owner").get_json()
+        owner_names = [i["name"] for i in owner_queue["queue"]]
+        self.assertEqual(set(owner_names[:3]),
+                         {"null-title.png", "null-diff.png", "corrected.png"})
+        self.assertEqual(set(owner_names[3:]), {"ok.png", "no-result.png"})
 
         # 担当ロック: 他人のキューから消え、claim も 409
         self.assertEqual(
