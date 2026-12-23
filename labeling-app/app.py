@@ -1322,7 +1322,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
     #players th:nth-child(1) { width: 8%; font-size: 9px; }
     #players th:nth-child(2) { width: 20%; }
-    #players th:nth-child(n+3):nth-child(-n+7) { width: 13.2%; }
+    #players th:nth-child(3) { width: 16%; }
+    #players th:nth-child(n+4):nth-child(-n+7) { width: 12.5%; }
     #players th:nth-child(8) { width: 6%; }
     #players td { padding: 1px; overflow: hidden; }
     #players td button { padding: 4px 2px; width: 100%; font-size: 12px; }
@@ -1333,7 +1334,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     #zoomHint { font-size: 10px; padding: 2px 6px; }
     #progress { white-space: normal; font-size: 13px; }
     #players td select { min-width: 0; width: 100%; font-size: 12px; padding: 5px 0; }
-    #players td input { width: 100%; min-width: 0; padding: 5px 2px; font-size: 14px; }
+    #players td input {
+      width: 100%; min-width: 0; padding: 5px 1px; font-size: 13px;
+      box-sizing: border-box;
+    }
+    /* 数値スピナーが4桁表示を圧迫するためスマホでは消す */
+    #players td input::-webkit-outer-spin-button,
+    #players td input::-webkit-inner-spin-button {
+      -webkit-appearance: none; margin: 0;
+    }
+    #players td input[type=number] { -moz-appearance: textfield; }
     button { padding: 10px 14px; }
   }
   /* スマホ横画面: 高さが足りず画像が潰れるため、全体をスクロール可能に */
