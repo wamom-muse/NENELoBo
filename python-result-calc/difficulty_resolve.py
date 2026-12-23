@@ -169,3 +169,24 @@ def resolve_difficulties(title, player_totals, total_notes_map, *,
         derive_difficulty_by_total_notes(title, total, total_notes_map)
         for total in player_totals
     ]
+
+
+def custom_chart_suspected(title, difficulty, total_notes, total_notes_map):
+    """カスタム譜面の疑いがあるか。
+
+    曲名がマスターデータにあり、判定合計が正（切断でない）の場合に:
+    - 難易度がその曲に存在しない（例: APPEND が無い曲の APPEND 表示）
+    - 難易度はあるが判定合計が公式総ノーツ数と合わない
+    - 難易度不明（マルチ逆引き不能）で、合計がどの難易度の
+      総ノーツ数とも合わない
+    のいずれかなら True。曲名不明・合計0・マスター未読込では False
+    （判断材料が無いだけなので疑いにしない）。
+    """
+    if not title or not total_notes:
+        return False
+    chart = total_notes_map.get(title)
+    if not chart:
+        return False
+    if difficulty:
+        return chart.get(str(difficulty).upper()) != total_notes
+    return total_notes not in chart.values()

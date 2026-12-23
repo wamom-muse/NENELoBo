@@ -28,7 +28,11 @@ from count_correction import (
     merge_label_positions,
     pair_label_positions,
 )
-from difficulty_resolve import load_total_notes_map, resolve_difficulties
+from difficulty_resolve import (
+    custom_chart_suspected,
+    load_total_notes_map,
+    resolve_difficulties,
+)
 from api_guard import (
     API_VERSION,
     RateLimitExceeded,
@@ -1356,8 +1360,17 @@ def _ocr_process(img, debug):
         # 可能性があるため前処理を変えて候補を集め続ける。
         totals = set()
         if song_title:
-            totals = set(
-                load_total_notes_map().get(song_title, {}).values())
+            chart = load_total_notes_map().get(song_title, {})
+            if (label_difficulty and chart
+                    and str(label_difficulty).upper() not in chart):
+                # その曲に無い難易度表示（カスタム譜面の疑い）。
+                # 公式総ノーツ数への残差補正で正しい判定数を壊さないよう、
+                # 総ノーツ数制約による選別・補正を無効化する。
+                logging.info(
+                    f"カスタム譜面の疑い: {song_title} {label_difficulty} "
+                    "はマスターデータに無いため総ノーツ数補正を無効化")
+            else:
+                totals = set(chart.values())
         candidates = []
         saw_all_zero = False
         zero_token_count = 0
@@ -1599,9 +1612,13 @@ def _ocr_process(img, debug):
         is_multi=is_multi,
         label_difficulty=label_difficulty,
     )
-    for ps, difficulty in zip(all_player_scores, difficulties):
+    for ps, difficulty, total in zip(
+            all_player_scores, difficulties, player_totals):
         if "perfect" in ps:
             ps["song_difficulty"] = difficulty
+            if custom_chart_suspected(
+                    song_title, difficulty, total, load_total_notes_map()):
+                ps["custom_chart_suspected"] = True
     if all_player_scores:
         logging.info(
             f"難易度確定: 曲名={song_title} ラベル={label_difficulty} "
