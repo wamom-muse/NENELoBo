@@ -1,5 +1,6 @@
 import base64
 import glob
+import hashlib
 import json
 import logging
 import math
@@ -42,10 +43,24 @@ from api_guard import (
     image_too_large,
     max_upload_bytes,
     priority_for,
+    trace_allowed,
 )
-from jacket_crop import detect_jacket_crop
+from jacket_crop import detect_jacket_crop, detect_jacket_crop_with_info
 from name_extract import extract_player_name
 from priority_queue import PriorityGate, QueueFull, QueueTimeout
+from trace_logic import (
+    DEFAULT_THRESHOLDS,
+    MAX_COUNTS_CANDIDATES_PER_PLAYER,
+    MAX_JACKET_CANDIDATES,
+    MAX_OCR_TOKENS,
+    MAX_TITLE_CANDIDATES,
+    MAX_TOKEN_TEXT_LENGTH,
+    TraceCollector,
+    normalized_box,
+    normalized_xywh,
+    select_jacket_candidate,
+    select_title_candidate,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -218,6 +233,108 @@ def normalize_for_phrase_match(text: str) -> str:
     return re.sub(r"[\s　・:：/／\-—_.,、。!！?？'\"“”‘’()（）\[\]【】]", "", text)
 
 
+def analyze_song_title(target, fragments):
+    """曲名候補を列挙し、従来優先順位で採用結果を返す。
+
+    戻り値: {
+      selected, reason, target,
+      candidates: [{title, method, distance?, phrase_length?, phrase?}],
+      candidate_total, truncated
+    }
+    候補はトレース／キャッシュ再評価用。選別自体は trace_logic の
+    select_title_candidate に寄せ、閾値変更を再現できるようにする。
+    """
+    candidates = []
+    full_candidates = []
+
+    # Levenshtein 候補（選別は全件、トレースには上位だけ残す）
+    lev_candidates = []
+    if target:
+        for title in load_titles():
+            lev_candidates.append({
+                "title": title,
+                "method": "levenshtein",
+                "distance": Levenshtein.distance(target, title),
+            })
+        lev_candidates.sort(key=lambda c: (c["distance"], c["title"]))
+    full_candidates.extend(lev_candidates)
+    candidates.extend(lev_candidates[:MAX_TITLE_CANDIDATES])
+    candidate_total = len(lev_candidates)
+    truncated = len(lev_candidates) > MAX_TITLE_CANDIDATES
+
+    haystack = normalize_for_phrase_match("".join(fragments or []))
+    if haystack:
+        pron_data = load_pronunciation_data()
+        # ユニークフレーズ／2文字フレーズは曲ごとに最長一致だけ残す。
+        phrase_best = {}
+        two_char_best = {}
+        reading_best = {}
+        for song in pron_data:
+            title = song.get("title")
+            if not title:
+                continue
+            for phrase in song.get("search_phrases") or []:
+                normalized = normalize_for_phrase_match(phrase)
+                if len(normalized) >= 3 and normalized in haystack:
+                    current = phrase_best.get(title)
+                    if current is None or len(normalized) > current[0]:
+                        phrase_best[title] = (len(normalized), phrase)
+                elif len(normalized) == 2 and normalized in haystack:
+                    two_char_best.setdefault(title, phrase)
+            reading = normalize_for_phrase_match(
+                song.get("songPronunciation") or "")
+            if len(reading) >= 3 and reading in haystack:
+                if len(reading) > reading_best.get(title, 0):
+                    reading_best[title] = len(reading)
+        phrase_candidates = [{
+            "title": title,
+            "method": "unique_phrase",
+            "phrase_length": length,
+            "phrase": phrase,
+        } for title, (length, phrase) in phrase_best.items()]
+        phrase_candidates.extend({
+            "title": title,
+            "method": "two_char_phrase",
+            "phrase_length": 2,
+            "phrase": phrase,
+        } for title, phrase in two_char_best.items())
+        phrase_candidates.sort(key=lambda c: (
+            -c["phrase_length"], c["title"]))
+        full_candidates.extend(phrase_candidates)
+        candidates.extend(phrase_candidates[:MAX_TITLE_CANDIDATES])
+        candidate_total += len(phrase_candidates)
+        truncated = truncated or len(phrase_candidates) > MAX_TITLE_CANDIDATES
+
+        reading_candidates = [{
+            "title": title,
+            "method": "reading",
+            "phrase_length": length,
+        } for title, length in reading_best.items()]
+        reading_candidates.sort(key=lambda c: (
+            -c["phrase_length"], c["title"]))
+        full_candidates.extend(reading_candidates)
+        candidates.extend(reading_candidates[:MAX_TITLE_CANDIDATES])
+        candidate_total += len(reading_candidates)
+        truncated = truncated or len(reading_candidates) > MAX_TITLE_CANDIDATES
+
+    selected, reason = select_title_candidate(full_candidates)
+    if selected:
+        logging.info(f"曲名: {selected} ({reason})")
+    elif lev_candidates:
+        best = lev_candidates[0]
+        logging.info(
+            f"曲名: 判定できず (最良候補: {best['title']} / "
+            f"距離: {best['distance']})")
+    return {
+        "selected": selected,
+        "reason": reason,
+        "target": target,
+        "candidates": candidates,
+        "candidate_total": candidate_total,
+        "truncated": truncated,
+    }
+
+
 def match_song_title(target, fragments):
     """曲名判定。Levenshtein 近接 → ユニークフレーズ → 読み全文 →
     2文字フレーズ → Levenshtein（閾値付き）の順に試す。
@@ -226,72 +343,7 @@ def match_song_title(target, fragments):
     fragments: 曲情報ブロックから読めたテキスト断片すべて（フレーズ照合用）
     どれでも確定できなければ None（不明）を返す。
     """
-    # Levenshtein の最良候補を先に1回だけ計算する
-    lev_best = None  # (distance, title)
-    lev_close = set()  # 距離1以内の曲（複数あれば近接では確定しない）
-    if target:
-        for title in load_titles():
-            d = Levenshtein.distance(target, title)
-            if lev_best is None or d < lev_best[0]:
-                lev_best = (d, title)
-            if d <= 1:
-                lev_close.add(title)
-    # 0) 完全一致・ほぼ完全一致が1曲だけなら、それが最も確実
-    if len(lev_close) == 1:
-        title = lev_close.pop()
-        logging.info(f"曲名: {title} (Levenshtein 近接で確定)")
-        return title
-
-    haystack = normalize_for_phrase_match("".join(fragments or []))
-    if haystack:
-        pron_data = load_pronunciation_data()
-        # 1) ユニークフレーズ（3文字以上）: 最も長い一致が1曲だけのときに採用
-        best_len = 0
-        best_titles = set()
-        for song in pron_data:
-            for phrase in song.get("search_phrases") or []:
-                p = normalize_for_phrase_match(phrase)
-                if len(p) >= 3 and p in haystack:
-                    if len(p) > best_len:
-                        best_len = len(p)
-                        best_titles = {song.get("title")}
-                    elif len(p) == best_len:
-                        best_titles.add(song.get("title"))
-        if len(best_titles) == 1:
-            title = best_titles.pop()
-            logging.info(f"曲名: {title} (ユニークフレーズ {best_len} 文字で確定)")
-            return title
-        # 2) 読み全文が含まれていれば、最長の読みの曲を採用（同点なら確定しない）
-        read_hits = {}
-        for song in pron_data:
-            reading = normalize_for_phrase_match(song.get("songPronunciation") or "")
-            if len(reading) >= 3 and reading in haystack:
-                read_hits[song.get("title")] = len(reading)
-        if read_hits:
-            longest = max(read_hits.values())
-            winners = [t for t, ln in read_hits.items() if ln == longest]
-            if len(winners) == 1:
-                logging.info(f"曲名: {winners[0]} (読み全文で確定)")
-                return winners[0]
-        # 3) 2文字フレーズ: ちょうど1曲だけが一致する場合のみ採用
-        hits = set()
-        for song in pron_data:
-            for phrase in song.get("search_phrases") or []:
-                p = normalize_for_phrase_match(phrase)
-                if len(p) == 2 and p in haystack:
-                    hits.add(song.get("title"))
-        if len(hits) == 1:
-            title = hits.pop()
-            logging.info(f"曲名: {title} (2文字ユニークフレーズで確定)")
-            return title
-    # 4) Levenshtein: 閾値を超えたら誤判定より「不明」を選ぶ
-    if lev_best is not None:
-        best_distance, best_title = lev_best
-        if best_distance <= max(2, len(best_title) // 3):
-            logging.info("曲名: {} (精度: {})".format(best_title, best_distance))
-            return best_title
-        logging.info(f"曲名: 判定できず (最良候補: {best_title} / 距離: {best_distance})")
-    return None
+    return analyze_song_title(target, fragments)["selected"]
 
 
 # --- ジャケット照合 -------------------------------------------------------
@@ -301,8 +353,8 @@ def match_song_title(target, fragments):
 
 JACKETS_DIR = "/app/assets/jackets"
 JACKET_HASH_CACHE_PATH = "/app/data/jacket_hashes.json"
-JACKET_MATCH_MAX_DISTANCE = 16
-JACKET_MATCH_MIN_MARGIN = 6
+JACKET_MATCH_MAX_DISTANCE = DEFAULT_THRESHOLDS["jacket_max_distance"]
+JACKET_MATCH_MIN_MARGIN = DEFAULT_THRESHOLDS["jacket_min_margin"]
 
 _DCT_MATRIX = None
 _jacket_hashes = {}
@@ -402,38 +454,70 @@ def _jacket_hash_refresher():
         time.sleep(3600)
 
 
+def analyze_song_by_jacket(img, crop=None, crop_info=None):
+    """ジャケット候補を列挙し、採用結果とトレース情報を返す。"""
+    with _jacket_lock:
+        hashes = dict(_jacket_hashes)
+    result = {
+        "selected": None,
+        "reason": None,
+        "phash": None,
+        "candidates": [],
+        "candidate_total": len(hashes),
+        "reference_count": len(hashes),
+        "crop": crop_info,
+        "thresholds": {
+            "max_distance": JACKET_MATCH_MAX_DISTANCE,
+            "min_margin": JACKET_MATCH_MIN_MARGIN,
+        },
+    }
+    if not hashes:
+        result["reason"] = "no_reference_hashes"
+        return result
+    if crop is None:
+        crop, crop_info = detect_jacket_crop_with_info(img)
+        result["crop"] = crop_info
+    if crop is None or crop.size == 0:
+        result["reason"] = (
+            (crop_info or {}).get("failure_reason") or "crop_not_detected")
+        return result
+    target_hash = compute_phash(crop)
+    result["phash"] = f"{target_hash:016x}"
+    candidates = []
+    for title, ref_hash in hashes.items():
+        candidates.append({
+            "title": title,
+            "distance": bin(target_hash ^ ref_hash).count("1"),
+        })
+    candidates.sort(key=lambda c: (c["distance"], c["title"]))
+    if len(candidates) >= 2:
+        candidates[0]["margin_to_second"] = (
+            candidates[1]["distance"] - candidates[0]["distance"])
+    result["candidates"] = candidates[:MAX_JACKET_CANDIDATES]
+    result["truncated"] = len(candidates) > MAX_JACKET_CANDIDATES
+    selected, reason = select_jacket_candidate(candidates)
+    result["selected"] = selected
+    result["reason"] = reason
+    if selected:
+        second = candidates[1]["distance"] if len(candidates) > 1 else None
+        logging.info(
+            f"ジャケット照合で特定: {selected}"
+            f"（距離 {candidates[0]['distance']}、2位 {second}）")
+    else:
+        best = candidates[0] if candidates else {}
+        second = candidates[1]["distance"] if len(candidates) > 1 else None
+        logging.info(
+            f"ジャケット照合は不成立（最良 {best.get('title')} "
+            f"距離 {best.get('distance')}、2位 {second}、理由 {reason}）")
+    return result
+
+
 def match_song_by_jacket(img, crop=None):
     """ジャケット照合で曲名を返す。確信が持てなければ None。
 
     crop を渡すとその切り抜き画像で照合する（対戦画面の上部中央ジャケット用）。
     """
-    with _jacket_lock:
-        hashes = dict(_jacket_hashes)
-    if not hashes:
-        return None
-    if crop is None:
-        crop = detect_jacket_crop(img)
-    if crop is None or crop.size == 0:
-        return None
-    target_hash = compute_phash(crop)
-    best_title, best, second = None, None, None
-    for title, ref_hash in hashes.items():
-        d = bin(target_hash ^ ref_hash).count("1")
-        if best is None or d < best:
-            second, best, best_title = best, d, title
-        elif second is None or d < second:
-            second = d
-    if (
-        best is not None
-        and best <= JACKET_MATCH_MAX_DISTANCE
-        and (second is None or second - best >= JACKET_MATCH_MIN_MARGIN)
-    ):
-        logging.info(
-            f"ジャケット照合で特定: {best_title}（距離 {best}、2位 {second}）"
-        )
-        return best_title
-    logging.info(f"ジャケット照合は不成立（最良 {best_title} 距離 {best}、2位 {second}）")
-    return None
+    return analyze_song_by_jacket(img, crop=crop)["selected"]
 
 
 threading.Thread(target=_jacket_hash_refresher, daemon=True).start()
@@ -660,18 +744,20 @@ def _read_counts_candidate(gray, median_ksize):
     return values, sum(confidences[:5]) / 5
 
 
-def extract_counts_candidates(right_half):
-    """複数の前処理で判定カウント候補を集める（重複は信頼度の高い方を残す）。
+def extract_counts_candidates_detailed(right_half):
+    """判定カウント候補をレシピ名付きで返す（トレース用）。
 
-    低画質・ぼけ画像では前処理ごとに誤読の出方が変わるため、候補を
-    複数作って総ノーツ数との一致で選別する（select_counts）。
+    戻り値: [{values, confidence, source, recipe, raw_texts}]
+    同じ values は信頼度の高い方を残す（従来の extract_counts_candidates
+    と同じ重複除去）。
     """
     gray = cv2.cvtColor(right_half, cv2.COLOR_BGR2GRAY)
     recipes = [
-        (gray, 5),  # 縦筋ノイズ除去（低画質の基本形）
-        (gray, 3),
-        (cv2.cvtColor(_unsharp(right_half), cv2.COLOR_BGR2GRAY), 5),
-        (_wiener_deblur(gray), 5),  # ぼけ補正
+        ("lenient:median5", gray, 5),
+        ("lenient:median3", gray, 3),
+        ("lenient:unsharp_median5",
+         cv2.cvtColor(_unsharp(right_half), cv2.COLOR_BGR2GRAY), 5),
+        ("lenient:wiener_median5", _wiener_deblur(gray), 5),
     ]
     # 判定数字は薄いゼロ＋明るい実数字の4桁表示。二値化の閾値を振ると
     # 薄いゼロが落ちて実数字だけ読める候補（0021->21）と、ゼロまで
@@ -679,9 +765,9 @@ def extract_counts_candidates(right_half):
     for threshold in (150, 190, 220):
         _, binary = cv2.threshold(
             gray, threshold, 255, cv2.THRESH_BINARY_INV)
-        recipes.append((binary, 3))
+        recipes.append((f"lenient:binary{threshold}_median3", binary, 3))
     candidates = {}
-    for image, median_ksize in recipes:
+    for recipe, image, median_ksize in recipes:
         try:
             result = _read_counts_candidate(image, median_ksize)
         except Exception as e:
@@ -691,9 +777,28 @@ def extract_counts_candidates(right_half):
             continue
         values, confidence = result
         key = tuple(values)
-        if key not in candidates or confidence > candidates[key][1]:
-            candidates[key] = (values, confidence)
+        candidate = {
+            "values": list(values),
+            "confidence": confidence,
+            "source": "lenient",
+            "recipe": recipe,
+            "raw_texts": None,
+        }
+        if key not in candidates or confidence > candidates[key]["confidence"]:
+            candidates[key] = candidate
     return list(candidates.values())
+
+
+def extract_counts_candidates(right_half):
+    """複数の前処理で判定カウント候補を集める（重複は信頼度の高い方を残す）。
+
+    低画質・ぼけ画像では前処理ごとに誤読の出方が変わるため、候補を
+    複数作って総ノーツ数との一致で選別する（select_counts）。
+    """
+    return [
+        (c["values"], c["confidence"])
+        for c in extract_counts_candidates_detailed(right_half)
+    ]
 
 
 def select_counts(candidates, title):
@@ -712,7 +817,7 @@ def select_counts(candidates, title):
             values, confidence = max(matched, key=lambda c: c[1])
             return values, confidence, True
         values, confidence = max(candidates, key=lambda c: c[1])
-        if confidence >= 0.75:
+        if confidence >= DEFAULT_THRESHOLDS["counts_min_confidence"]:
             # マスターデータが古い等の可能性を考え、高信頼度なら採用する
             return values, confidence, False
         logging.warning(
@@ -723,14 +828,17 @@ def select_counts(candidates, title):
     return values, confidence, False
 
 
-def extract_counts_lenient(right_half, title=None):
+def extract_counts_lenient(right_half, title=None, trace_out=None):
     """低画質・ぼけ画像向けの最終フォールバック読み取り。
 
     複数の前処理で候補を作り、曲名が分かれば総ノーツ数との一致で
     選別する。読めなければ None を返す。
     """
     try:
-        candidates = extract_counts_candidates(right_half)
+        detailed = extract_counts_candidates_detailed(right_half)
+        candidates = [(c["values"], c["confidence"]) for c in detailed]
+        if trace_out is not None:
+            trace_out.extend(detailed)
         if title:
             totals = set(load_total_notes_map().get(title, {}).values())
             chosen = choose_counts(
@@ -763,7 +871,7 @@ def is_versus_screen(img):
     return (has_win and has_lose) or draw_count >= 2
 
 
-def handle_versus_screen(img):
+def handle_versus_screen(img, trace=None):
     """対戦リザルト画面から投稿者（左側）の結果を抽出する。
 
     中央の PERFECT/MISS ラベルが見つからなければ None を返す
@@ -785,23 +893,40 @@ def handle_versus_screen(img):
             perfect_box = box
         elif "MISS" in up and miss_box is None:
             miss_box = box
+    if trace is not None:
+        trace.update("regions", {
+            "versus_center_search": normalized_box(
+                (cx0, cy0, cx1, cy1), w, h),
+            "versus_perfect_label": normalized_box(perfect_box, w, h),
+            "versus_miss_label": normalized_box(miss_box, w, h),
+        })
     if perfect_box is None or miss_box is None:
+        if trace is not None:
+            trace.update("arbitration", {
+                "versus_failure_reason": "label_not_found",
+            })
         return None
 
     # 曲名テキストは画面にないため、上部中央のジャケット照合で特定する
     # （数値候補の選別に総ノーツ数を使うので先に特定する）
     song_title = None
+    jacket_analysis = None
     try:
-        crop = detect_jacket_crop(
+        crop, crop_info = detect_jacket_crop_with_info(
             img,
             x_range=(0.35, 0.65),
             y_range=(0.0, 0.20),
             mask_fn=lambda r, g, b: (r > 170) & (g < 110) & (b > 200),
         )
-        if crop is not None:
-            song_title = match_song_by_jacket(img, crop=crop)
+        jacket_analysis = analyze_song_by_jacket(
+            img, crop=crop, crop_info=crop_info)
+        song_title = jacket_analysis["selected"]
     except Exception as e:
         logging.warning(f"対戦画面のジャケット照合で例外: {e}")
+        if trace is not None:
+            trace.error("versus_jacket", e)
+    if trace is not None and jacket_analysis is not None:
+        trace.set("jacket", _trace_jacket(jacket_analysis, w, h))
 
     # ラベルの左側が投稿者の数値列
     label_w = perfect_box[2] - perfect_box[0]
@@ -811,11 +936,28 @@ def handle_versus_screen(img):
     col_y0 = max(0, int(perfect_box[1] - row_span * 0.08))
     col_y1 = min(h, int(miss_box[3] + row_span * 0.08))
     left_col = img[col_y0:col_y1, col_x0:col_x1]
+    counts_candidates = []
     values = (
-        extract_counts_lenient(left_col, title=song_title)
+        extract_counts_lenient(
+            left_col, title=song_title,
+            trace_out=counts_candidates if trace is not None else None)
         if left_col.size
         else None
     )
+    if trace is not None:
+        trace.update("regions", {
+            "versus_counts_column": normalized_box(
+                (col_x0, col_y0, col_x1, col_y1), w, h),
+        })
+        trace.set("players", [{
+            "player": 1,
+            "counts_candidates": _trace_counts_candidates(
+                counts_candidates),
+            "selected_counts": list(values) if values else None,
+            "selection": "lenient" if values else "failed",
+            "counts_corrected": False,
+        }])
+        trace.set("master_charts", _master_charts_for_titles([song_title]))
     if values is None:
         logging.warning("対戦画面: 左列の数値を読めなかった")
         return {"results": []}
@@ -825,6 +967,24 @@ def handle_versus_screen(img):
     # 難易度も表示されないため、総ノーツ数から逆引きする
     # （レベルは認識・保存せず、表示・送信時にマスターデータから引く）
     song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
+    if trace is not None:
+        trace.set("difficulty", _difficulty_trace(
+            label_candidates=[],
+            label_difficulty=None,
+            song_title=song_title,
+            player_totals=[sum(values)],
+            difficulties=[song_difficulty],
+            is_multi=False,
+        ))
+        trace.update("arbitration", {
+            "title_source": "jacket" if song_title else None,
+            "jacket_title": song_title,
+            "ocr_title": None,
+            "final_title": song_title,
+            "title_null_reason": (
+                None if song_title else
+                (jacket_analysis or {}).get("reason")),
+        })
 
     logging.info(
         f"対戦画面を認識: {song_title} {song_difficulty} {values} score={score}"
@@ -900,7 +1060,7 @@ def find_label_boxes_fuzzy(img):
     return perfect_box, miss_box
 
 
-def handle_blur_fallback(img, song_title):
+def handle_blur_fallback(img, song_title, trace=None):
     """ラベル領域が検出できなかった画像向けの最終フォールバック。
 
     ぼけで Tesseract が PERFECT/MISS を見つけられない場合に、曖昧一致で
@@ -909,8 +1069,19 @@ def handle_blur_fallback(img, song_title):
     """
     found = find_label_boxes_fuzzy(img)
     if found is None:
+        if trace is not None:
+            trace.update("arbitration", {
+                "blur_fallback_failure_reason": "label_not_found",
+            })
         return None
     perfect_box, miss_box = found
+    if trace is not None:
+        trace.update("regions", {
+            "blur_perfect_label": normalized_box(
+                perfect_box, img.shape[1], img.shape[0]),
+            "blur_miss_label": normalized_box(
+                miss_box, img.shape[1], img.shape[0]),
+        })
     base_length = miss_box[3] - perfect_box[1]
     square_width = int(base_length * 1.3)
     square_height = int(base_length * 1.2)
@@ -920,11 +1091,27 @@ def handle_blur_fallback(img, song_title):
     if crop.size == 0:
         return None
     right_half = crop[:, crop.shape[1] // 2 :]
-    selected = select_counts(extract_counts_candidates(right_half), song_title)
+    detailed_candidates = extract_counts_candidates_detailed(right_half)
+    selected = select_counts(
+        [(c["values"], c["confidence"]) for c in detailed_candidates],
+        song_title)
+    if trace is not None:
+        trace.set("players", [{
+            "player": 1,
+            "region": normalized_xywh(
+                (x_label, y_label, square_width, square_height),
+                img.shape[1], img.shape[0]),
+            "counts_candidates": _trace_counts_candidates(
+                detailed_candidates),
+            "selected_counts": (
+                list(selected[0]) if selected else None),
+            "selection": "blur_lenient" if selected else "failed",
+            "counts_corrected": False,
+        }])
     if selected is None:
         return None
     values, confidence, total_matched = selected
-    if not total_matched and confidence < 0.75:
+    if not total_matched and confidence < DEFAULT_THRESHOLDS["counts_min_confidence"]:
         # 総ノーツ数で裏が取れず信頼度も低い読みは採用しない
         logging.warning(
             f"ぼけフォールバック: 裏付け不足のため棄却 {values} conf={confidence:.2f}"
@@ -934,6 +1121,15 @@ def handle_blur_fallback(img, song_title):
     score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
     # 難易度は総ノーツ数から逆引きする（レベルは出さない）
     song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
+    if trace is not None:
+        trace.set("difficulty", _difficulty_trace(
+            label_candidates=[],
+            label_difficulty=None,
+            song_title=song_title,
+            player_totals=[sum(values)],
+            difficulties=[song_difficulty],
+            is_multi=False,
+        ))
     logging.info(
         f"ぼけフォールバックで認識: {song_title} {song_difficulty} {values} score={score}"
     )
@@ -1006,6 +1202,127 @@ def get_jp_en_reader():
             if _reader_jp_en is None:
                 _reader_jp_en = easyocr.Reader(["ja", "en"], gpu=False)
     return _reader_jp_en
+
+
+
+def _trace_jacket(analysis, width, height):
+    """ジャケット解析結果をトレース形式へ整える。"""
+    if not analysis:
+        return {}
+    crop = dict(analysis.get("crop") or {})
+    for key in ("search_box", "bbox", "frame_bbox"):
+        if crop.get(key):
+            crop[key] = normalized_box(crop[key], width, height)
+    return {
+        "selected": analysis.get("selected"),
+        "reason": analysis.get("reason"),
+        "phash": analysis.get("phash"),
+        "candidates": analysis.get("candidates") or [],
+        "candidate_total": analysis.get("candidate_total"),
+        "reference_count": analysis.get("reference_count"),
+        "truncated": bool(analysis.get("truncated")),
+        "thresholds": analysis.get("thresholds"),
+        "crop": crop,
+    }
+
+
+def _master_charts_for_titles(titles):
+    """候補曲名の総ノーツ数表だけをトレースへ入れる。"""
+    total_map = load_total_notes_map()
+    charts = {}
+    for title in titles or []:
+        if title and title in total_map:
+            charts[title] = dict(total_map[title])
+    return charts
+
+
+def _difficulty_trace(*, label_candidates, label_difficulty, song_title,
+                      player_totals, difficulties, is_multi):
+    """難易度ラベル候補と総ノーツ数逆引き候補をトレース形式にする。"""
+    chart = load_total_notes_map().get(song_title, {}) if song_title else {}
+    players = []
+    for index, (total, selected) in enumerate(
+            zip(player_totals, difficulties), start=1):
+        reverse_candidates = [
+            {"difficulty": difficulty, "total_notes": notes}
+            for difficulty, notes in sorted(chart.items())
+            if total and notes == total
+        ]
+        if selected:
+            reason = (
+                "label" if (not is_multi and label_difficulty == selected)
+                else "total_notes_reverse_lookup")
+        elif not song_title:
+            reason = "title_null"
+        elif not total:
+            reason = "counts_missing_or_zero"
+        elif len(reverse_candidates) > 1:
+            reason = "reverse_lookup_ambiguous"
+        elif not chart:
+            reason = "master_chart_missing"
+        else:
+            reason = "total_notes_not_in_chart"
+        players.append({
+            "player": index,
+            "total_notes": total,
+            "reverse_lookup_candidates": reverse_candidates,
+            "selected": selected,
+            "reason": reason,
+        })
+    return {
+        "label_candidates": label_candidates or [],
+        "label_difficulty": label_difficulty,
+        "is_multi": bool(is_multi),
+        "players": players,
+    }
+
+
+def _trace_counts_candidates(candidates):
+    """判定数候補を上限付きでトレース形式にする。"""
+    traced = []
+    for candidate in list(candidates or [])[
+            :MAX_COUNTS_CANDIDATES_PER_PLAYER]:
+        if isinstance(candidate, dict):
+            values = list(candidate.get("values") or [])
+            traced.append({
+                "values": values,
+                "total": sum(values) if values else None,
+                "confidence": candidate.get("confidence"),
+                "source": candidate.get("source"),
+                "recipe": candidate.get("recipe"),
+                "raw_texts": candidate.get("raw_texts"),
+                "generation_phase": candidate.get(
+                    "generation_phase", "lenient"),
+            })
+        else:
+            values = list(candidate[0])
+            traced.append({
+                "values": values,
+                "total": sum(values),
+                "confidence": candidate[1] if len(candidate) > 1 else None,
+                "source": candidate[2] if len(candidate) > 2 else None,
+                "recipe": candidate[2] if len(candidate) > 2 else None,
+                "raw_texts": candidate[3] if len(candidate) > 3 else None,
+                "generation_phase": "fixed",
+            })
+    return traced
+
+
+def _attach_trace(response, trace, results, *, screen_type=None,
+                  arbitration=None):
+    """応答 dict へトレースを付ける。失敗しても最終結果は落とさない。"""
+    if trace is None:
+        return response
+    try:
+        response["trace"] = trace.finalize(
+            results, screen_type=screen_type, arbitration=arbitration)
+    except Exception as e:
+        logging.warning(f"トレース生成に失敗: {e}")
+        response["trace_error"] = {
+            "code": "trace_generation_failed",
+            "type": type(e).__name__,
+        }
+    return response
 
 
 @app.route("/", methods=["GET"])
@@ -1089,6 +1406,13 @@ def ocr_endpoint():
     debug_param = request.args.get("debug", request.form.get("debug", "0"))
     debug = str(debug_param).lower() in ("1") and debug_allowed(
         request.headers, auth=auth)
+    # tuning trace は debug と別条件。運用者キー AND
+    # OCR_ALLOW_TRACE=1 のときだけ有効で、公開・ユーザーキー経路では
+    # trace=1 を付けても無視される。
+    trace_param = request.args.get("trace", request.form.get("trace", "0"))
+    trace = str(trace_param).lower() in ("1") and trace_allowed(
+        request.headers, auth=auth)
+    image_sha256 = hashlib.sha256(raw).hexdigest() if trace else None
     # ここから先が重い処理。優先キューを通して同時実行数を絞る。
     # 検証（認証・MIME・サイズ・デコード）はキューに入る前に済ませてある。
     # ユーザーキーはキー別レート制限（同時1・最小間隔・1日上限）を
@@ -1102,7 +1426,7 @@ def ocr_endpoint():
     try:
         with OCR_GATE.acquire(
                 priority_for(auth, request.headers)) as slot:
-            resp = _ocr_process(img, debug)
+            resp = _ocr_process(img, debug, trace=trace, image_sha256=image_sha256)
             # 自動調整の正規化用に人数を伝える（ソロ1・マルチ最大5）。
             # 認識失敗で results が空なら1人分として扱う。
             try:
@@ -1142,45 +1466,120 @@ def ocr_endpoint():
             reservation.release()
 
 
-def _ocr_process(img, debug):
-    """OCR 本体。優先キューの実行枠の中で呼ばれる。"""
+def _ocr_process(img, debug, trace=False, image_sha256=None):
+    """OCR 本体。優先キューの実行枠の中で呼ばれる。
+
+    trace=True は運用者キー＋OCR_ALLOW_TRACE=1 のときだけ endpoint が
+    渡す。トレース生成は最終結果を変えず、失敗しても通常応答を返す。
+    """
+    original_h, original_w = img.shape[:2]
+    collector = None
+    trace_init_error = None
+    if trace:
+        try:
+            collector = TraceCollector(
+                image_sha256=image_sha256,
+                width=original_w,
+                height=original_h,
+                config_extra={
+                    "fixed_preprocess_params": FIXED_PREPROCESS_PARAMS,
+                },
+                assets_dir=os.environ.get(
+                    "RESULT_CALC_ASSETS_DIR", "/app/assets"),
+            )
+        except Exception as e:
+            logging.warning(f"トレース初期化に失敗: {e}")
+            trace_init_error = {
+                "code": "trace_generation_failed",
+                "type": type(e).__name__,
+            }
+            collector = None
     # 対戦リザルト画面（WIN/LOSE ヘッダー）は専用経路で処理する。
     # 標準経路に流すと相手側の数値を投稿者のものとして返してしまう。
-    if is_versus_screen(img):
+    versus = False
+    if collector is not None:
+        with collector.stage("versus_screen_check"):
+            versus = is_versus_screen(img)
+    else:
+        versus = is_versus_screen(img)
+    if versus:
         try:
-            versus_result = handle_versus_screen(img)
+            if collector is not None:
+                with collector.stage("versus_screen"):
+                    versus_result = handle_versus_screen(
+                        img, trace=collector)
+            else:
+                versus_result = handle_versus_screen(img)
         except Exception as e:
             logging.warning(f"対戦画面処理で例外: {e}")
+            if collector is not None:
+                collector.error("versus_screen", e)
             versus_result = {"results": []}
         if versus_result is not None:
             versus_result["api_version"] = API_VERSION
+            _attach_trace(
+                versus_result, collector,
+                versus_result.get("results") or [],
+                screen_type="versus")
+            if trace_init_error:
+                versus_result["trace_error"] = trace_init_error
             return jsonify(versus_result)
     # ジャケット照合（曲名の最優先ソース。失敗しても OCR にフォールバック）
     jacket_title = None
+    jacket_analysis = None
     try:
-        jacket_title = match_song_by_jacket(img)
+        if collector is not None:
+            with collector.stage("jacket"):
+                jacket_analysis = analyze_song_by_jacket(img)
+        else:
+            jacket_analysis = analyze_song_by_jacket(img)
+        jacket_title = jacket_analysis["selected"]
+        if collector is not None:
+            collector.set("jacket", _trace_jacket(
+                jacket_analysis, original_w, original_h))
     except Exception as e:
         logging.warning(f"ジャケット照合で例外: {e}")
+        if collector is not None:
+            collector.error("jacket", e)
 
     song_h, song_w = img.shape[:2]
     song_1left = img[:, : song_w // 2]
     song_2h_left = song_1left.shape[0]
     song_3top_block = song_1left[: song_2h_left // 6, :]
+    song_block_initial_box = (
+        0, 0, song_3top_block.shape[1], song_3top_block.shape[0])
     song_4h_top_block = song_3top_block.shape[0]
     song_5top_under_block = song_3top_block[song_4h_top_block // 2 :, :]
+    song_block_x_offset = 0
 
     labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
     reader = get_easyocr_reader()
 
-    results = reader.readtext(song_5top_under_block)
+    if collector is not None:
+        with collector.stage("song_block_label_ocr"):
+            results = reader.readtext(song_5top_under_block)
+    else:
+        results = reader.readtext(song_5top_under_block)
 
     found = []
+    difficulty_label_candidates = []
     for bbox, text, conf in results:
         text_up = text.upper()
         if text_up in labels:
             # bbox = [ [x1,y1], [x2,y2], [x3,y3], [x4,y4] ]
             x_left = min(p[0] for p in bbox)
             found.append((text_up, x_left, conf))
+            if collector is not None:
+                xs = [p[0] for p in bbox]
+                ys = [p[1] + song_4h_top_block // 2 for p in bbox]
+                difficulty_label_candidates.append({
+                    "difficulty": text_up,
+                    "confidence": conf,
+                    "source": "song_block_lower_half",
+                    "box": normalized_box(
+                        (min(xs), min(ys), max(xs), max(ys)),
+                        original_w, original_h),
+                })
 
     # 最も確度の高いラベルを取る
     if found:
@@ -1193,24 +1592,58 @@ def _ocr_process(img, debug):
         x_global = x_local - 50  # 左半分の中での X → 元画像でも同じ
 
         # x_local を基準に song_3top_block を右端まで切り抜く
+        # （負の x_global は従来通り Python slice の意味を保つ）
+        slice_start, _slice_stop, _slice_step = slice(
+            x_global, None).indices(song_3top_block.shape[1])
+        song_block_x_offset = slice_start
         song_3top_block = song_3top_block[:, x_global:]
 
     # 日本語 + 英語モードで song_3top_block を OCR し、難易度ラベルと曲名を抽出
     # （レベル数字は認識しない。レベルは表示・送信時にマスターデータから引く）
     reader_jp_en = get_jp_en_reader()
-    results_full = reader_jp_en.readtext(song_3top_block)
+    if collector is not None:
+        with collector.stage("song_block_ocr"):
+            results_full = reader_jp_en.readtext(song_3top_block)
+    else:
+        results_full = reader_jp_en.readtext(song_3top_block)
 
     target_labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
 
     difficulty_info = None
     other_texts = []
+    song_block_tokens = []
 
     for bbox, text, conf in results_full:
         y_center = sum(p[1] for p in bbox) / 4
         text_up = text.upper()
+        if collector is not None:
+            # 曲情報ブロック内のトークンだけを残す。プレイヤー名領域は
+            # ここには含めない。長すぎる文字列は切り捨てを明示する。
+            token_text = str(text)[:MAX_TOKEN_TEXT_LENGTH]
+            xs = [p[0] + song_block_x_offset for p in bbox]
+            ys = [p[1] for p in bbox]
+            song_block_tokens.append({
+                "text": token_text,
+                "confidence": conf,
+                "box": normalized_box(
+                    (min(xs), min(ys), max(xs), max(ys)),
+                    original_w, original_h),
+                "truncated": len(str(text)) > MAX_TOKEN_TEXT_LENGTH,
+            })
 
         if text_up in target_labels:
             difficulty_info = (text_up, y_center, bbox)
+            if collector is not None:
+                xs = [p[0] + song_block_x_offset for p in bbox]
+                ys = [p[1] for p in bbox]
+                difficulty_label_candidates.append({
+                    "difficulty": text_up,
+                    "confidence": conf,
+                    "source": "song_block_full",
+                    "box": normalized_box(
+                        (min(xs), min(ys), max(xs), max(ys)),
+                        original_w, original_h),
+                })
         elif not re.fullmatch(r"\d+(\.\d+)?", text.strip()):
             # 数字だけのテキスト（レベル表示等）は曲名候補から外す
             other_texts.append((text.strip(), y_center, bbox))
@@ -1238,33 +1671,109 @@ def _ocr_process(img, debug):
             target = max(other_texts, key=lambda x: len(x[0]))[0]
 
     # 曲名判定（ユニークフレーズ → 読み → Levenshtein 閾値付き）
+    title_analysis = None
     if other_texts:
-        song_title = match_song_title(target, [t for (t, _, _) in other_texts])
+        if collector is not None:
+            with collector.stage("title_match"):
+                title_analysis = analyze_song_title(
+                    target, [t for (t, _, _) in other_texts])
+        else:
+            title_analysis = analyze_song_title(
+                target, [t for (t, _, _) in other_texts])
+        song_title = title_analysis["selected"]
+    ocr_title = song_title
 
     # ジャケット照合が成功していれば、そちらを正とする
     if jacket_title:
         song_title = jacket_title
 
+    if collector is not None:
+        song_block_box = (
+            song_block_x_offset, 0,
+            song_block_x_offset + song_3top_block.shape[1],
+            song_3top_block.shape[0])
+        collector.update("regions", {
+            "song_block_initial": normalized_box(
+                song_block_initial_box, original_w, original_h),
+            "song_block": normalized_box(
+                song_block_box, original_w, original_h),
+        })
+        capped_tokens = collector.cap(
+            "song_block_tokens", song_block_tokens, MAX_OCR_TOKENS)
+        collector.set("title", {
+            "target": target,
+            "ocr_selected": ocr_title,
+            "ocr_reason": (
+                title_analysis["reason"] if title_analysis
+                else "no_ocr_text"),
+            "candidates": (
+                title_analysis["candidates"] if title_analysis else []),
+            "candidate_total": (
+                title_analysis["candidate_total"] if title_analysis else 0),
+            "truncated": bool(
+                title_analysis and title_analysis.get("truncated")),
+            "ocr_tokens": capped_tokens,
+            "ocr_token_total": len(song_block_tokens),
+        })
+        candidate_titles = [jacket_title, ocr_title, song_title]
+        if jacket_analysis:
+            candidate_titles.extend(
+                c.get("title") for c in jacket_analysis["candidates"])
+        if title_analysis:
+            candidate_titles.extend(
+                c.get("title") for c in title_analysis["candidates"])
+        collector.set(
+            "master_charts", _master_charts_for_titles(candidate_titles))
+        collector.update("arbitration", {
+            "jacket_title": jacket_title,
+            "jacket_reason": (
+                jacket_analysis["reason"] if jacket_analysis else None),
+            "ocr_title": ocr_title,
+            "ocr_reason": (
+                title_analysis["reason"] if title_analysis
+                else "no_ocr_text"),
+            "final_title": song_title,
+            "title_source": (
+                "jacket" if jacket_title else
+                "ocr" if ocr_title else None),
+            "title_null_reason": (
+                None if song_title else
+                "jacket_and_ocr_rejected"),
+        })
+
     # 画像のアスペクト比を調整して中央切り抜き
     h, w = img.shape[:2]
+    center_crop_box = [0, 0, w, h]
     target_w = int(5 / 3 * h)
     target_h = int(3 / 5 * w)
     if w > target_w:
         # 幅が広すぎる場合、中央から target_w の幅で切り抜き
         x_start = (w - target_w) // 2
         img = img[:, x_start : x_start + target_w]
+        center_crop_box[0] = x_start
+        center_crop_box[2] = x_start + target_w
         w = target_w
     if h > target_h:
         # 高さが高すぎる場合、中央から target_h の高さで切り抜き
         y_start = (h - target_h) // 2
         img = img[y_start : y_start + target_h, :]
+        center_crop_box[1] = y_start
+        center_crop_box[3] = y_start + target_h
         h = target_h
+    if collector is not None:
+        collector.update("regions", {
+            "center_crop": normalized_box(
+                tuple(center_crop_box), original_w, original_h),
+            "normalized_size": [1800, 1080],
+        })
     # 1800x1080にリサイズ
     img = cv2.resize(img, (1800, 1080), interpolation=cv2.INTER_AREA)
     processed_img = img.copy()
     all_perfect_positions, all_miss_positions = [], []
     label_regions = []
     logging.info("perfect/miss 抽出処理開始")
+    label_detection_started = (
+        time.perf_counter() if collector is not None else None)
     for _ in range(5):
         perfect_positions, miss_positions = extract_perfect_miss_positions(
             processed_img
@@ -1312,6 +1821,23 @@ def _ocr_process(img, debug):
              perfect_pos, miss_pos))
     region_entries.sort(key=lambda e: e[0][0])
     label_regions = [e[0] for e in region_entries]
+    if collector is not None:
+        collector.record["timings_ms"]["label_detection"] = round(
+            (time.perf_counter() - label_detection_started) * 1000, 3)
+        collector.update("regions", {
+            "perfect_labels": [
+                normalized_xywh(pos, 1800, 1080)
+                for pos in all_perfect_positions],
+            "miss_labels": [
+                normalized_xywh(pos, 1800, 1080)
+                for pos in all_miss_positions],
+            "player_regions": [
+                normalized_xywh(region, 1800, 1080)
+                for region in label_regions],
+            "label_pair_count": len(label_pairs),
+            "label_detection_failure_reason": (
+                None if label_regions else "no_label_regions"),
+        })
     logging.info(
         f"抽出された perfect/miss の数: {len(all_perfect_positions)} / {len(all_miss_positions)}"
     )
@@ -1321,6 +1847,8 @@ def _ocr_process(img, debug):
     all_player_scores = []
     player_number = 1
     summary_lines = []
+    trace_players = []
+    counts_started = time.perf_counter() if collector is not None else None
 
     # 前処理パラメータは固定リストを使う（旧 warmup 学習DBは廃止）
     saved_params = FIXED_PREPROCESS_PARAMS
@@ -1341,10 +1869,27 @@ def _ocr_process(img, debug):
         if name_image_b64:
             name_fields["name_image_base64"] = name_image_b64
         crop = img[y_label : y_label + square_height, x_label : x_label + square_width]
+        player_trace = None
+        if collector is not None:
+            player_trace = {
+                "player": player_number,
+                "region": normalized_xywh(region, 1800, 1080),
+                "perfect_label": normalized_xywh(perfect_pos, 1800, 1080),
+                "miss_label": normalized_xywh(miss_pos, 1800, 1080),
+                "counts_attempts": [],
+                "counts_candidates": [],
+                "selected_counts": None,
+                "selection": None,
+                "counts_corrected": False,
+                "failure_reason": None,
+            }
         if crop.size == 0:
             logging.warning(
                 f"Player_{player_number}: crop.size == 0 でスキップされました"
             )
+            if player_trace is not None:
+                player_trace["failure_reason"] = "empty_crop"
+                trace_players.append(player_trace)
             player_number += 1
             continue
         half = crop.shape[1] // 2
@@ -1372,6 +1917,7 @@ def _ocr_process(img, debug):
             else:
                 totals = set(chart.values())
         candidates = []
+        trace_candidates = []
         saw_all_zero = False
         zero_token_count = 0
         nonzero_token_seen = False
@@ -1407,6 +1953,17 @@ def _ocr_process(img, debug):
             zero_token_count += sum(1 for v in numbers if v == 0)
             if any(v != 0 for v in numbers):
                 nonzero_token_seen = True
+            attempt_trace = None
+            if player_trace is not None:
+                attempt_trace = {
+                    "attempt": attempt,
+                    "recipe": f"fixed[{attempt}]",
+                    "params": dict(chosen),
+                    "ocr_texts": [str(t)[:32] for t in ocr_text_list[:10]],
+                    "accepted_candidate": False,
+                    "rejection_reason": None,
+                }
+                player_trace["counts_attempts"].append(attempt_trace)
 
             if len(ocr_text_list) >= 5:
                 try:
@@ -1415,8 +1972,14 @@ def _ocr_process(img, debug):
                     logging.warning(
                         f"[Player_{player_number}] OCR試行中に例外が発生（attempt={attempt}）: {e}"
                     )
+                    if attempt_trace is not None:
+                        attempt_trace["rejection_reason"] = "non_numeric"
                     continue
                 if values[0] == 0 or values[1] >= values[0] * 1.5:
+                    if attempt_trace is not None:
+                        attempt_trace["values"] = list(values)
+                        attempt_trace["rejection_reason"] = (
+                            "perfect_zero_or_great_too_large")
                     continue
                 candidates.append((
                     values,
@@ -1424,6 +1987,18 @@ def _ocr_process(img, debug):
                     f"fixed[{attempt}]",
                     list(ocr_text_list[:5]),
                 ))
+                trace_candidates.append({
+                    "values": list(values),
+                    "confidence": 0.5 - attempt * 0.01,
+                    "source": f"fixed[{attempt}]",
+                    "recipe": f"fixed[{attempt}]",
+                    "params": dict(chosen),
+                    "raw_texts": list(ocr_text_list[:5]),
+                    "generation_phase": "fixed",
+                })
+                if attempt_trace is not None:
+                    attempt_trace["values"] = list(values)
+                    attempt_trace["accepted_candidate"] = True
                 if debug and debug_crop_b64 is None:
                     _, crop_buf = cv2.imencode(".png", right_half)
                     debug_crop_b64 = base64.b64encode(
@@ -1446,6 +2021,8 @@ def _ocr_process(img, debug):
                     # 候補が3種集まったら lenient 候補との選別に進む
                     # （全前処理を回すと OCR 時間が膨らむため）
                     break
+            elif attempt_trace is not None:
+                attempt_trace["rejection_reason"] = "fewer_than_5_tokens"
 
         chosen_values = None
         chosen_description = None
@@ -1454,13 +2031,20 @@ def _ocr_process(img, debug):
             # 合計が総ノーツ数に合わない: 候補読み取り（lenient）も
             # 集めて、一致候補・残差補正で選別する
             try:
-                for values, confidence in extract_counts_candidates(
+                for detailed in extract_counts_candidates_detailed(
                         right_half):
-                    candidates.append(
-                        (values, confidence, "lenient", None))
+                    candidates.append((
+                        detailed["values"], detailed["confidence"],
+                        "lenient", None))
+                    trace_candidates.append({
+                        **detailed,
+                        "generation_phase": "lenient_selection",
+                    })
             except Exception as e:
                 logging.warning(
                     f"[Player_{player_number}] 候補読み取りで例外: {e}")
+                if collector is not None:
+                    collector.error("counts_lenient_selection", e)
             chosen = choose_counts(candidates, totals)
             if chosen is not None:
                 chosen_values, chosen_description = chosen
@@ -1504,7 +2088,20 @@ def _ocr_process(img, debug):
 
         if not ocr_success:
             # 最終フォールバック（低画質・ぼけ向け: 候補読み取り＋総ノーツ数選別）
-            fallback_values = extract_counts_lenient(right_half, title=song_title)
+            fallback_candidates = []
+            fallback_values = extract_counts_lenient(
+                right_half, title=song_title,
+                trace_out=(
+                    fallback_candidates if collector is not None else None))
+            if collector is not None:
+                for detailed in fallback_candidates:
+                    trace_candidates.append({
+                        **detailed,
+                        "generation_phase": "fallback_lenient",
+                    })
+                if fallback_values is not None:
+                    chosen_values = list(fallback_values)
+                    chosen_description = "fallback_lenient"
             if fallback_values is not None:
                 perfect_val, great_val, good_val, bad_val, miss_val = fallback_values
                 score = math.floor(
@@ -1545,6 +2142,8 @@ def _ocr_process(img, debug):
                 not nonzero_token_seen and zero_token_count >= 5
             ):
                 ocr_success = True
+                chosen_values = [0, 0, 0, 0, 0]
+                chosen_description = "disconnected_all_zero"
                 all_player_scores.append(
                     {
                         "song_difficulty": None,
@@ -1582,17 +2181,54 @@ def _ocr_process(img, debug):
                 }
             )
             summary_lines.append(f"Player_{player_number}: 状態=認識失敗")
+        if player_trace is not None:
+            capped_raw = collector.cap(
+                f"player_{player_number}_counts_candidates",
+                trace_candidates,
+                MAX_COUNTS_CANDIDATES_PER_PLAYER)
+            player_trace["counts_candidates"] = _trace_counts_candidates(
+                capped_raw)
+            player_trace["counts_candidate_total"] = len(trace_candidates)
+            player_trace["selected_counts"] = (
+                list(chosen_values) if chosen_values is not None else None)
+            player_trace["selection"] = chosen_description
+            player_trace["counts_corrected"] = bool(counts_corrected)
+            player_trace["disconnect_signals"] = {
+                "saw_all_zero": saw_all_zero,
+                "zero_token_count": zero_token_count,
+                "nonzero_token_seen": nonzero_token_seen,
+            }
+            if not ocr_success:
+                player_trace["failure_reason"] = "counts_not_recognized"
+            trace_players.append(player_trace)
         player_number += 1
 
     # ラベル領域が検出できなかった場合の最終フォールバック（ぼけ画像向け）
+    if collector is not None:
+        collector.record["timings_ms"]["counts"] = round(
+            (time.perf_counter() - counts_started) * 1000, 3)
+        collector.set("players", trace_players)
     if not label_regions:
         try:
-            blur_result = handle_blur_fallback(img, song_title)
+            if collector is not None:
+                with collector.stage("blur_fallback"):
+                    blur_result = handle_blur_fallback(
+                        img, song_title, trace=collector)
+            else:
+                blur_result = handle_blur_fallback(img, song_title)
         except Exception as e:
             logging.warning(f"ぼけフォールバックで例外: {e}")
+            if collector is not None:
+                collector.error("blur_fallback", e)
             blur_result = None
         if blur_result is not None:
             blur_result["api_version"] = API_VERSION
+            _attach_trace(
+                blur_result, collector,
+                blur_result.get("results") or [],
+                screen_type="single_blur_fallback")
+            if trace_init_error:
+                blur_result["trace_error"] = trace_init_error
             return jsonify(blur_result)
 
     # 難易度をプレイヤーごとに確定する。マルチでは画面上部のラベルを
@@ -1625,7 +2261,24 @@ def _ocr_process(img, debug):
             f"マルチ={is_multi} 結果={difficulties}"
         )
 
+    if collector is not None:
+        with collector.stage("difficulty_resolve"):
+            collector.set("difficulty", _difficulty_trace(
+                label_candidates=difficulty_label_candidates,
+                label_difficulty=label_difficulty,
+                song_title=song_title,
+                player_totals=player_totals,
+                difficulties=difficulties,
+                is_multi=is_multi,
+            ))
     response = {"results": all_player_scores, "api_version": API_VERSION}
+    _attach_trace(
+        response, collector, all_player_scores,
+        screen_type=(
+            "multi" if is_multi else
+            "single" if label_regions else "unknown_no_label_regions"))
+    if trace_init_error:
+        response["trace_error"] = trace_init_error
     if debug and label_regions:
         # 通常処理で認識できた場合のみラベル画像を返す
         labeled_image = draw_labels(
