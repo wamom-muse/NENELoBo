@@ -347,11 +347,213 @@ class TuningDatasetTest(unittest.TestCase):
         for summaries in report["slices"].values():
             self.assertEqual(
                 sum(s["images"] for s in summaries.values()), 3)
+        self.assertEqual(report["report_format_version"], 2)
+        self.assertEqual(
+            report["slices"], report["slices_by_cohort"]["A_B"])
+        for summaries in report["slices_by_cohort"]["A_B_C"].values():
+            self.assertEqual(
+                sum(s["images"] for s in summaries.values()), 4)
+        self.assertEqual(
+            report["slices_by_cohort"]["A_B_C"]["era"]["unknown"]
+            ["images"], 1)
+        self.assertEqual(
+            report["slices_by_cohort"]["A_B"]["era"].get(
+                "unknown", {"images": 0})["images"], 0)
+        cross = report["cross_tabs_by_cohort"]
+        self.assertEqual(
+            cross["A_B"]["title_by_difficulty"]["cells"]
+            ["null"]["null"], 1)
+        self.assertEqual(
+            cross["A_B_C"]["title_by_counts"]["cells"]
+            ["match"]["match"], 2)
+        self.assertEqual(
+            cross["A_B_C"]["era_by_aspect"]["cells"]
+            ["2023"]["portrait"]["images"], 1)
+        self.assertEqual(
+            cross["A_B_C"]["quality_by_recent_period"]["cells"]
+            ["B"]["recent"]["share_of_column_total"], 1.0)
+        self.assertEqual(
+            report["failure_tags_by_cohort"]["A_B_C"]["title_null"], 1)
+        self.assertEqual(
+            report["failure_tags_by_dimension"]["A_B_C"]["era"]
+            ["2022"]["difficulty_null"], 1)
+        markdown = tuning_dataset.render_markdown(report)
+        self.assertIn("## 時期別（A/B・A/B/C比較）", markdown)
+        self.assertIn("### 曲名状態 × 難易度状態（A/B/C）", markdown)
+        self.assertIn("### ラベル品質 × 直近区分（A/B/C）", markdown)
+        self.assertIn("## 失敗分類（A/B・A/B/C、複数タグ可）", markdown)
         self.assertEqual(report["label_quality"]["A"]["images"], 1)
         self.assertEqual(report["label_quality"]["B"]["images"], 2)
         self.assertEqual(report["label_quality"]["C"]["images"], 1)
         self.assertEqual(report["label_quality"]["A_B"]["images"], 3)
         self.assertEqual(report["label_quality"]["A_B_C"]["images"], 4)
+
+    def test_abc_slices_and_cross_tabs_edge_cases(self):
+        root = Path(tempfile.mkdtemp(prefix="tuning-cross-tabs-"))
+        data_dir = root / "labeling"
+        images = data_dir / "images"
+        images.mkdir(parents=True)
+
+        def add_case(name, width, height, pattern, label_data,
+                     prediction_data=None):
+            path = make_image(
+                images / name, width=width, height=height,
+                pattern=pattern)
+            write_json(Path(str(path) + ".json"), label_data)
+            if prediction_data is not None:
+                write_json(
+                    Path(str(path) + ".ocr.json"), prediction_data)
+
+        add_case(
+            "match.png", 64, 36, "seed11", label(),
+            prediction(backfill={"postedAt": "2026-12-01T00:00:00Z"}))
+
+        multi_label = label(players=[
+            dict(COUNTS, difficulty="MASTER"),
+            dict(COUNTS, perfect=90, difficulty="EXPERT"),
+        ])
+        add_case(
+            "multi.png", 36, 64, "seed12", multi_label,
+            prediction(
+                title=None, difficulty=None,
+                counts=dict(COUNTS, great=9),
+                backfill={"postedAt": "2023-05-01T00:00:00Z"},
+                discord={"format": "team-card"}))
+
+        add_case(
+            "no-prediction.png", 96, 36, "seed13",
+            label(source="ocr-confirmed"))
+
+        add_case(
+            "no-result.png", 48, 36, "seed14",
+            label(source="ocr-confirmed"),
+            {"results": [],
+             "backfill": {"postedAt": "2024-05-01T00:00:00Z"}})
+
+        add_case(
+            "unknown-difficulty.png", 64, 36, "seed15",
+            label(players=[dict(COUNTS, difficulty=None)]),
+            prediction(
+                title="Wrong Song", difficulty="EXPERT",
+                backfill={"postedAt": "2026-01-01T00:00:00Z"}))
+
+        error_prediction = prediction(
+            backfill={"postedAt": "2025-12-01T00:00:00Z"},
+            discord={"format": "team-card"})
+        error_prediction["results"].append({"error": "boom"})
+        add_case(
+            "error-row.png", 96, 36, "seed16",
+            label(source="ocr-confirmed", players=[
+                dict(COUNTS, difficulty="MASTER"),
+                dict(COUNTS, perfect=90, difficulty="EXPERT"),
+            ]),
+            error_prediction)
+
+        manifest, report = tuning_dataset.build_outputs(
+            data_dir,
+            total_notes_map=self.total_notes_map,
+            master_titles=self.master_titles,
+            recent_days=180,
+            reference_date="2026-12-23T00:00:00Z",
+            near_duplicate_threshold=-1,
+        )
+        self.assertEqual(manifest["record_count"], 6)
+        self.assertEqual(report["inventory"]["primary_evaluation_images"], 3)
+        self.assertEqual(
+            report["inventory"]["human_confirmed_representatives"], 6)
+        self.assertTrue(all(c["ok"] for c in report["reconciliation"]))
+
+        slices = report["slices_by_cohort"]["A_B_C"]
+        self.assertEqual(slices["screen_type"]["multi"]["images"], 2)
+        self.assertEqual(slices["screen_type"]["single"]["images"], 4)
+        self.assertEqual(slices["aspect"]["portrait"]["images"], 1)
+        self.assertEqual(slices["aspect"]["ultrawide"]["images"], 2)
+        self.assertEqual(slices["era"]["2026"]["images"], 2)
+        for summaries in slices.values():
+            self.assertEqual(
+                sum(s["images"] for s in summaries.values()), 6)
+
+        cross = report["cross_tabs_by_cohort"]
+        ab_title_diff = cross["A_B"]["title_by_difficulty"]
+        self.assertEqual(ab_title_diff["total"], 3)
+        self.assertEqual(ab_title_diff["cells"]["match"]["match"], 1)
+        self.assertEqual(ab_title_diff["cells"]["null"]["null"], 1)
+        self.assertEqual(
+            ab_title_diff["cells"]["wrong"]["unknown_truth"], 1)
+        ab_title_counts = cross["A_B"]["title_by_counts"]
+        self.assertEqual(
+            ab_title_counts["cells"]["null"]
+            ["player_count_mismatch"], 1)
+        self.assertEqual(ab_title_counts["column_totals"]["match"], 2)
+
+        abc_title_diff = cross["A_B_C"]["title_by_difficulty"]
+        self.assertEqual(abc_title_diff["total"], 6)
+        self.assertEqual(abc_title_diff["evaluated"], 5)
+        self.assertEqual(abc_title_diff["without_prediction"], 1)
+        self.assertEqual(
+            abc_title_diff["cells"]["no_prediction"]
+            ["no_prediction"], 1)
+        self.assertEqual(abc_title_diff["column_totals"]["null"], 3)
+        abc_title_counts = cross["A_B_C"]["title_by_counts"]
+        self.assertEqual(
+            abc_title_counts["cells"]["null"]["no_result"], 1)
+        self.assertEqual(
+            abc_title_counts["cells"]["match"]["error_row"], 1)
+        self.assertEqual(
+            abc_title_counts["cells"]["no_prediction"]
+            ["no_prediction"], 1)
+
+        era_aspect = cross["A_B_C"]["era_by_aspect"]
+        portrait_2023 = era_aspect["cells"]["2023"]["portrait"]
+        self.assertEqual(portrait_2023["images"], 1)
+        self.assertEqual(portrait_2023["title"]["null"], 1)
+        self.assertEqual(portrait_2023["difficulty"]["null"], 2)
+        self.assertEqual(
+            cross["A_B_C"]["era_by_screen_type"]["cells"]
+            ["2025"]["multi"]["images"], 1)
+        self.assertEqual(
+            cross["A_B_C"]["aspect_by_screen_type"]["cells"]
+            ["ultrawide"]["multi"]["images"], 1)
+        self.assertEqual(
+            cross["A_B_C"]["aspect_by_screen_type"]["cells"]
+            ["ultrawide"]["single"]["images"], 1)
+
+        quality_era = cross["A_B_C"]["quality_by_era"]
+        self.assertEqual(quality_era["cells"]["B"]["2026"]["images"], 2)
+        self.assertEqual(quality_era["cells"]["C"]["2024"]["images"], 1)
+        quality_recent = cross["A_B_C"]["quality_by_recent_period"]
+        self.assertEqual(
+            quality_recent["cells"]["B"]["recent"]["images"], 1)
+        self.assertEqual(
+            quality_recent["cells"]["B"]["recent"]
+            ["share_of_column_total"], 1.0)
+        self.assertEqual(
+            quality_recent["cells"]["C"]["older_or_unknown"]
+            ["share_of_column_total"], 0.6)
+
+        tags = report["failure_tags_by_cohort"]["A_B_C"]
+        self.assertEqual(tags["no_prediction"], 1)
+        self.assertEqual(tags["no_result"], 1)
+        self.assertEqual(tags["prediction_error_row"], 1)
+        self.assertEqual(tags["player_count_mismatch"], 2)
+        self.assertEqual(tags["title_null"], 2)
+        self.assertEqual(tags["difficulty_null"], 3)
+        by_dimension = report["failure_tags_by_dimension"]["A_B_C"]
+        self.assertEqual(by_dimension["era"]["2023"]["title_null"], 1)
+        self.assertEqual(
+            by_dimension["screen_type"]["multi"]
+            ["player_count_mismatch"], 1)
+        self.assertEqual(
+            by_dimension["aspect"]["portrait"]["difficulty_null"], 1)
+
+        output = json.dumps(
+            {"manifest": manifest, "report": report},
+            ensure_ascii=False)
+        output += tuning_dataset.render_markdown(report)
+        for secret in (
+                SECRET_USER_ID, SECRET_USERNAME, SECRET_PLAYER_NAME,
+                "secret-name-image"):
+            self.assertNotIn(secret, output)
 
     def test_chain_does_not_merge_all(self):
         # A-B距離6、B-C距離6、A-C距離12。推移的結合では3件が
