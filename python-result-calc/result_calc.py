@@ -47,7 +47,11 @@ from api_guard import (
 )
 from jacket_crop import detect_jacket_crop, detect_jacket_crop_with_info
 from name_extract import extract_player_name
-from title_fallback import maybe_run_title_fallback, run_title_wide_fallback
+from title_fallback import (
+    apply_wide_fallback_screen_guard,
+    maybe_run_title_fallback,
+    run_title_wide_fallback,
+)
 from priority_queue import PriorityGate, QueueFull, QueueTimeout
 from trace_logic import (
     DEFAULT_THRESHOLDS,
@@ -1721,7 +1725,10 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
 
     # Phase 3: 通常経路で曲名が取れなかった場合だけ、上部帯を
     # 広く探す。曲名が取れている画像の結果・仲裁・処理時間は変えない。
-    # 誤判定の上書きもしない。
+    # 誤判定の上書きもしない。multi かどうかはラベル領域検出後に
+    # 分かるため、広域ジャケットの最終仲裁もその時点で確定する。
+    primary_title_analysis = title_analysis
+
     def _run_title_fallback():
         return run_title_wide_fallback(
             img,
@@ -1729,6 +1736,7 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             analyze_title=analyze_song_title,
             reader_factory=get_jp_en_reader,
             existing_label_difficulty=label_difficulty,
+            existing_title_analysis=primary_title_analysis,
         )
 
     try:
@@ -1781,11 +1789,6 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             difficulty_label_candidates.append(item)
         song_title = jacket_title or ocr_title
         if collector is not None:
-            # 有効候補を通常の jacket/title へ反映し、保存済み
-            # トレースの既定再構成でも同じ曲名になるようにする。
-            if title_fallback.get("jacket_analysis") is not None:
-                collector.set("jacket", _trace_jacket(
-                    jacket_analysis, original_w, original_h))
             ocr_trace = (
                 (title_fallback.get("trace") or {}).get("ocr") or {})
             if ocr_trace.get("search_box"):
@@ -1795,8 +1798,6 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
                 })
 
     if collector is not None:
-        collector.set("title_fallback", _trace_title_fallback(
-            title_fallback.get("trace"), original_w, original_h))
         song_block_box = (
             song_block_x_offset, 0,
             song_block_x_offset + song_3top_block.shape[1],
@@ -1809,50 +1810,6 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         })
         capped_tokens = collector.cap(
             "song_block_tokens", song_block_tokens, MAX_OCR_TOKENS)
-        collector.set("title", {
-            "target": target,
-            "ocr_selected": ocr_title,
-            "ocr_reason": (
-                title_analysis["reason"] if title_analysis
-                else "no_ocr_text"),
-            "candidates": (
-                title_analysis["candidates"] if title_analysis else []),
-            "candidate_total": (
-                title_analysis["candidate_total"] if title_analysis else 0),
-            "truncated": bool(
-                title_analysis and title_analysis.get("truncated")),
-            "ocr_tokens": capped_tokens,
-            "ocr_token_total": len(song_block_tokens),
-        })
-        candidate_titles = [jacket_title, ocr_title, song_title]
-        if jacket_analysis:
-            candidate_titles.extend(
-                c.get("title") for c in jacket_analysis["candidates"])
-        if title_analysis:
-            candidate_titles.extend(
-                c.get("title") for c in title_analysis["candidates"])
-        collector.set(
-            "master_charts", _master_charts_for_titles(candidate_titles))
-        collector.update("arbitration", {
-            "jacket_title": jacket_title,
-            "jacket_reason": (
-                jacket_analysis["reason"] if jacket_analysis else None),
-            "ocr_title": ocr_title,
-            "ocr_reason": (
-                title_analysis["reason"] if title_analysis
-                else "no_ocr_text"),
-            "final_title": song_title,
-            "title_source": (
-                "jacket" if jacket_title else
-                "ocr" if ocr_title else None),
-            "title_null_reason": (
-                None if song_title else
-                "jacket_and_ocr_rejected"),
-            "title_fallback_executed": bool(
-                title_fallback.get("executed")),
-            "title_fallback_source": (
-                (title_fallback.get("trace") or {}).get("title_source")),
-        })
 
     # 画像のアスペクト比を調整して中央切り抜き
     h, w = img.shape[:2]
@@ -1968,6 +1925,80 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
 
     # パラメータがある場合はそれらを順に使う（最大10件）
     is_multi = len(label_regions) > 1
+    if title_fallback.get("executed"):
+        title_fallback = apply_wide_fallback_screen_guard(
+            title_fallback,
+            is_multi=is_multi,
+            existing_title_analysis=primary_title_analysis,
+        )
+        if title_fallback.get("jacket_analysis") is not None:
+            jacket_analysis = title_fallback["jacket_analysis"]
+            jacket_title = title_fallback.get("jacket_title")
+        song_title = jacket_title or ocr_title
+    if collector is not None:
+        # 有効候補を通常の jacket/title へ反映し、保存済みトレースの
+        # 既定再構成でも同じ曲名になるようにする。
+        if title_fallback.get("executed") and (
+                title_fallback.get("jacket_analysis") is not None):
+            collector.set("jacket", _trace_jacket(
+                jacket_analysis, original_w, original_h))
+        collector.set("title_fallback", _trace_title_fallback(
+            title_fallback.get("trace"), original_w, original_h))
+        collector.set("title", {
+            "target": target,
+            "ocr_selected": ocr_title,
+            "ocr_reason": (
+                title_analysis["reason"] if title_analysis
+                else "no_ocr_text"),
+            "candidates": (
+                title_analysis["candidates"] if title_analysis else []),
+            "candidate_total": (
+                title_analysis["candidate_total"] if title_analysis else 0),
+            "truncated": bool(
+                title_analysis and title_analysis.get("truncated")),
+            "ocr_tokens": capped_tokens,
+            "ocr_token_total": len(song_block_tokens),
+        })
+        candidate_titles = [jacket_title, ocr_title, song_title]
+        if jacket_analysis:
+            candidate_titles.extend(
+                c.get("title") for c in jacket_analysis["candidates"])
+        if title_analysis:
+            candidate_titles.extend(
+                c.get("title") for c in title_analysis["candidates"])
+        if primary_title_analysis:
+            candidate_titles.extend(
+                c.get("title")
+                for c in primary_title_analysis.get("candidates") or [])
+        collector.set(
+            "master_charts", _master_charts_for_titles(candidate_titles))
+        fallback_arbitration = (
+            (title_fallback.get("trace") or {}).get("arbitration") or {})
+        collector.update("arbitration", {
+            "jacket_title": jacket_title,
+            "jacket_reason": (
+                jacket_analysis["reason"] if jacket_analysis else None),
+            "ocr_title": ocr_title,
+            "ocr_reason": (
+                title_analysis["reason"] if title_analysis
+                else "no_ocr_text"),
+            "final_title": song_title,
+            "title_source": (
+                "jacket" if jacket_title else
+                "ocr" if ocr_title else None),
+            "title_null_reason": (
+                None if song_title else
+                fallback_arbitration.get("reason")
+                or "jacket_and_ocr_rejected"),
+            "title_fallback_executed": bool(
+                title_fallback.get("executed")),
+            "title_fallback_source": (
+                (title_fallback.get("trace") or {}).get("title_source")),
+            "title_fallback_guard_reason": fallback_arbitration.get(
+                "reason"),
+            "title_fallback_ocr_agreement": fallback_arbitration.get(
+                "ocr_agreement"),
+        })
     for region, perfect_pos, miss_pos in region_entries:
         logging.info(f"Player_{player_number} の領域開始: {region}")
         x_label, y_label, square_width, square_height = region

@@ -475,8 +475,80 @@ def run_wide_title_ocr(img, *, reader, analyze_title):
     return title_analysis, selected, trace
 
 
+def _candidate_titles(analysis):
+    titles = []
+    for candidate in (analysis or {}).get("candidates") or []:
+        title = candidate.get("title")
+        if title and title not in titles:
+            titles.append(title)
+    return titles[:20]
+
+
+def apply_wide_fallback_screen_guard(
+        fallback, *, is_multi, existing_title_analysis=None):
+    """画面種別確定後に multi の広域ジャケット単独採用を止める。
+
+    実データでは portrait/single の広域ジャケット採用は有効だった一方、
+    multi では null を誤判定へ変えた。multi では広域OCRの採用候補か
+    通常OCR候補のどちらかと一致した場合だけジャケットを採用する。
+    """
+    result = dict(fallback or {})
+    trace = dict(result.get("trace") or {})
+    jacket_title = result.get("jacket_title")
+    wide_ocr_selected = result.get("ocr_title")
+    existing_titles = _candidate_titles(existing_title_analysis)
+    agreement_source = None
+    if jacket_title and wide_ocr_selected == jacket_title:
+        agreement_source = "wide_ocr_selected"
+    elif jacket_title and jacket_title in existing_titles:
+        agreement_source = "existing_ocr_candidate"
+    ocr_agreement = agreement_source is not None
+
+    arbitration = {
+        "is_multi": bool(is_multi),
+        "jacket_title": jacket_title,
+        "wide_ocr_selected": wide_ocr_selected,
+        "existing_ocr_candidate_titles": existing_titles,
+        "ocr_agreement": ocr_agreement,
+        "agreement_source": agreement_source,
+        "decision": "not_applicable",
+        "reason": None,
+    }
+
+    if result.get("executed") and jacket_title:
+        if not is_multi:
+            arbitration["decision"] = "accepted"
+            arbitration["reason"] = "wide_fallback_jacket_single"
+        elif ocr_agreement:
+            arbitration["decision"] = "accepted"
+            arbitration["reason"] = "wide_fallback_jacket_ocr_agreement"
+        else:
+            arbitration["decision"] = "withheld"
+            arbitration["reason"] = (
+                "wide_fallback_jacket_requires_ocr_agreement")
+            jacket_analysis = dict(result.get("jacket_analysis") or {})
+            jacket_analysis["selected"] = None
+            jacket_analysis["reason"] = arbitration["reason"]
+            result["jacket_analysis"] = jacket_analysis
+            result["withheld_jacket_title"] = jacket_title
+            result["jacket_title"] = None
+            result["selected"] = wide_ocr_selected
+            trace["selected"] = wide_ocr_selected
+            trace["title_source"] = (
+                "ocr_wide" if wide_ocr_selected else None)
+            jacket_trace = dict(trace.get("jacket") or {})
+            jacket_trace["guard_outcome"] = "withheld"
+            jacket_trace["guard_reason"] = arbitration["reason"]
+            trace["jacket"] = jacket_trace
+
+    trace["arbitration"] = arbitration
+    result["trace"] = trace
+    return result
+
+
 def run_title_wide_fallback(img, *, analyze_jacket, analyze_title,
-                            reader_factory, existing_label_difficulty=None):
+                            reader_factory, existing_label_difficulty=None,
+                            existing_title_analysis=None):
     """ジャケット広域探索と曲名広域OCRを安全側に仲裁する。"""
     trace = {
         "executed": True,
@@ -484,6 +556,8 @@ def run_title_wide_fallback(img, *, analyze_jacket, analyze_title,
         "jacket": None,
         "ocr": None,
         "errors": [],
+        "existing_ocr_candidate_titles": _candidate_titles(
+            existing_title_analysis),
     }
     jacket_title = None
     jacket_analysis = None

@@ -410,6 +410,31 @@ def reconstruct_trace(trace, overrides=None):
     ocr_title, ocr_reason = _select_title(
         title_trace.get("candidates"), th)
 
+    # multi の広域ジャケットは、広域OCR採用候補か通常OCR候補と
+    # 一致した場合だけ採用する本番ガードを再構成でも守る。閾値
+    # 上書きで別曲が選ばれた場合も、記録済み一致を流用しない。
+    fallback_trace = trace.get("title_fallback") or {}
+    fallback_arbitration = fallback_trace.get("arbitration") or {}
+    wide_jacket_recorded = bool(
+        fallback_arbitration.get("jacket_title")
+        or jacket.get("reason") in (
+            "accepted_wide_fallback",
+            "wide_fallback_jacket_requires_ocr_agreement"))
+    if jacket_title and fallback_trace.get("executed") and (
+            wide_jacket_recorded) and (
+            fallback_arbitration.get("is_multi")
+            or screen_type == "multi"):
+        existing_titles = (
+            fallback_arbitration.get("existing_ocr_candidate_titles")
+            or fallback_trace.get("existing_ocr_candidate_titles")
+            or [])
+        ocr_agreement = (
+            ocr_title == jacket_title or jacket_title in existing_titles)
+        if not ocr_agreement:
+            jacket_title = None
+            jacket_reason = (
+                "wide_fallback_jacket_requires_ocr_agreement")
+
     if screen_type == "versus":
         title = jacket_title
         title_source = "jacket" if title else None

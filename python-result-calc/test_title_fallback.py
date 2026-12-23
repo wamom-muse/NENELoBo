@@ -44,6 +44,49 @@ def jacket_analysis(title, distance=2, second_distance=20):
     }
 
 
+def run_fallback_with_ocr(ocr_title, *, existing_title_analysis=None):
+    img = np.full((1080, 1920, 3), (70, 70, 70), dtype=np.uint8)
+    img[60:220, 120:280] = (180, 180, 180)
+    draw_frame(img, 120, 60, 279, 219, BRIGHT_FRAME_BGR)
+
+    class Reader:
+        def readtext(self, _img):
+            return [
+                ([[400, 80], [800, 80], [800, 120], [400, 120]],
+                 ocr_title or "Unreadable", 0.95),
+                ([[400, 140], [600, 140], [600, 170], [400, 170]],
+                 "EXPERT", 0.9),
+            ]
+
+    def analyze_jacket(_img, crop=None, crop_info=None):
+        analysis = jacket_analysis("Jacket Song")
+        analysis["crop"] = crop_info
+        return analysis
+
+    def analyze_title(_target, _fragments):
+        return {
+            "selected": ocr_title,
+            "reason": (
+                "levenshtein_close" if ocr_title
+                else "levenshtein_over_threshold"),
+            "candidates": [{
+                "title": ocr_title or "OCR Candidate",
+                "method": "levenshtein",
+                "distance": 0 if ocr_title else 9,
+            }],
+            "candidate_total": 1,
+            "truncated": False,
+        }
+
+    return title_fallback.run_title_wide_fallback(
+        img,
+        analyze_jacket=analyze_jacket,
+        analyze_title=analyze_title,
+        reader_factory=lambda: Reader(),
+        existing_title_analysis=existing_title_analysis,
+    )
+
+
 class TitleFallbackTest(unittest.TestCase):
     def test_primary_title_does_not_run_fallback(self):
         calls = []
@@ -217,6 +260,69 @@ class TitleFallbackTest(unittest.TestCase):
         self.assertEqual(result["label_difficulty"], "EXPERT")
         self.assertEqual(result["trace"]["title_source"], "jacket_wide")
         self.assertEqual(result["trace"]["ocr"]["token_count"], 2)
+
+    def test_multi_wide_jacket_only_stays_null(self):
+        fallback = run_fallback_with_ocr(None)
+        result = title_fallback.apply_wide_fallback_screen_guard(
+            fallback, is_multi=True)
+        self.assertIsNone(result["selected"])
+        self.assertIsNone(result["jacket_title"])
+        self.assertEqual(result["withheld_jacket_title"], "Jacket Song")
+        self.assertEqual(
+            result["jacket_analysis"]["reason"],
+            "wide_fallback_jacket_requires_ocr_agreement")
+        arbitration = result["trace"]["arbitration"]
+        self.assertFalse(arbitration["ocr_agreement"])
+        self.assertEqual(arbitration["decision"], "withheld")
+
+    def test_multi_wide_jacket_with_wide_ocr_agreement_is_accepted(self):
+        fallback = run_fallback_with_ocr("Jacket Song")
+        result = title_fallback.apply_wide_fallback_screen_guard(
+            fallback, is_multi=True)
+        self.assertEqual(result["selected"], "Jacket Song")
+        self.assertEqual(result["jacket_title"], "Jacket Song")
+        arbitration = result["trace"]["arbitration"]
+        self.assertTrue(arbitration["ocr_agreement"])
+        self.assertEqual(
+            arbitration["agreement_source"], "wide_ocr_selected")
+
+    def test_multi_wide_jacket_with_existing_ocr_candidate_is_accepted(self):
+        existing = {
+            "selected": None,
+            "candidates": [{
+                "title": "Jacket Song",
+                "method": "levenshtein",
+                "distance": 3,
+            }],
+        }
+        fallback = run_fallback_with_ocr(
+            None, existing_title_analysis=existing)
+        result = title_fallback.apply_wide_fallback_screen_guard(
+            fallback,
+            is_multi=True,
+            existing_title_analysis=existing,
+        )
+        self.assertEqual(result["selected"], "Jacket Song")
+        self.assertEqual(
+            result["trace"]["arbitration"]["agreement_source"],
+            "existing_ocr_candidate")
+
+    def test_multi_disagreement_uses_accepted_ocr(self):
+        fallback = run_fallback_with_ocr("OCR Song")
+        result = title_fallback.apply_wide_fallback_screen_guard(
+            fallback, is_multi=True)
+        self.assertEqual(result["selected"], "OCR Song")
+        self.assertIsNone(result["jacket_title"])
+        self.assertEqual(result["trace"]["title_source"], "ocr_wide")
+
+    def test_portrait_wide_jacket_only_is_accepted(self):
+        fallback = run_fallback_with_ocr(None)
+        result = title_fallback.apply_wide_fallback_screen_guard(
+            fallback, is_multi=False)
+        self.assertEqual(result["selected"], "Jacket Song")
+        self.assertEqual(result["jacket_title"], "Jacket Song")
+        self.assertEqual(
+            result["trace"]["arbitration"]["decision"], "accepted")
 
 
 if __name__ == "__main__":
