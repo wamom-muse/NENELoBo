@@ -1322,7 +1322,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
     #players th:nth-child(1) { width: 8%; font-size: 9px; }
     #players th:nth-child(2) { width: 20%; }
-    #players th:nth-child(n+3):nth-child(-n+7) { width: 13.2%; }
+    #players th:nth-child(3) { width: 16%; }
+    #players th:nth-child(n+4):nth-child(-n+7) { width: 12.5%; }
     #players th:nth-child(8) { width: 6%; }
     #players td { padding: 1px; overflow: hidden; }
     #players td button { padding: 4px 2px; width: 100%; font-size: 12px; }
@@ -1333,7 +1334,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     #zoomHint { font-size: 10px; padding: 2px 6px; }
     #progress { white-space: normal; font-size: 13px; }
     #players td select { min-width: 0; width: 100%; font-size: 12px; padding: 5px 0; }
-    #players td input { width: 100%; min-width: 0; padding: 5px 2px; font-size: 14px; }
+    #players td input {
+      width: 100%; min-width: 0; padding: 5px 1px; font-size: 13px;
+      box-sizing: border-box;
+    }
+    /* 数値スピナーが4桁表示を圧迫するためスマホでは消す */
+    #players td input::-webkit-outer-spin-button,
+    #players td input::-webkit-inner-spin-button {
+      -webkit-appearance: none; margin: 0;
+    }
+    #players td input[type=number] { -moz-appearance: textfield; }
     button { padding: 10px 14px; }
   }
   /* スマホ横画面: 高さが足りず画像が潰れるため、全体をスクロール可能に */
@@ -1351,6 +1361,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <h1>教師データ入力</h1>
+  <div id="headerRanking" style="display:none;font-size:12px;color:var(--muted)"></div>
   <div id="progress">読み込み中…</div>
   <div id="progressBarWrap"><div id="progressBar"></div></div>
   <div id="whoami" style="font-size:12px;color:var(--muted)"></div>
@@ -1601,6 +1612,11 @@ async function loadRanking() {
     const rows = (data.ranking || []).slice(0, 20).map((r, i) =>
       `<div>${i + 1}. ${r.username || r.user_id} — ${r.images}件</div>`).join('');
     document.getElementById('ranking').innerHTML = rows || '（まだなし）';
+    const top = (data.ranking || []).slice(0, 3)
+      .map((r, i) => `${i + 1}. ${r.username || r.user_id} ${r.images}件`)
+      .join(' / ');
+    document.getElementById('headerRanking').textContent =
+      top ? '🏆 ' + top : '';
   } catch (e) { /* ランキングは補助表示 */ }
 }
 async function loadNotResult() {
@@ -2078,6 +2094,9 @@ async function init() {
     document.getElementById('unlabel').style.display = 'none';
     document.getElementById('discard').style.display = 'none';
     document.getElementById('pendingTitle').textContent = '優先キュー';
+    // 鯖民はリストから選ばせず、開いたらすぐ先頭の画像と入力欄を出す
+    document.getElementById('list').style.display = 'none';
+    document.getElementById('headerRanking').style.display = '';
   }
   const data = await refresh({ light: true });
   // 曲名候補・ランキング・申告・対象外・精度は初回描画の後で読み込む
