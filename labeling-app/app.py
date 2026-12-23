@@ -364,8 +364,15 @@ def api_images():
     with _state_lock:
         _purge_claims_locked(now)
         claims = dict(_claims)
+    # 表示に要る分だけ返す: 未入力はOCR古い順に200件、入力済みは新しい順に50件
+    unlabeled = sorted(
+        (i for i in items if not i["labeled"]),
+        key=lambda i: (i["ocr_at"] if i.get("ocr_at") is not None
+                       else float("inf"), i["name"]))[:200]
+    done = sorted((i for i in items if i["labeled"]),
+                  key=lambda i: i["name"], reverse=True)[:50]
     out = []
-    for i in items:
+    for i in unlabeled + done:
         claim = claims.get(i["name"])
         if claim:
             i = {**i, "claimed_by": claim.get("username") or "",
@@ -1662,7 +1669,7 @@ async function refresh(opts = {}) {
   // 入力済みは直近30件だけ表示する
   const byName = Object.fromEntries(data.images.map(i => [i.name, i]));
   const pendingItems = (queueData.queue || [])
-    .map(q => byName[q.name]).filter(Boolean);
+    .map(q => ({ ...(byName[q.name] || {}), ...q, labeled: false }));
   document.getElementById('pendingTitle').textContent =
     `未入力（優先キュー ${pendingItems.length} / ${queueData.queue_total} 件）`;
   document.getElementById('pending').innerHTML = mk(pendingItems);
@@ -1778,7 +1785,11 @@ async function select(name, opts = {}) {
   }
   // 一覧の再取得はしない（サムネイル再読み込みの原因になる）
 }
-setInterval(() => { refresh().catch(() => {}); }, 60000);
+let autoRefreshCount = 0;
+setInterval(() => {
+  autoRefreshCount += 1;
+  refresh({ light: autoRefreshCount % 5 !== 0 }).catch(() => {});
+}, 60000);
 // 担当ロックは編集中に定期更新する（15分で切れて他人に回らないように）
 setInterval(() => {
   if (current) api('/api/claims/' + encodeURIComponent(current),
