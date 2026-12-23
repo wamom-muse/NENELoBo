@@ -17,7 +17,9 @@ split別の見方:
 
 import argparse
 import json
+import math
 import re
+import statistics
 import sys
 import unicodedata
 from collections import Counter, defaultdict
@@ -873,6 +875,329 @@ def _counts_analysis(views):
     }
 
 
+def _is_number(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value)))
+
+
+def _distribution(values, total):
+    """数値分布。欠測はabsentとして明示し、推測で埋めない。"""
+    numbers = sorted(float(value) for value in values if _is_number(value))
+    if not numbers:
+        return {
+            "count": 0,
+            "absent": total,
+            "min": None,
+            "median": None,
+            "max": None,
+        }
+    def clean(value):
+        rounded = round(float(value), 6)
+        return int(rounded) if float(rounded).is_integer() else rounded
+    return {
+        "count": len(numbers),
+        "absent": max(0, total - len(numbers)),
+        "min": clean(numbers[0]),
+        "median": clean(statistics.median(numbers)),
+        "max": clean(numbers[-1]),
+    }
+
+
+def _box_values(box):
+    """正規化box dict/listを(x0,y0,x1,y1)へ。読めなければNone。"""
+    if isinstance(box, dict):
+        values = [box.get(key) for key in ("x0", "y0", "x1", "y1")]
+    elif isinstance(box, (list, tuple)) and len(box) >= 4:
+        values = list(box[:4])
+    else:
+        return None
+    if not all(_is_number(value) for value in values):
+        return None
+    values = [float(value) for value in values]
+    # pixel座標らしき値は正規化座標として扱わない。
+    if any(value < -0.5 or value > 1.5 for value in values):
+        return None
+    return values
+
+
+def _box_distribution(boxes, total):
+    parsed = [values for values in (_box_values(box) for box in boxes)
+              if values is not None]
+    result = {
+        "present": len(parsed),
+        "absent": max(0, total - len(parsed)),
+    }
+    for index, key in enumerate(("x0", "y0", "x1", "y1")):
+        result[key] = _distribution(
+            [values[index] for values in parsed], len(parsed))
+    result["width"] = _distribution(
+        [values[2] - values[0] for values in parsed], len(parsed))
+    result["height"] = _distribution(
+        [values[3] - values[1] for values in parsed], len(parsed))
+    return result
+
+
+def _jacket_outcome(view):
+    jacket = view["trace"].get("jacket") or {}
+    crop = jacket.get("crop") or {}
+    outcome = crop.get("failure_reason") or jacket.get("reason")
+    return _safe_token(outcome)
+
+
+def _jacket_method(view):
+    jacket = view["trace"].get("jacket") or {}
+    crop = jacket.get("crop") or {}
+    return _safe_token(crop.get("method"), default="absent")
+
+
+def _title_ocr_reason(view):
+    trace = view["trace"]
+    title = trace.get("title") or {}
+    arbitration = trace.get("arbitration") or {}
+    return _safe_token(
+        title.get("ocr_reason") or arbitration.get("ocr_reason"))
+
+
+def _is_portrait(view):
+    return view["aspect"] == "portrait"
+
+
+def _is_multi(view):
+    difficulty = view["trace"].get("difficulty") or {}
+    return view["screen_type"] == "multi" or bool(difficulty.get("is_multi"))
+
+
+def _cross_counter(views, row_key, column_fn):
+    rows = defaultdict(Counter)
+    for view in views:
+        rows[view[row_key]][column_fn(view)] += 1
+    return {
+        row: _counter_dict(rows[row])
+        for row in sorted(rows)
+    }
+
+
+def _aspect_screen_cross(views):
+    groups = defaultdict(list)
+    for view in views:
+        groups[(view["aspect"], view["screen_type"])].append(view)
+    result = {}
+    for (aspect, screen), group in sorted(groups.items()):
+        summary = _public_summary(_summarize_views(group))
+        result.setdefault(aspect, {})[screen] = {
+            "records": summary["records"],
+            "labeled": summary["labeled"],
+            "title": summary["title"],
+            "full_match": summary["full_match"],
+            "no_result": summary["no_result"],
+            "player_count_mismatch": summary["player_count_mismatch"],
+        }
+    return result
+
+
+def _layout_group(views):
+    total = len(views)
+    summary = _public_summary(_summarize_views(views))
+    jacket_outcomes = Counter(_jacket_outcome(view) for view in views)
+    jacket_methods = Counter(_jacket_method(view) for view in views)
+    title_reasons = Counter(_title_ocr_reason(view) for view in views)
+
+    widths = []
+    heights = []
+    aspects = []
+    mask_pixels = []
+    candidate_counts = []
+    best_distances = []
+    margins = []
+    token_totals = []
+    difficulty_label_counts = []
+    label_pair_counts = []
+    perfect_counts = []
+    miss_counts = []
+    final_rows = []
+    truth_rows = []
+    row_deltas = []
+    boxes = {
+        "jacket_search_box": [],
+        "jacket_frame_bbox": [],
+        "jacket_bbox": [],
+        "song_block_initial": [],
+        "song_block": [],
+        "center_crop": [],
+    }
+    perfect_boxes = []
+    miss_boxes = []
+
+    for view in views:
+        trace = view["trace"]
+        image = trace.get("image") or {}
+        widths.append(image.get("width"))
+        heights.append(image.get("height"))
+        aspects.append(image.get("aspect_ratio"))
+
+        jacket = trace.get("jacket") or {}
+        crop = jacket.get("crop") or {}
+        mask_pixels.append(crop.get("mask_pixels"))
+        candidates = [
+            candidate for candidate in jacket.get("candidates") or []
+            if isinstance(candidate, dict)
+        ]
+        candidate_counts.append(len(candidates))
+        distances = sorted(
+            float(candidate["distance"])
+            for candidate in candidates
+            if _is_number(candidate.get("distance")))
+        best_distances.append(distances[0] if distances else None)
+        margin = None
+        if candidates and _is_number(
+                candidates[0].get("margin_to_second")):
+            margin = candidates[0]["margin_to_second"]
+        elif len(distances) >= 2:
+            margin = distances[1] - distances[0]
+        margins.append(margin)
+        boxes["jacket_search_box"].append(crop.get("search_box"))
+        boxes["jacket_frame_bbox"].append(crop.get("frame_bbox"))
+        boxes["jacket_bbox"].append(crop.get("bbox"))
+
+        regions = trace.get("regions") or {}
+        boxes["song_block_initial"].append(
+            regions.get("song_block_initial"))
+        boxes["song_block"].append(regions.get("song_block"))
+        boxes["center_crop"].append(regions.get("center_crop"))
+
+        title = trace.get("title") or {}
+        token_total = title.get("ocr_token_total")
+        if not _is_number(token_total) and isinstance(
+                title.get("ocr_tokens"), list):
+            token_total = len(title["ocr_tokens"])
+        token_totals.append(token_total)
+
+        difficulty = trace.get("difficulty") or {}
+        label_candidates = difficulty.get("label_candidates")
+        difficulty_label_counts.append(
+            len(label_candidates)
+            if isinstance(label_candidates, list) else None)
+
+        label_pair_counts.append(regions.get("label_pair_count"))
+        perfect = regions.get("perfect_labels")
+        miss = regions.get("miss_labels")
+        perfect_counts.append(
+            len(perfect) if isinstance(perfect, list) else None)
+        miss_counts.append(len(miss) if isinstance(miss, list) else None)
+        if isinstance(perfect, list):
+            perfect_boxes.extend(perfect)
+        if isinstance(miss, list):
+            miss_boxes.extend(miss)
+
+        final_rows.append(len(view["pred_rows"]))
+        truth_rows.append(len(view["truth_rows"]))
+        row_deltas.append(len(view["pred_rows"]) - len(view["truth_rows"]))
+
+    return {
+        "records": total,
+        "labeled": summary["labeled"],
+        "title": summary["title"],
+        "difficulty": summary["difficulty"],
+        "full_match": summary["full_match"],
+        "no_result": summary["no_result"],
+        "no_player_candidates": summary["no_player_candidates"],
+        "player_count_mismatch": summary["player_count_mismatch"],
+        "image": {
+            "width": _distribution(widths, total),
+            "height": _distribution(heights, total),
+            "aspect_ratio": _distribution(aspects, total),
+        },
+        "jacket": {
+            "outcome": _counter_dict(jacket_outcomes),
+            "method": _counter_dict(jacket_methods),
+            "mask_pixels": _distribution(mask_pixels, total),
+            "candidate_count": _distribution(candidate_counts, total),
+            "best_distance": _distribution(best_distances, total),
+            "margin": _distribution(margins, total),
+        },
+        "title_ocr_reason": _counter_dict(title_reasons),
+        "boxes": {
+            name: _box_distribution(values, total)
+            for name, values in boxes.items()
+        },
+        "song_block": {
+            "ocr_token_total": _distribution(token_totals, total),
+            "difficulty_label_candidate_count": _distribution(
+                difficulty_label_counts, total),
+        },
+        "labels": {
+            "label_pair_count": _distribution(label_pair_counts, total),
+            "perfect_label_count": _distribution(perfect_counts, total),
+            "miss_label_count": _distribution(miss_counts, total),
+            "perfect_label_boxes": _box_distribution(
+                perfect_boxes, len(perfect_boxes)),
+            "miss_label_boxes": _box_distribution(
+                miss_boxes, len(miss_boxes)),
+        },
+        "rows": {
+            "final_row_count": _distribution(final_rows, total),
+            "truth_row_count": _distribution(truth_rows, total),
+            "final_minus_truth": _distribution(row_deltas, total),
+        },
+    }
+
+
+def _layout_scope(views):
+    portrait = [view for view in views if _is_portrait(view)]
+    multi = [view for view in views if _is_multi(view)]
+    both = [view for view in views if _is_portrait(view) and _is_multi(view)]
+    neither = [
+        view for view in views
+        if not _is_portrait(view) and not _is_multi(view)
+    ]
+    return {
+        "records": len(views),
+        "cross_tabs": {
+            "aspect_x_screen": _aspect_screen_cross(views),
+            "aspect_x_jacket_outcome": _cross_counter(
+                views, "aspect", _jacket_outcome),
+            "aspect_x_jacket_method": _cross_counter(
+                views, "aspect", _jacket_method),
+            "screen_x_jacket_outcome": _cross_counter(
+                views, "screen_type", _jacket_outcome),
+            "screen_x_jacket_method": _cross_counter(
+                views, "screen_type", _jacket_method),
+            "aspect_x_title_ocr_reason": _cross_counter(
+                views, "aspect", _title_ocr_reason),
+            "screen_x_title_ocr_reason": _cross_counter(
+                views, "screen_type", _title_ocr_reason),
+        },
+        "groups": {
+            "portrait": _layout_group(portrait),
+            "multi": _layout_group(multi),
+            "portrait_multi": _layout_group(both),
+            "neither": _layout_group(neither),
+        },
+    }
+
+
+def _layout_diagnostics(by_split_views):
+    dev = by_split_views["dev"]
+    validation = by_split_views["validation"]
+    return {
+        "policy": {
+            "scopes": ["dev", "validation", "dev_validation"],
+            "test": "holdout_excluded_from_layout_diagnostics",
+            "unknown": "excluded_without_manifest_split",
+        },
+        "test_records_excluded": len(by_split_views["test"]),
+        "unknown_records_excluded": len(by_split_views["unknown"]),
+        "by_scope": {
+            "dev": _layout_scope(dev),
+            "validation": _layout_scope(validation),
+            "dev_validation": _layout_scope(dev + validation),
+        },
+    }
+
+
+
 def analyze_records(records, manifest=None):
     manifest = manifest or load_manifest(None)
     views = [
@@ -943,6 +1268,7 @@ def analyze_records(records, manifest=None):
                 for split in SPLITS
             },
         },
+        "layout_diagnostics": _layout_diagnostics(by_split_views),
     }
 
 
@@ -975,6 +1301,100 @@ def _summary_line(name, summary):
         f"候補なし={summary['no_player_candidates']} "
         f"人数不一致={summary['player_count_mismatch']}"
     )
+
+
+def _format_distribution(distribution):
+    if not distribution or distribution["count"] == 0:
+        absent = distribution["absent"] if distribution else 0
+        return f"absent={absent}"
+    return (
+        f"median={distribution['median']} "
+        f"[{distribution['min']}..{distribution['max']}] "
+        f"n={distribution['count']} absent={distribution['absent']}")
+
+
+def _format_box_distribution(box):
+    if not box or box["present"] == 0:
+        absent = box["absent"] if box else 0
+        return f"absent={absent}"
+    coords = ",".join(
+        str(box[key]["median"]) for key in ("x0", "y0", "x1", "y1"))
+    return (
+        f"median=[{coords}] "
+        f"w={box['width']['median']} h={box['height']['median']} "
+        f"present={box['present']} absent={box['absent']}")
+
+
+def _format_cross_counter(rows):
+    if not rows:
+        return "なし"
+    return "; ".join(
+        f"{row}: {_format_counter(rows[row])}" for row in sorted(rows))
+
+
+def _layout_group_lines(scope, name, group):
+    title = group["title"]
+    full = group["full_match"]
+    image = group["image"]
+    jacket = group["jacket"]
+    boxes = group["boxes"]
+    song = group["song_block"]
+    labels = group["labels"]
+    rows = group["rows"]
+    return [
+        (
+            f"{scope}/{name}: records={group['records']} "
+            f"曲名 match/null/wrong={title['match']}/{title['null']}/"
+            f"{title['wrong']} 完全一致={full['match']}/{full['total']} "
+            f"結果なし={group['no_result']} "
+            f"人数不一致={group['player_count_mismatch']}"
+        ),
+        (
+            "  image "
+            f"w={_format_distribution(image['width'])}; "
+            f"h={_format_distribution(image['height'])}; "
+            f"aspect={_format_distribution(image['aspect_ratio'])}"
+        ),
+        (
+            "  jacket "
+            f"outcome={_format_counter(jacket['outcome'])} "
+            f"method={_format_counter(jacket['method'])} "
+            f"mask={_format_distribution(jacket['mask_pixels'])}; "
+            f"candidates={_format_distribution(jacket['candidate_count'])}; "
+            f"best={_format_distribution(jacket['best_distance'])}; "
+            f"margin={_format_distribution(jacket['margin'])}"
+        ),
+        (
+            "  boxes "
+            f"jacket_search={_format_box_distribution(boxes['jacket_search_box'])}; "
+            f"jacket_frame={_format_box_distribution(boxes['jacket_frame_bbox'])}; "
+            f"jacket_bbox={_format_box_distribution(boxes['jacket_bbox'])}"
+        ),
+        (
+            "  song "
+            f"initial={_format_box_distribution(boxes['song_block_initial'])}; "
+            f"block={_format_box_distribution(boxes['song_block'])}; "
+            f"tokens={_format_distribution(song['ocr_token_total'])}; "
+            "difficulty_labels="
+            f"{_format_distribution(song['difficulty_label_candidate_count'])} "
+            f"ocr_reason={_format_counter(group['title_ocr_reason'])}"
+        ),
+        (
+            "  labels "
+            f"center_crop={_format_box_distribution(boxes['center_crop'])}; "
+            f"pairs={_format_distribution(labels['label_pair_count'])}; "
+            f"perfect_count={_format_distribution(labels['perfect_label_count'])}; "
+            f"miss_count={_format_distribution(labels['miss_label_count'])}"
+        ),
+        (
+            "  label_boxes "
+            f"perfect={_format_box_distribution(labels['perfect_label_boxes'])}; "
+            f"miss={_format_box_distribution(labels['miss_label_boxes'])}; "
+            f"final_rows={_format_distribution(rows['final_row_count'])}; "
+            f"row_delta={_format_distribution(rows['final_minus_truth'])}"
+        ),
+    ]
+
 
 
 def render_text(result):
@@ -1087,6 +1507,50 @@ def render_text(result):
             "player失敗="
             f"{_format_counter(data['player_failure_reason'])} "
             f"trace error={_format_counter(data['trace_error_type'])}")
+
+    layout = result["layout_diagnostics"]
+    lines.append("")
+    lines.append("[portrait/multi交差表・領域診断（dev+validation）]")
+    lines.append(
+        "testはholdoutのため詳細診断から除外: "
+        f"test={layout['test_records_excluded']}件 "
+        f"unknown={layout['unknown_records_excluded']}件")
+    combined = layout["by_scope"]["dev_validation"]
+    cross = combined["cross_tabs"]
+    lines.append("aspect×screen:")
+    for aspect, screens in cross["aspect_x_screen"].items():
+        for screen, summary in screens.items():
+            title = summary["title"]
+            full = summary["full_match"]
+            lines.append(
+                f"  {aspect}/{screen}: records={summary['records']} "
+                f"曲名 match/null/wrong={title['match']}/{title['null']}/"
+                f"{title['wrong']} 完全一致={full['match']}/{full['total']} "
+                f"結果なし={summary['no_result']} "
+                f"人数不一致={summary['player_count_mismatch']}")
+    lines.append(
+        "aspect×jacket outcome: "
+        + _format_cross_counter(cross["aspect_x_jacket_outcome"]))
+    lines.append(
+        "aspect×jacket method: "
+        + _format_cross_counter(cross["aspect_x_jacket_method"]))
+    lines.append(
+        "screen×jacket outcome: "
+        + _format_cross_counter(cross["screen_x_jacket_outcome"]))
+    lines.append(
+        "screen×jacket method: "
+        + _format_cross_counter(cross["screen_x_jacket_method"]))
+    lines.append(
+        "aspect×title ocr_reason: "
+        + _format_cross_counter(cross["aspect_x_title_ocr_reason"]))
+    lines.append(
+        "screen×title ocr_reason: "
+        + _format_cross_counter(cross["screen_x_title_ocr_reason"]))
+    lines.append("領域診断（portrait/multiは重複を含む）:")
+    for scope in ("dev", "validation", "dev_validation"):
+        groups = layout["by_scope"][scope]["groups"]
+        for name in ("portrait", "multi", "portrait_multi", "neither"):
+            lines.extend(_layout_group_lines(scope, name, groups[name]))
     return "\n".join(lines)
 
 
