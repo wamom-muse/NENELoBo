@@ -49,6 +49,7 @@ class LabelingAppTest(unittest.TestCase):
         self.client = labeling_app.app.test_client()
         for path in _IMAGES.iterdir():
             path.unlink()
+        labeling_app._invalidate_list_cache()
 
     def write_image(self, name, label=None, prediction=None):
         (_IMAGES / name).write_bytes(b"\x89PNG-fake")
@@ -230,6 +231,7 @@ class CommunityLabelingTest(unittest.TestCase):
         self.client = labeling_app.app.test_client()
         for path in _IMAGES.iterdir():
             path.unlink()
+        labeling_app._invalidate_list_cache()
         for path in (labeling_app.AUDIT_LOG_PATH,
                      labeling_app.NOT_RESULT_PATH):
             if path.exists():
@@ -445,6 +447,7 @@ class ProgressThumbAutoPromoteTest(unittest.TestCase):
         self.client = labeling_app.app.test_client()
         for path in _IMAGES.iterdir():
             path.unlink()
+        labeling_app._invalidate_list_cache()
 
     def test_queue_includes_progress_totals_and_bar(self):
         (_IMAGES / "2026-12-01T00-00-00-a.webp").write_bytes(b"a")
