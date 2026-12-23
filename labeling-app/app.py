@@ -343,7 +343,7 @@ def _cached_list_images():
     # データはHDD上にあり全件走査が重いため、短時間だけ結果を再利用する。
     # 書き込み系エンドポイントで無効化する。
     now = time.time()
-    if _list_cache["items"] is not None and now - _list_cache["at"] < 5:
+    if _list_cache["items"] is not None and now - _list_cache["at"] < 30:
         return _list_cache["items"]
     items = list_images()
     _list_cache.update(at=now, items=items)
@@ -2098,19 +2098,41 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     dest = dest or str(IMAGES_DIR)
     if limit is None:
         limit = int(os.environ.get("LABELING_AUTO_PROMOTE_LIMIT", "200"))
-    candidates, _stats = promote_backfill.collect_candidates(
-        sources, dest, {0, 1, 2}, 0, limit=limit,
-        exclude_dirs=[str(DISCARDED_DIR)])
-    selected = promote_backfill.promote(candidates, dest, limit, True)
-    if selected:
-        _invalidate_list_cache()
+    # 取得元に変化が無ければ全件走査をしない（毎分のHDD走査が
+    # 画面の読み込みを詰まらせていた）
+    fingerprint = _sources_fingerprint(sources)
+    if fingerprint == _promote_state.get("fingerprint"):
+        selected = []
+    else:
+        _promote_state["fingerprint"] = fingerprint
+        candidates, _stats = promote_backfill.collect_candidates(
+            sources, dest, {0, 1, 2}, 0, limit=limit,
+            exclude_dirs=[str(DISCARDED_DIR)])
+        selected = promote_backfill.promote(candidates, dest, limit, True)
+        if selected:
+            _invalidate_list_cache()
     # キュー先頭（tier順・OCRした古い順）の中サイズとサムネイルを
     # 先に作っておく。昇格した分ではなく、次に表示される順に合わせる
     for name in _queue_head_names(20):
         _resized_path(name, MEDIUM_DIR, 1440, 82)
         _resized_path(name, THUMBS_DIR, 320, 70)
-    _invalidate_list_cache()
+    if selected:
+        _invalidate_list_cache()
     return len(selected)
+
+
+_promote_state = {}
+
+
+def _sources_fingerprint(sources):
+    parts = []
+    for s in sources:
+        try:
+            st = os.stat(s)
+            parts.append((s, st.st_mtime_ns))
+        except OSError:
+            parts.append((s, None))
+    return tuple(parts)
 
 
 def _queue_head_names(limit=20):
