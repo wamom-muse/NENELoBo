@@ -114,6 +114,65 @@ class ReconstructTraceTest(unittest.TestCase):
         self.assertEqual(prediction["results"][0]["song_title"], None)
         self.assertEqual(prediction["results"][0]["perfect"], 90)
 
+    def test_wide_fallback_effective_candidates_reproduce_final(self):
+        trace = make_trace(
+            jacket={
+                "selected": "Song A",
+                "reason": "accepted_wide_fallback",
+                "candidates": [
+                    {"title": "Song A", "distance": 2,
+                     "margin_to_second": 18},
+                    {"title": "Song B", "distance": 20},
+                ],
+            },
+            title={
+                "ocr_selected": "Song B",
+                "ocr_reason": "levenshtein_close",
+                "candidates": [{
+                    "title": "Song B",
+                    "method": "levenshtein",
+                    "distance": 0,
+                }],
+            },
+            title_fallback={
+                "executed": True,
+                "reason": "primary_title_null",
+                "selected": "Song A",
+                "title_source": "jacket_wide",
+                "jacket": {"outcome": "accepted"},
+                "ocr": {"token_count": 2, "selected": "Song B"},
+            },
+            difficulty={
+                "label_candidates": [{
+                    "difficulty": "MASTER",
+                    "source": "wide_title_ocr",
+                }],
+                "label_difficulty": "MASTER",
+                "is_multi": False,
+                "players": [],
+            },
+            arbitration={
+                "title_fallback_executed": True,
+                "title_fallback_source": "jacket_wide",
+            },
+            final={"results": [{
+                "player": 1,
+                "song_title": "Song A",
+                "song_difficulty": "MASTER",
+                "perfect": 90,
+                "great": 10,
+                "good": 0,
+                "bad": 0,
+                "miss": 0,
+                "score": 290,
+            }]},
+        )
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertFalse(info["changed"])
+        self.assertEqual(prediction["results"][0]["song_title"], "Song A")
+        self.assertEqual(
+            prediction["results"][0]["song_difficulty"], "MASTER")
+
     def test_jacket_margin_override_recovers_title_and_difficulty(self):
         prediction, info = trace_cache.reconstruct_trace(
             make_trace(), {"jacket_min_margin": 3})

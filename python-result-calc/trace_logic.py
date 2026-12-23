@@ -290,7 +290,7 @@ def code_fingerprint(base_dir=None):
     for name in (
             "result_calc.py", "trace_logic.py", "api_guard.py",
             "difficulty_resolve.py", "count_correction.py",
-            "jacket_crop.py", "name_extract.py"):
+            "jacket_crop.py", "name_extract.py", "title_fallback.py"):
         path = base / name
         try:
             digest.update(name.encode("utf-8"))
