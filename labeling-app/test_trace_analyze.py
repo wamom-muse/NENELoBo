@@ -301,6 +301,152 @@ class TraceAnalyzeTest(unittest.TestCase):
                     trace_analyze.main([str(trace_path)]), 0)
             self.assertIn("manifest: なし", stdout.getvalue())
 
+    def test_layout_diagnostics_cross_tabs_groups_and_holdout(self):
+        def box(x0, y0, x1, y1):
+            return {"x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                    "pixels": [0, 0, 10, 10]}
+
+        def layout_trace(sha, *, width, height, screen, jacket_reason,
+                         method, mask_pixels, token_total, pair_count):
+            return make_trace(
+                sha,
+                image={
+                    "width": width,
+                    "height": height,
+                    "aspect_ratio": width / height,
+                },
+                screen_type=screen,
+                regions={
+                    "song_block_initial": box(0, 0, 0.5, 0.166667),
+                    "song_block": box(0.1, 0, 0.5, 0.166667),
+                    "center_crop": box(0, 0.2, 1, 0.8),
+                    "label_pair_count": pair_count,
+                    "perfect_labels": [box(0.4, 0.4, 0.5, 0.43)],
+                    "miss_labels": [box(0.4, 0.6, 0.5, 0.63)],
+                },
+                jacket={
+                    "selected": None,
+                    "reason": jacket_reason,
+                    "candidates": [
+                        {"title": "Song A", "distance": 20,
+                         "margin_to_second": 3},
+                        {"title": "Song B", "distance": 23},
+                    ],
+                    "crop": {
+                        "search_box": box(0, 0, 0.19, 0.2),
+                        "frame_bbox": None,
+                        "bbox": None,
+                        "method": method,
+                        "mask_pixels": mask_pixels,
+                        "failure_reason": (
+                            jacket_reason
+                            if jacket_reason == "frame_mask_too_small"
+                            else None),
+                    },
+                    "truncated": False,
+                },
+                title={
+                    "ocr_selected": None,
+                    "ocr_reason": "no_ocr_text",
+                    "candidates": [],
+                    "ocr_tokens": [{"text": "private-token-text"}],
+                    "ocr_token_total": token_total,
+                    "truncated": False,
+                },
+                difficulty={
+                    "label_candidates": [],
+                    "label_difficulty": None,
+                    "is_multi": screen == "multi",
+                    "players": [],
+                },
+            )
+
+        records = [
+            {"trace": layout_trace(
+                "a", width=1080, height=2400, screen="multi",
+                jacket_reason="frame_mask_too_small", method=None,
+                mask_pixels=0, token_total=0, pair_count=5),
+             "label": make_label(), "line": 1},
+            {"trace": layout_trace(
+                "b", width=1080, height=1920, screen="single",
+                jacket_reason="frame_mask_too_small", method=None,
+                mask_pixels=12, token_total=1, pair_count=0),
+             "label": make_label(), "line": 2},
+            {"trace": layout_trace(
+                "c", width=2388, height=1668, screen="multi",
+                jacket_reason="distance_over_threshold",
+                method="dim_frame_projection", mask_pixels=500,
+                token_total=4, pair_count=5),
+             "label": make_label(), "line": 3},
+            {"trace": layout_trace(
+                "d", width=1080, height=2400, screen="multi",
+                jacket_reason="frame_mask_too_small", method=None,
+                mask_pixels=0, token_total=0, pair_count=5),
+             "label": make_label(), "line": 4},
+        ]
+        result = self.analyze(records, [
+            manifest_record(
+                "a", "dev", aspect_bucket="portrait",
+                screen_type="multi"),
+            manifest_record(
+                "b", "validation", aspect_bucket="portrait",
+                screen_type="single"),
+            manifest_record(
+                "c", "validation", aspect_bucket="landscape",
+                screen_type="multi"),
+            manifest_record(
+                "d", "test", aspect_bucket="portrait",
+                screen_type="multi"),
+        ])
+
+        layout = result["layout_diagnostics"]
+        self.assertEqual(layout["test_records_excluded"], 1)
+        combined = layout["by_scope"]["dev_validation"]
+        self.assertEqual(combined["records"], 3)
+        cross = combined["cross_tabs"]
+        self.assertEqual(
+            cross["aspect_x_screen"]["portrait"]["multi"]["records"], 1)
+        self.assertEqual(
+            cross["aspect_x_jacket_outcome"]["portrait"]
+            ["frame_mask_too_small"], 2)
+        self.assertEqual(
+            cross["screen_x_jacket_method"]["multi"]
+            ["dim_frame_projection"], 1)
+        self.assertEqual(
+            cross["aspect_x_title_ocr_reason"]["portrait"]
+            ["no_ocr_text"], 2)
+
+        groups = combined["groups"]
+        self.assertEqual(groups["portrait"]["records"], 2)
+        self.assertEqual(groups["multi"]["records"], 2)
+        self.assertEqual(groups["portrait_multi"]["records"], 1)
+        self.assertEqual(groups["neither"]["records"], 0)
+        portrait = groups["portrait"]
+        self.assertEqual(portrait["image"]["width"]["median"], 1080)
+        self.assertEqual(portrait["jacket"]["mask_pixels"]["max"], 12)
+        self.assertEqual(portrait["jacket"]["best_distance"]["median"], 20)
+        self.assertEqual(portrait["jacket"]["margin"]["median"], 3)
+        self.assertEqual(
+            portrait["boxes"]["jacket_frame_bbox"]["absent"], 2)
+        self.assertEqual(
+            portrait["boxes"]["song_block"]["x0"]["median"], 0.1)
+        self.assertEqual(
+            portrait["song_block"]["ocr_token_total"]["median"], 0.5)
+        self.assertEqual(
+            portrait["labels"]["label_pair_count"]["max"], 5)
+        self.assertEqual(
+            portrait["labels"]["perfect_label_boxes"]["present"], 2)
+
+        rendered = trace_analyze.render_text(result)
+        encoded = json.dumps(result, ensure_ascii=False)
+        self.assertIn("[portrait/multi交差表・領域診断（dev+validation）]",
+                      rendered)
+        self.assertIn("testはholdoutのため詳細診断から除外", rendered)
+        self.assertNotIn("private-token-text", rendered)
+        self.assertNotIn("private-token-text", encoded)
+        self.assertIn("layout_diagnostics", result)
+
+
     def test_bad_manifest_is_explicit_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
