@@ -1351,6 +1351,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <h1>教師データ入力</h1>
+  <div id="headerRanking" style="display:none;font-size:12px;color:var(--muted)"></div>
   <div id="progress">読み込み中…</div>
   <div id="progressBarWrap"><div id="progressBar"></div></div>
   <div id="whoami" style="font-size:12px;color:var(--muted)"></div>
@@ -1601,6 +1602,11 @@ async function loadRanking() {
     const rows = (data.ranking || []).slice(0, 20).map((r, i) =>
       `<div>${i + 1}. ${r.username || r.user_id} — ${r.images}件</div>`).join('');
     document.getElementById('ranking').innerHTML = rows || '（まだなし）';
+    const top = (data.ranking || []).slice(0, 3)
+      .map((r, i) => `${i + 1}. ${r.username || r.user_id} ${r.images}件`)
+      .join(' / ');
+    document.getElementById('headerRanking').textContent =
+      top ? '🏆 ' + top : '';
   } catch (e) { /* ランキングは補助表示 */ }
 }
 async function loadNotResult() {
@@ -2078,6 +2084,9 @@ async function init() {
     document.getElementById('unlabel').style.display = 'none';
     document.getElementById('discard').style.display = 'none';
     document.getElementById('pendingTitle').textContent = '優先キュー';
+    // 鯖民はリストから選ばせず、開いたらすぐ先頭の画像と入力欄を出す
+    document.getElementById('list').style.display = 'none';
+    document.getElementById('headerRanking').style.display = '';
   }
   const data = await refresh({ light: true });
   // 曲名候補・ランキング・申告・対象外・精度は初回描画の後で読み込む
