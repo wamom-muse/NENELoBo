@@ -14,6 +14,10 @@ labeling-app の教師データ（images / discarded と各サイドカー）を
 分割:
 - 完全重複（SHA-256）と知覚ハッシュの近重複を同じグループにし、
   グループ単位で dev / validation / test のどれか1つに割り当てる。
+- 近重複は推移的な鎖状結合を避けるため、候補グループの既存メンバー
+  全員と閾値以下（完全連結）で、アスペクト比・人数・ラベル署名も
+  矛盾しない場合だけ結合する。リザルト画面は静的UIが大半を占める
+  ため、既定閾値は512bit中6bitと保守的にする。
 - 割当はグループIDと層（時期・アスペクト比・画面種別・取得元）の
   ハッシュ値による決定的な分位点方式（60% / 20% / 20%）。
   新規画像が増えても既存グループの割当は原則として変わらず、
@@ -31,9 +35,14 @@ from pathlib import Path
 import label_format
 from evaluation import COUNT_KEYS, IMAGE_EXTS, evaluate_pairs
 
-DATASET_VERSION = "phase0-2026-12-23.1"
+DATASET_VERSION = "phase0-2026-12-23.2"
 DEFAULT_RECENT_DAYS = 180
-DEFAULT_NEAR_DUPLICATE_THRESHOLD = 24  # 512bit 知覚ハッシュのハミング距離
+DEFAULT_NEAR_DUPLICATE_THRESHOLD = 6  # 512bit 知覚ハッシュのハミング距離
+# 同一画像の再圧縮・リサイズ・軽いノイズは合成検証で距離0〜1程度に
+# 収まった。一方、静的UIが大半のリザルト画面では別プレイでも距離が
+# 小さくなりやすいため、24bitのような緩い閾値は使わない。
+NEAR_DUPLICATE_ASPECT_TOLERANCE = 0.03
+NEAR_DUPLICATE_MAX_UNIQUE_SHA = 25
 SPLITS = ("dev", "validation", "test")
 
 _LONG_DIGITS_RE = re.compile(r"\d{8,}")
@@ -402,6 +411,11 @@ def _scan_directory(images_dir, prefix, supplied_source, total_notes_map,
             "perceptual_hash": info["perceptual_hash"],
             "group_id": None,
             "group_size": 1,
+            "group_unique_sha_count": 1,
+            "group_kind": "singleton",
+            "duplicate_kind": "singleton",
+            "group_label_conflict": False,
+            "group_label_signature_count": 0,
             "source_kind": source_kind,
             "posted_at": format_datetime(posted_at),
             "width": info["width"],
@@ -464,92 +478,6 @@ def scan_records(data_dir, extra_image_dirs=(), total_notes_map=None,
     return records
 
 
-class _UnionFind:
-    def __init__(self, size):
-        self.parent = list(range(size))
-
-    def find(self, item):
-        while self.parent[item] != item:
-            self.parent[item] = self.parent[self.parent[item]]
-            item = self.parent[item]
-        return item
-
-    def union(self, left, right):
-        left_root, right_root = self.find(left), self.find(right)
-        if left_root != right_root:
-            self.parent[max(left_root, right_root)] = min(
-                left_root, right_root)
-
-
-def assign_groups(records, near_duplicate_threshold=
-                  DEFAULT_NEAR_DUPLICATE_THRESHOLD):
-    """完全重複と知覚ハッシュ近重複をグループ化する。"""
-    union_find = _UnionFind(len(records))
-    by_sha = defaultdict(list)
-    for index, record in enumerate(records):
-        by_sha[record["sha256"]].append(index)
-    for indexes in by_sha.values():
-        for index in indexes[1:]:
-            union_find.union(indexes[0], index)
-
-    # 512bit を 16bit x 32 ブロックに分ける。距離が閾値以下なら
-    # 少なくとも (32 - threshold) ブロックは完全一致するので、
-    # 全ペア比較を避けて候補だけを比べられる。
-    if near_duplicate_threshold >= 0:
-        buckets = defaultdict(list)
-        hashes = []
-        for index, record in enumerate(records):
-            value = record.get("perceptual_hash")
-            if not value:
-                hashes.append(None)
-                continue
-            number = int(value, 16)
-            hashes.append(number)
-            for block in range(32):
-                block_value = (number >> (block * 16)) & 0xFFFF
-                buckets[(block, block_value)].append(index)
-        compared = set()
-        candidate_pairs = []
-        if near_duplicate_threshold >= 32:
-            # ブロック一致による候補抽出が保証できない範囲では全ペアを見る。
-            hashed = [i for i, value in enumerate(hashes)
-                      if value is not None]
-            candidate_pairs = [
-                (hashed[pos], hashed[right])
-                for pos in range(len(hashed))
-                for right in range(pos + 1, len(hashed))
-            ]
-        else:
-            for indexes in buckets.values():
-                if len(indexes) < 2:
-                    continue
-                for pos, left in enumerate(indexes):
-                    for right in indexes[pos + 1:]:
-                        candidate_pairs.append((left, right))
-        for left, right in candidate_pairs:
-            pair = (min(left, right), max(left, right))
-            if pair in compared:
-                continue
-            compared.add(pair)
-            distance = (hashes[left] ^ hashes[right]).bit_count()
-            if distance <= near_duplicate_threshold:
-                union_find.union(left, right)
-
-    groups = defaultdict(list)
-    for index in range(len(records)):
-        groups[union_find.find(index)].append(index)
-    for indexes in groups.values():
-        # 最小 sha256 を代表にする。新規メンバーが増えても、
-        # それより小さいハッシュが来ない限り group_id は変わらない。
-        representative = min(records[i]["sha256"] for i in indexes)
-        group_id = f"group:{representative}"
-        for index in indexes:
-            records[index]["group_id"] = group_id
-            records[index]["group_size"] = len(indexes)
-    _mark_label_conflicts(records)
-    return records
-
-
 def _label_signature(label):
     if not isinstance(label, dict):
         return None
@@ -559,17 +487,244 @@ def _label_signature(label):
     }, ensure_ascii=False, sort_keys=True)
 
 
+def _compatible_sets(left, right):
+    """両方に値がある場合、 combined が1種類だけなら互換。"""
+    return not left or not right or len(left | right) <= 1
+
+
+class _LeaderBkTree:
+    """近重複候補のグループリーダーを引くための決定的なBK-tree。
+
+    全ペア比較を避けるための索引であり、最終判定は呼び出し側で
+    既存メンバー全員との完全連結チェックを行う。
+    """
+
+    def __init__(self):
+        self.root = None
+
+    def add(self, cluster_id, hash_value):
+        node = {
+            "cluster_id": cluster_id,
+            "hash": hash_value,
+            "children": {},
+        }
+        if self.root is None:
+            self.root = node
+            return
+        current = self.root
+        while True:
+            distance = (hash_value ^ current["hash"]).bit_count()
+            child = current["children"].get(distance)
+            if child is None:
+                current["children"][distance] = node
+                return
+            current = child
+
+    def query(self, hash_value, threshold):
+        if self.root is None:
+            return []
+        found = []
+        stack = [self.root]
+        while stack:
+            node = stack.pop()
+            distance = (hash_value ^ node["hash"]).bit_count()
+            if distance <= threshold:
+                found.append((distance, node["cluster_id"]))
+            low = distance - threshold
+            high = distance + threshold
+            for edge, child in node["children"].items():
+                if low <= edge <= high:
+                    stack.append(child)
+        return found
+
+
+def assign_groups(records, near_duplicate_threshold=
+                  DEFAULT_NEAR_DUPLICATE_THRESHOLD):
+    """完全重複と知覚ハッシュ近重複をグループ化する。
+
+    完全一致SHA-256は常に対象にする。近重複は、SHA単位へ潰した
+    ユニットをSHA順に処理し、既存グループのリーダー候補の中から、
+    次をすべて満たすグループへだけ入れる。
+
+    - 既存メンバー全員との知覚ハッシュ距離が閾値以下（完全連結）
+    - アスペクト比の相対差が3%以下
+    - ラベル署名、真値人数、ラベル由来の画面種別が矛盾しない
+    - グループ内のユニークSHA数が上限未満
+
+    これにより A-B、B-C は近いが A-C は遠い鎖状結合を防ぐ。
+    処理順はSHA順で決定的だが、リーダークラスタリングであるため
+    新規画像の追加で既存グループの境界が変わることはある。その場合は
+    dataset_version の変更と合わせて扱う。閾値 -1 では近重複を
+    無効化し、完全一致だけをグループ化する。
+    """
+    by_sha = defaultdict(list)
+    for index, record in enumerate(records):
+        by_sha[record["sha256"]].append(index)
+
+    units = []
+    for sha256 in sorted(by_sha):
+        indexes = by_sha[sha256]
+        unit_records = [records[i] for i in indexes]
+        hash_text = next(
+            (r.get("perceptual_hash") for r in unit_records
+             if r.get("perceptual_hash")), None)
+        try:
+            hash_value = int(hash_text, 16) if hash_text else None
+        except ValueError:
+            hash_value = None
+        aspect_ratios = [
+            r["aspect_ratio"] for r in unit_records
+            if isinstance(r.get("aspect_ratio"), (int, float))
+            and r["aspect_ratio"] > 0
+        ]
+        label_signatures = {
+            _label_signature(r.get("_label"))
+            for r in unit_records
+            if r.get("label_status") == "labeled"
+        }
+        label_signatures.discard(None)
+        player_counts = {
+            r["player_count_truth"] for r in unit_records
+            if r.get("label_status") == "labeled"
+            and isinstance(r.get("player_count_truth"), int)
+        }
+        screen_types = {
+            r["screen_type"] for r in unit_records
+            if r.get("label_status") == "labeled"
+            and r.get("screen_type") not in (None, "unknown")
+        }
+        units.append({
+            "sha256": sha256,
+            "indexes": indexes,
+            "hash": hash_value,
+            "aspect_ratio": aspect_ratios[0] if aspect_ratios else None,
+            "label_signatures": label_signatures,
+            "player_counts": player_counts,
+            "screen_types": screen_types,
+        })
+
+    clusters = []
+    leader_index = _LeaderBkTree()
+
+    def new_cluster(unit):
+        cluster = {
+            "units": [unit],
+            "leader_sha256": unit["sha256"],
+            "leader_hash": unit["hash"],
+            "label_signatures": set(unit["label_signatures"]),
+            "player_counts": set(unit["player_counts"]),
+            "screen_types": set(unit["screen_types"]),
+        }
+        clusters.append(cluster)
+        if (near_duplicate_threshold >= 0
+                and unit["hash"] is not None
+                and unit["aspect_ratio"] is not None):
+            leader_index.add(len(clusters) - 1, unit["hash"])
+        return cluster
+
+    def can_join(cluster, unit):
+        if len(cluster["units"]) >= NEAR_DUPLICATE_MAX_UNIQUE_SHA:
+            return False
+        if not _compatible_sets(
+                cluster["label_signatures"], unit["label_signatures"]):
+            return False
+        if not _compatible_sets(
+                cluster["player_counts"], unit["player_counts"]):
+            return False
+        if not _compatible_sets(
+                cluster["screen_types"], unit["screen_types"]):
+            return False
+        for member in cluster["units"]:
+            if member["hash"] is None or unit["hash"] is None:
+                return False
+            if (member["hash"] ^ unit["hash"]).bit_count() \
+                    > near_duplicate_threshold:
+                return False
+            member_aspect = member["aspect_ratio"]
+            unit_aspect = unit["aspect_ratio"]
+            if member_aspect is None or unit_aspect is None:
+                return False
+            relative = abs(member_aspect - unit_aspect) / max(
+                member_aspect, unit_aspect)
+            if relative > NEAR_DUPLICATE_ASPECT_TOLERANCE:
+                return False
+        return True
+
+    for unit in units:
+        joined = None
+        if (near_duplicate_threshold >= 0
+                and unit["hash"] is not None
+                and unit["aspect_ratio"] is not None):
+            candidates = leader_index.query(
+                unit["hash"], near_duplicate_threshold)
+            candidates.sort(key=lambda item: (
+                item[0], clusters[item[1]]["leader_sha256"]))
+            for _distance, cluster_id in candidates:
+                cluster = clusters[cluster_id]
+                if can_join(cluster, unit):
+                    joined = cluster
+                    break
+        if joined is None:
+            new_cluster(unit)
+        else:
+            joined["units"].append(unit)
+            joined["label_signatures"].update(unit["label_signatures"])
+            joined["player_counts"].update(unit["player_counts"])
+            joined["screen_types"].update(unit["screen_types"])
+
+    for cluster in clusters:
+        indexes = [
+            index for unit in cluster["units"] for index in unit["indexes"]]
+        unique_sha_count = len(cluster["units"])
+        exact_duplicate = any(
+            len(unit["indexes"]) > 1 for unit in cluster["units"])
+        near_duplicate = unique_sha_count > 1
+        if exact_duplicate and near_duplicate:
+            group_kind = "exact_and_near_duplicate"
+        elif exact_duplicate:
+            group_kind = "exact_duplicate"
+        elif near_duplicate:
+            group_kind = "near_duplicate"
+        else:
+            group_kind = "singleton"
+        representative = min(records[i]["sha256"] for i in indexes)
+        group_id = f"group:{representative}"
+        for unit in cluster["units"]:
+            exact = len(unit["indexes"]) > 1
+            if exact and near_duplicate:
+                duplicate_kind = "exact_and_near_duplicate"
+            elif exact:
+                duplicate_kind = "exact_duplicate"
+            elif near_duplicate:
+                duplicate_kind = "near_duplicate"
+            else:
+                duplicate_kind = "singleton"
+            for index in unit["indexes"]:
+                records[index]["group_id"] = group_id
+                records[index]["group_size"] = len(indexes)
+                records[index]["group_unique_sha_count"] = unique_sha_count
+                records[index]["group_kind"] = group_kind
+                records[index]["duplicate_kind"] = duplicate_kind
+    _mark_label_conflicts(records)
+    return records
+
+
 def _mark_label_conflicts(records):
     by_group = defaultdict(list)
     for record in records:
-        if record["label_status"] == "labeled":
-            by_group[record["group_id"]].append(record)
+        by_group[record["group_id"]].append(record)
     for group_records in by_group.values():
         signatures = {
-            _label_signature(r["_label"]) for r in group_records}
-        if len(signatures) > 1:
-            for record in group_records:
-                record["_label_conflict"] = True
+            _label_signature(r.get("_label"))
+            for r in group_records
+            if r.get("label_status") == "labeled"
+        }
+        signatures.discard(None)
+        conflict = len(signatures) > 1
+        for record in group_records:
+            record["_label_conflict"] = conflict
+            record["group_label_conflict"] = conflict
+            record["group_label_signature_count"] = len(signatures)
 
 
 def _majority(values):
@@ -774,8 +929,143 @@ def _grouped_summaries(records, key_name):
     }
 
 
+
+def _group_size_bucket(size):
+    if size <= 1:
+        return "1"
+    if size == 2:
+        return "2"
+    if size <= 5:
+        return "3-5"
+    if size <= 10:
+        return "6-10"
+    if size <= 50:
+        return "11-50"
+    return "51+"
+
+
+def grouping_diagnostics(records):
+    """グループ化と代表選択で何件落ちたかを見えるようにする診断。"""
+    groups = defaultdict(list)
+    for record in records:
+        groups[record["group_id"]].append(record)
+    sha_counts = Counter(r["sha256"] for r in records)
+
+    classification_groups = Counter()
+    classification_images = Counter()
+    size_distribution_groups = Counter()
+    size_distribution_images = Counter()
+    exact_groups = near_groups = mixed_groups = 0
+    exact_images = near_images = mixed_images = 0
+    for group_records in groups.values():
+        unique_sha = len({r["sha256"] for r in group_records})
+        exact = any(sha_counts[r["sha256"]] > 1 for r in group_records)
+        near = unique_sha > 1
+        if exact and near:
+            kind = "exact_and_near_duplicate"
+            exact_groups += 1
+            near_groups += 1
+            mixed_groups += 1
+            exact_images += len(group_records)
+            near_images += len(group_records)
+            mixed_images += len(group_records)
+        elif exact:
+            kind = "exact_duplicate"
+            exact_groups += 1
+            exact_images += len(group_records)
+        elif near:
+            kind = "near_duplicate"
+            near_groups += 1
+            near_images += len(group_records)
+        else:
+            kind = "singleton"
+        classification_groups[kind] += 1
+        classification_images[kind] += len(group_records)
+        bucket = _group_size_bucket(len(group_records))
+        size_distribution_groups[bucket] += 1
+        size_distribution_images[bucket] += len(group_records)
+
+    def quality_diagnostics(qualities):
+        quality_records = [
+            r for r in records
+            if (r["label_quality"] or "unlabeled") in qualities]
+        eligible = [
+            r for r in quality_records
+            if r["label_status"] == "labeled"
+            and r["label_quality"] in ("A", "B", "C")
+            and not r["exclusion_reason"]]
+        representatives = [
+            r for r in eligible if r["evaluation_representative"]]
+        return {
+            "records": len(quality_records),
+            "unique_sha": len({r["sha256"] for r in quality_records}),
+            "groups": len({r["group_id"] for r in quality_records}),
+            "eligible_records": len(eligible),
+            "representatives": len(representatives),
+            "representative_dropped": len(eligible) - len(representatives),
+            "primary_representatives": sum(
+                1 for r in representatives if r["primary_evaluation"]),
+        }
+
+    quality = {
+        key: quality_diagnostics({key})
+        for key in ("A", "B", "C", "X", "unlabeled")
+    }
+    quality["A_B"] = quality_diagnostics({"A", "B"})
+    quality["A_B_C"] = quality_diagnostics({"A", "B", "C"})
+
+    conflict_groups = [
+        group_records for group_records in groups.values()
+        if group_records[0].get("group_label_conflict")]
+    return {
+        "unique_sha": len(sha_counts),
+        "groups": len(groups),
+        "singleton_groups": classification_groups["singleton"],
+        "singleton_images": classification_images["singleton"],
+        "exact_duplicate_groups": exact_groups,
+        "exact_duplicate_images": exact_images,
+        "exact_duplicate_unique_sha": sum(
+            1 for count in sha_counts.values() if count > 1),
+        "near_duplicate_groups": near_groups,
+        "near_duplicate_images": near_images,
+        "near_duplicate_unique_sha": len({
+            r["sha256"] for r in records
+            if r.get("group_unique_sha_count", 1) > 1}),
+        "mixed_duplicate_groups": mixed_groups,
+        "mixed_duplicate_images": mixed_images,
+        "group_classification_groups": dict(sorted(
+            classification_groups.items())),
+        "group_classification_images": dict(sorted(
+            classification_images.items())),
+        "max_group_size": max(
+            (len(group_records) for group_records in groups.values()),
+            default=0),
+        "max_group_unique_sha": max(
+            (len({r["sha256"] for r in group_records})
+             for group_records in groups.values()), default=0),
+        "group_size_distribution_groups": dict(sorted(
+            size_distribution_groups.items())),
+        "group_size_distribution_images": dict(sorted(
+            size_distribution_images.items())),
+        "label_quality_diagnostics": quality,
+        "label_conflict_groups": len(conflict_groups),
+        "label_conflict_images": sum(
+            len(group_records) for group_records in conflict_groups),
+        "label_conflict_eligible_ab_records": sum(
+            1 for group_records in conflict_groups
+            for r in group_records
+            if r["label_status"] == "labeled"
+            and r["label_quality"] in ("A", "B")
+            and not r["exclusion_reason"]),
+        "max_group_label_signatures": max(
+            (r.get("group_label_signature_count", 0) for r in records),
+            default=0),
+    }
+
 def build_manifest(records, dataset_version=DATASET_VERSION,
-                   generated_at=None):
+                   generated_at=None,
+                   near_duplicate_threshold=
+                   DEFAULT_NEAR_DUPLICATE_THRESHOLD):
     public_records = []
     for record in sorted(records, key=lambda r: (
             r["image_id"], r["relative_path"])):
@@ -788,6 +1078,12 @@ def build_manifest(records, dataset_version=DATASET_VERSION,
         "generated_at": generated_at,
         "record_count": len(public_records),
         "group_count": len({r["group_id"] for r in records}),
+        "unique_sha_count": len({r["sha256"] for r in records}),
+        "near_duplicate_threshold": near_duplicate_threshold,
+        "grouping_method": (
+            "exact_sha_only" if near_duplicate_threshold < 0 else
+            "complete_linkage_leader_clustering"),
+        "grouping_diagnostics": grouping_diagnostics(records),
         "split_counts": dict(sorted(Counter(
             r["split"] for r in records).items())),
         "label_quality_counts": dict(sorted(Counter(
@@ -797,32 +1093,41 @@ def build_manifest(records, dataset_version=DATASET_VERSION,
 
 
 def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
-                 reference_date=None, generated_at=None):
+                 reference_date=None, generated_at=None,
+                 near_duplicate_threshold=
+                 DEFAULT_NEAR_DUPLICATE_THRESHOLD):
     representatives = [
         r for r in records if r["evaluation_representative"]]
     primary = [r for r in representatives if r["primary_evaluation"]]
     confirmed = [r for r in representatives
                  if r["label_quality"] == "C"]
+    human_confirmed = representatives
 
     if reference_date is None:
-        posted = [r["_posted_at_dt"] for r in primary
+        posted = [r["_posted_at_dt"] for r in human_confirmed
                   if r["_posted_at_dt"] is not None]
         reference = max(posted) if posted else None
     else:
         reference = parse_datetime(reference_date)
-    if reference is not None:
+
+    def split_recent(target_records):
+        if reference is None:
+            return [], list(target_records)
         recent_start = reference - timedelta(days=recent_days)
         recent = [
-            r for r in primary
+            r for r in target_records
             if r["_posted_at_dt"] is not None
             and recent_start <= r["_posted_at_dt"] <= reference
         ]
-    else:
-        recent = []
-    recent_ids = {id(r) for r in recent}
-    older_or_unknown = [r for r in primary if id(r) not in recent_ids]
+        recent_ids = {id(r) for r in recent}
+        older = [r for r in target_records if id(r) not in recent_ids]
+        return recent, older
+
+    recent, older_or_unknown = split_recent(primary)
+    human_recent, human_older_or_unknown = split_recent(human_confirmed)
 
     overall_summary = summarize_records(primary)
+    human_overall_summary = summarize_records(human_confirmed)
     dimensions = {
         "split": _grouped_summaries(primary, "split"),
         "era": _grouped_summaries(primary, "era_bucket"),
@@ -843,9 +1148,13 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
             r for r in representatives if r["label_quality"] == quality]
         quality_summaries[quality] = _public_summary(
             summarize_records(quality_records))
+    quality_summaries["A_B"] = _public_summary(overall_summary)
+    quality_summaries["A_B_C"] = _public_summary(human_overall_summary)
 
+    diagnostics = grouping_diagnostics(records)
     inventory = {
         "scanned_images": len(records),
+        "unique_sha": diagnostics["unique_sha"],
         "groups": manifest["group_count"],
         "duplicate_groups": len({
             r["group_id"] for r in records if r["group_size"] > 1}),
@@ -859,6 +1168,7 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
         "split_all_records": manifest["split_counts"],
         "evaluation_representatives": len(representatives),
         "primary_evaluation_images": len(primary),
+        "human_confirmed_representatives": len(human_confirmed),
         "prediction_confirmed_representatives": len(confirmed),
         "duplicate_eligible_records_excluded": sum(
             1 for r in records
@@ -867,6 +1177,7 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
             and not r["exclusion_reason"]
             and not r["evaluation_representative"]),
     }
+    inventory.update(diagnostics)
 
     checks = []
 
@@ -885,15 +1196,37 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
           sum(inventory["label_quality_records"].values()))
     check("split_all_records_total", len(records),
           sum(inventory["split_all_records"].values()))
+    check("group_classification_groups_total", inventory["groups"],
+          sum(inventory["group_classification_groups"].values()))
+    check("group_classification_images_total", len(records),
+          sum(inventory["group_classification_images"].values()))
+    check("group_size_distribution_groups_total", inventory["groups"],
+          sum(inventory["group_size_distribution_groups"].values()))
+    check("group_size_distribution_images_total", len(records),
+          sum(inventory["group_size_distribution_images"].values()))
     check("representative_quality_total", len(representatives),
           sum(quality_summaries[q]["images"] for q in ("A", "B", "C")))
     check("primary_plus_confirmed", len(representatives),
           len(primary) + len(confirmed))
+    check("human_confirmed_total", len(human_confirmed),
+          quality_summaries["A_B_C"]["images"])
+    for quality in ("A", "B", "C", "A_B", "A_B_C"):
+        diag = inventory["label_quality_diagnostics"][quality]
+        check(f"{quality}_eligible_representative_total",
+              diag["eligible_records"],
+              diag["representatives"] + diag["representative_dropped"])
     check("recent_plus_older_or_unknown", len(primary),
           len(recent) + len(older_or_unknown))
+    check("human_confirmed_recent_plus_older_or_unknown",
+          len(human_confirmed),
+          len(human_recent) + len(human_older_or_unknown))
     check("overall_evaluated_plus_without_prediction", len(primary),
           overall_summary["evaluated"]
           + overall_summary["without_prediction"])
+    check("human_confirmed_evaluated_plus_without_prediction",
+          len(human_confirmed),
+          human_overall_summary["evaluated"]
+          + human_overall_summary["without_prediction"])
     for dimension, summaries in dimensions.items():
         check(f"{dimension}_slice_total", len(primary),
               sum(s["images"] for s in summaries.values()))
@@ -904,19 +1237,45 @@ def build_report(records, manifest, recent_days=DEFAULT_RECENT_DAYS,
         "parameters": {
             "recent_days": recent_days,
             "reference_date": format_datetime(reference),
+            "near_duplicate_threshold": near_duplicate_threshold,
+            "grouping_method": (
+                "exact_sha_only" if near_duplicate_threshold < 0 else
+                "complete_linkage_leader_clustering"),
             "primary_label_qualities": ["A", "B"],
+            "primary_definition": (
+                "A/B hand-entered or corrected labels; biased toward "
+                "cases that needed correction and not a population "
+                "accuracy estimate"),
             "prediction_confirmed_quality": "C (separate)",
+            "human_confirmed_label_qualities": ["A", "B", "C"],
+            "human_confirmed_definition": (
+                "A/B/C human-confirmed labels; C can anchor to the "
+                "saved prediction and the labeling queue is "
+                "failure-prioritized, so this is not a population "
+                "accuracy estimate"),
         },
         "inventory": inventory,
         "headline": {
-            "overall_archive": _public_summary(overall_summary),
-            "recent": _public_summary(summarize_records(recent)),
-            "older_or_unknown": _public_summary(
-                summarize_records(older_or_unknown)),
+            "primary_ab": {
+                "overall_archive": _public_summary(overall_summary),
+                "recent": _public_summary(summarize_records(recent)),
+                "older_or_unknown": _public_summary(
+                    summarize_records(older_or_unknown)),
+            },
+            "human_confirmed_abc": {
+                "overall_archive": _public_summary(
+                    human_overall_summary),
+                "recent": _public_summary(
+                    summarize_records(human_recent)),
+                "older_or_unknown": _public_summary(
+                    summarize_records(human_older_or_unknown)),
+            },
         },
         "label_quality": quality_summaries,
         "slices": dimensions,
         "failure_tags": overall_summary["failure_tags"],
+        "human_confirmed_failure_tags": (
+            human_overall_summary["failure_tags"]),
         "failures": overall_summary["_failures"],
         "reconciliation": checks,
     }
@@ -953,6 +1312,7 @@ _SUMMARY_HEADER = (
 def render_markdown(report):
     params = report["parameters"]
     inventory = report["inventory"]
+    quality_diag = inventory["label_quality_diagnostics"]
     lines = [
         "# NENELoBo 認識チューニング Phase 0 ベースライン",
         "",
@@ -960,40 +1320,106 @@ def render_markdown(report):
         f"- 生成日時: {report['generated_at'] or '（決定的出力のため省略）'}",
         f"- 直近期間: {params['recent_days']}日"
         f"（基準日時: {params['reference_date'] or '不明'}）",
-        "- 主評価: ラベル品質 A/B の重複グループ代表。"
-        "C（予測確定）は別集計、X（対象外）は評価しない。",
+        f"- 近重複閾値: {params['near_duplicate_threshold']}"
+        f"（方式: `{params['grouping_method']}`）",
+        "- 主評価（A/B）: 手入力・修正ラベルの重複グループ代表。"
+        "修正が必要だった難ケースへ偏るため、全画像に対する"
+        "母集団精度ではない。",
+        "- 人間確認済み全体（A/B/C）: A/BにC（予測確定）を加えた代表。"
+        "Cは保存済み予測へのアンカリングがあり、キューも失敗優先"
+        "のため、こちらも母集団精度ではない。",
+        "- X（対象外）は評価しない。",
         "",
-        "## 件数",
+        "## 件数・グループ化診断",
         "",
         f"- 走査画像: {inventory['scanned_images']}件 / "
+        f"ユニークSHA: {inventory['unique_sha']}件 / "
         f"グループ: {inventory['groups']}件",
-        f"- 重複グループ: {inventory['duplicate_groups']}件"
-        f"（画像 {inventory['duplicate_group_images']}件）",
-        f"- 主評価対象: {inventory['primary_evaluation_images']}件",
-        "- 予測確定（C）の代表: "
-        f"{inventory['prediction_confirmed_representatives']}件",
-        "- 重複のため評価代表から外した適格レコード: "
-        f"{inventory['duplicate_eligible_records_excluded']}件",
+        f"- 最大グループ: {inventory['max_group_size']}件"
+        f"（ユニークSHA最大 {inventory['max_group_unique_sha']}件）",
+        "- グループサイズ分布（グループ数）: "
+        f"{json.dumps(inventory['group_size_distribution_groups'], ensure_ascii=False, sort_keys=True)}",
+        "- グループサイズ分布（画像数）: "
+        f"{json.dumps(inventory['group_size_distribution_images'], ensure_ascii=False, sort_keys=True)}",
+        f"- 完全重複: {inventory['exact_duplicate_groups']}グループ / "
+        f"{inventory['exact_duplicate_images']}画像"
+        f"（重複SHA {inventory['exact_duplicate_unique_sha']}件）",
+        f"- 近重複: {inventory['near_duplicate_groups']}グループ / "
+        f"{inventory['near_duplicate_images']}画像"
+        f"（ユニークSHA {inventory['near_duplicate_unique_sha']}件）",
+        f"- 完全＋近重複の混合: {inventory['mixed_duplicate_groups']}グループ / "
+        f"{inventory['mixed_duplicate_images']}画像",
+        f"- ラベル署名が競合するグループ: "
+        f"{inventory['label_conflict_groups']}件"
+        f"（画像 {inventory['label_conflict_images']}件、"
+        f"適格A/Bレコード {inventory['label_conflict_eligible_ab_records']}件）",
+        f"- 評価代表: {inventory['evaluation_representatives']}件 / "
+        f"主評価（A/B）: {inventory['primary_evaluation_images']}件 / "
+        f"予測確定（C）代表: "
+        f"{inventory['prediction_confirmed_representatives']}件 / "
+        f"人間確認済み全体（A/B/C）: "
+        f"{inventory['human_confirmed_representatives']}件",
+        "- 代表化で落ちた適格レコード: "
+        f"A/B {quality_diag['A_B']['representative_dropped']}件 / "
+        f"C {quality_diag['C']['representative_dropped']}件 / "
+        f"A/B/C {quality_diag['A_B_C']['representative_dropped']}件",
+        "",
+        "| 品質 | レコード | ユニークSHA | グループ | 適格 | 代表 | 代表化で除外 |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for quality in ("A", "B", "C", "X", "unlabeled", "A_B", "A_B_C"):
+        diag = quality_diag[quality]
+        label = {
+            "A_B": "A/B（手入力・修正）",
+            "A_B_C": "A/B/C（人間確認済み全体）",
+        }.get(quality, quality)
+        lines.append(
+            f"| {label} | {diag['records']} | {diag['unique_sha']} | "
+            f"{diag['groups']} | {diag['eligible_records']} | "
+            f"{diag['representatives']} | "
+            f"{diag['representative_dropped']} |")
+    lines.extend([
+        "",
         f"- ラベル状態: {json.dumps(inventory['label_status'], ensure_ascii=False, sort_keys=True)}",
-        f"- ラベル品質（全レコード）: {json.dumps(inventory['label_quality_records'], ensure_ascii=False, sort_keys=True)}",
         f"- 対象外理由: {json.dumps(inventory['exclusion_reason'], ensure_ascii=False, sort_keys=True)}",
         f"- 分割（全レコード）: {json.dumps(inventory['split_all_records'], ensure_ascii=False, sort_keys=True)}",
         "",
-        "## 全体・アーカイブ／直近",
+        "## 主評価（A/B、手入力・修正）",
         "",
         _SUMMARY_HEADER,
-        _summary_row("全体・アーカイブ", report["headline"]["overall_archive"]),
-        _summary_row("直近", report["headline"]["recent"]),
-        _summary_row("それ以前・日時不明",
-                     report["headline"]["older_or_unknown"]),
+        _summary_row(
+            "全体・アーカイブ",
+            report["headline"]["primary_ab"]["overall_archive"]),
+        _summary_row(
+            "直近", report["headline"]["primary_ab"]["recent"]),
+        _summary_row(
+            "それ以前・日時不明",
+            report["headline"]["primary_ab"]["older_or_unknown"]),
+        "",
+        "## 人間確認済み全体（A/B/C）",
+        "",
+        _SUMMARY_HEADER,
+        _summary_row(
+            "全体・アーカイブ",
+            report["headline"]["human_confirmed_abc"]["overall_archive"]),
+        _summary_row(
+            "直近", report["headline"]["human_confirmed_abc"]["recent"]),
+        _summary_row(
+            "それ以前・日時不明",
+            report["headline"]["human_confirmed_abc"]
+            ["older_or_unknown"]),
         "",
         "## ラベル品質別（重複グループ代表）",
         "",
         _SUMMARY_HEADER,
-    ]
-    for quality in ("A", "B", "C"):
+    ])
+    for quality, label in (
+            ("A", "A"), ("B", "B（手入力・修正）"),
+            ("C", "C（予測確定）"),
+            ("A_B", "A/B（手入力・修正）"),
+            ("A_B_C", "A/B/C（人間確認済み全体）")):
         lines.append(_summary_row(
-            quality, report["label_quality"][quality]))
+            label, report["label_quality"][quality]))
 
     dimension_titles = {
         "split": "分割別",
@@ -1006,7 +1432,7 @@ def render_markdown(report):
         "master_title": "マスターデータ有無別",
     }
     for dimension, title in dimension_titles.items():
-        lines.extend(["", f"## {title}（主評価）", "", _SUMMARY_HEADER])
+        lines.extend(["", f"## {title}（主評価A/B）", "", _SUMMARY_HEADER])
         summaries = report["slices"][dimension]
         if summaries:
             for key in sorted(summaries):
@@ -1015,7 +1441,7 @@ def render_markdown(report):
             lines.append("| （対象なし） | 0 | 0 | 0/0 (n/a) | 0/0/0 | "
                          "0/0/0 | 0/0 (n/a) | 0 |")
 
-    lines.extend(["", "## 失敗分類（主評価、複数タグ可）", ""])
+    lines.extend(["", "## 失敗分類（主評価A/B、複数タグ可）", ""])
     if report["failure_tags"]:
         lines.extend(["| タグ | 件数 |", "|---|---:|"])
         for tag, count in sorted(report["failure_tags"].items()):
@@ -1041,6 +1467,12 @@ def render_markdown(report):
         "",
         "- 保存済み予測との突き合わせであり、現在の認識コードでの"
         "リプレイ結果ではない。",
+        "- A/Bは修正が必要だったケースへ偏り、Cは保存済み予測への"
+        "アンカリングがあり得る。A/B、C、A/B/Cのどれも全画像に"
+        "対する母集団精度ではない。",
+        "- 近重複は完全連結のリーダークラスタリングで、処理順は"
+        "SHA順に固定している。新規画像追加で境界が変わる場合は"
+        "dataset_versionを上げて比較する。",
         "- 段階別トレースが必要な失敗分類（ジャケット誤判定、"
         "切り抜きずれ等）は Phase 1 以降で扱う。",
         "- 分割はグループ単位の決定的な近似層別であり、小さい層では"
@@ -1065,10 +1497,13 @@ def build_outputs(data_dir, extra_image_dirs=(), total_notes_map=None,
     assign_splits(records, dataset_version)
     _mark_master_mismatch(records, total_notes_map)
     select_evaluation_representatives(records)
-    manifest = build_manifest(records, dataset_version, generated_at)
+    manifest = build_manifest(
+        records, dataset_version, generated_at,
+        near_duplicate_threshold=near_duplicate_threshold)
     report = build_report(
         records, manifest, recent_days=recent_days,
-        reference_date=reference_date, generated_at=generated_at)
+        reference_date=reference_date, generated_at=generated_at,
+        near_duplicate_threshold=near_duplicate_threshold)
     return manifest, report
 
 

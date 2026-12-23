@@ -90,14 +90,15 @@ def main(argv=None):
     parser.add_argument(
         "--near-duplicate-threshold", type=int,
         default=tuning_dataset.DEFAULT_NEAR_DUPLICATE_THRESHOLD,
-        help="512bit知覚ハッシュの近重複しきい値（既定: 24）")
+        help="512bit知覚ハッシュの近重複しきい値（既定: 6、-1で無効化）")
     args = parser.parse_args(argv)
 
     if args.recent_days < 0:
         parser.error("--recent-days は0以上で指定してください")
-    if not (0 <= args.near_duplicate_threshold <= 512):
+    if not (-1 <= args.near_duplicate_threshold <= 512):
         parser.error(
-            "--near-duplicate-threshold は0〜512で指定してください")
+            "--near-duplicate-threshold は-1〜512で指定してください"
+            "（-1で近重複を無効化）")
 
     if (args.reference_date
             and tuning_dataset.parse_datetime(args.reference_date) is None):
@@ -128,8 +129,12 @@ def main(argv=None):
     inventory = report["inventory"]
     print(
         f"走査 {inventory['scanned_images']}件 / "
+        f"ユニークSHA {inventory['unique_sha']}件 / "
         f"グループ {inventory['groups']}件 / "
-        f"主評価 {inventory['primary_evaluation_images']}件")
+        f"最大グループ {inventory['max_group_size']}件 / "
+        f"主評価A/B {inventory['primary_evaluation_images']}件 / "
+        f"人間確認A/B/C "
+        f"{inventory['human_confirmed_representatives']}件")
     for path in paths.values():
         print(path)
     failed = [c for c in report["reconciliation"] if not c["ok"]]

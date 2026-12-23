@@ -3,11 +3,12 @@
 実行: python3 -m unittest test_tuning_dataset -v
 """
 import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 
 import tuning_dataset
 import tuning_report
@@ -76,6 +77,70 @@ def prediction(title="Song A", difficulty="MASTER", counts=None, **extra):
     data = {"results": [row]}
     data.update(extra)
     return data
+
+
+def hash_with_bits(*positions):
+    value = 0
+    for position in positions:
+        value |= 1 << position
+    return f"{value:0128x}"
+
+
+def grouping_record(name, sha, perceptual_hash, aspect_ratio=16 / 9,
+                    title="Song A", quality="B"):
+    return {
+        "image_id": f"sha256:{sha}",
+        "relative_path": f"images/{name}",
+        "sha256": sha,
+        "perceptual_hash": perceptual_hash,
+        "group_id": None,
+        "group_size": 1,
+        "group_unique_sha_count": 1,
+        "group_kind": "singleton",
+        "duplicate_kind": "singleton",
+        "group_label_conflict": False,
+        "group_label_signature_count": 0,
+        "aspect_ratio": aspect_ratio,
+        "aspect_bucket": "wide_16_9",
+        "era_bucket": "2026",
+        "screen_type": "single",
+        "source_kind": "live",
+        "player_count_truth": 1,
+        "label_status": "labeled" if title else "unlabeled",
+        "label_quality": quality if title else None,
+        "exclusion_reason": None,
+        "evaluation_representative": False,
+        "primary_evaluation": False,
+        "dataset_version": tuning_dataset.DATASET_VERSION,
+        "split": None,
+        "_label": label(title=title) if title else None,
+        "_label_conflict": False,
+    }
+
+
+def make_result_like(path, seed=0, counts=(1000, 20, 3, 1, 2),
+                     title_width=300, jacket=(80, 120, 200)):
+    image = Image.new("RGB", (1280, 720), (235, 240, 248))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 1280, 90), fill=(90, 120, 190))
+    draw.rectangle((60, 120, 260, 320), fill=jacket)
+    draw.rectangle((300, 140, 300 + title_width, 185), fill=(40, 40, 60))
+    draw.rectangle((300, 210, 520, 245), fill=(180, 80, 120))
+    for index, count in enumerate(counts):
+        y = 390 + index * 55
+        draw.rectangle((180, y, 420, y + 34), fill=(120, 140, 180))
+        x = 700
+        for char in f"{count:04d}":
+            width = 12 + int(char) * 3
+            draw.rectangle((x, y, x + width, y + 34), fill=(30, 30, 30))
+            x += 55
+    rng = random.Random(seed)
+    for _ in range(25):
+        x = rng.randrange(0, 1250)
+        y = rng.randrange(100, 700)
+        draw.ellipse((x, y, x + 18, y + 18), fill=(200, 210, 230))
+    image.save(path)
+    return image
 
 
 class TuningDatasetTest(unittest.TestCase):
@@ -189,6 +254,35 @@ class TuningDatasetTest(unittest.TestCase):
         self.assertEqual(manifest["record_count"], 9)
         self.assertEqual(report["inventory"]["primary_evaluation_images"], 3)
         self.assertEqual(
+            report["inventory"]["human_confirmed_representatives"], 4)
+        self.assertEqual(manifest["dataset_version"],
+                         "phase0-2026-12-23.2")
+        self.assertEqual(manifest["near_duplicate_threshold"], 6)
+        inventory = report["inventory"]
+        self.assertEqual(inventory["unique_sha"], 8)
+        self.assertEqual(inventory["groups"], 7)
+        self.assertEqual(inventory["max_group_size"], 3)
+        self.assertEqual(inventory["exact_duplicate_groups"], 1)
+        self.assertEqual(inventory["exact_duplicate_images"], 3)
+        self.assertEqual(inventory["near_duplicate_groups"], 1)
+        self.assertEqual(inventory["near_duplicate_images"], 3)
+        self.assertEqual(inventory["mixed_duplicate_groups"], 1)
+        self.assertEqual(
+            inventory["group_size_distribution_groups"],
+            {"1": 6, "3-5": 1})
+        quality_diag = inventory["label_quality_diagnostics"]
+        self.assertEqual(quality_diag["B"]["records"], 4)
+        self.assertEqual(quality_diag["B"]["unique_sha"], 3)
+        self.assertEqual(quality_diag["B"]["groups"], 2)
+        self.assertEqual(quality_diag["B"]["representative_dropped"], 2)
+        self.assertEqual(quality_diag["C"]["records"], 1)
+        self.assertEqual(quality_diag["C"]["unique_sha"], 1)
+        self.assertEqual(quality_diag["C"]["groups"], 1)
+        self.assertEqual(quality_diag["A_B"]["representatives"], 3)
+        self.assertEqual(quality_diag["A_B"]["representative_dropped"], 2)
+        self.assertEqual(quality_diag["A_B_C"]["representatives"], 4)
+        self.assertEqual(quality_diag["A_B_C"]["representative_dropped"], 2)
+        self.assertEqual(
             report["inventory"]["prediction_confirmed_representatives"], 1)
         self.assertTrue(all(c["ok"] for c in report["reconciliation"]))
 
@@ -240,16 +334,162 @@ class TuningDatasetTest(unittest.TestCase):
         self.assertEqual(tags["counts_mismatch"], 1)
         self.assertEqual(tags["master_title_absent"], 1)
         self.assertEqual(
-            report["headline"]["overall_archive"]["images"], 3)
-        self.assertEqual(report["headline"]["recent"]["images"], 1)
+            report["headline"]["primary_ab"]["overall_archive"]
+            ["images"], 3)
         self.assertEqual(
-            report["headline"]["older_or_unknown"]["images"], 2)
+            report["headline"]["primary_ab"]["recent"]["images"], 1)
+        self.assertEqual(
+            report["headline"]["primary_ab"]["older_or_unknown"]
+            ["images"], 2)
+        self.assertEqual(
+            report["headline"]["human_confirmed_abc"]
+            ["overall_archive"]["images"], 4)
         for summaries in report["slices"].values():
             self.assertEqual(
                 sum(s["images"] for s in summaries.values()), 3)
         self.assertEqual(report["label_quality"]["A"]["images"], 1)
         self.assertEqual(report["label_quality"]["B"]["images"], 2)
         self.assertEqual(report["label_quality"]["C"]["images"], 1)
+        self.assertEqual(report["label_quality"]["A_B"]["images"], 3)
+        self.assertEqual(report["label_quality"]["A_B_C"]["images"], 4)
+
+    def test_chain_does_not_merge_all(self):
+        # A-B距離6、B-C距離6、A-C距離12。推移的結合では3件が
+        # 1グループになるが、完全連結チェックで止める。
+        records = [
+            grouping_record("a.png", "a" * 64, hash_with_bits()),
+            grouping_record(
+                "b.png", "b" * 64, hash_with_bits(0, 1, 2, 3, 4, 5)),
+            grouping_record(
+                "c.png", "c" * 64,
+                hash_with_bits(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)),
+        ]
+        tuning_dataset.assign_groups(records, near_duplicate_threshold=6)
+        tuning_dataset.assign_splits(records)
+        self.assertEqual(len({r["group_id"] for r in records}), 2)
+        self.assertEqual(max(r["group_size"] for r in records), 2)
+        splits_by_group = {}
+        for record in records:
+            splits_by_group.setdefault(
+                record["group_id"], set()).add(record["split"])
+        self.assertTrue(all(
+            len(splits) == 1 for splits in splits_by_group.values()))
+
+    def test_threshold_minus_one_exact_only(self):
+        records = [
+            grouping_record("a.png", "a" * 64, hash_with_bits()),
+            grouping_record("a-copy.png", "a" * 64, hash_with_bits()),
+            grouping_record(
+                "near.png", "b" * 64, hash_with_bits(0)),
+        ]
+        tuning_dataset.assign_groups(records, near_duplicate_threshold=-1)
+        self.assertEqual(records[0]["group_id"], records[1]["group_id"])
+        self.assertNotEqual(records[0]["group_id"], records[2]["group_id"])
+        self.assertEqual(records[0]["group_kind"], "exact_duplicate")
+        self.assertEqual(records[2]["group_kind"], "singleton")
+
+        _manifest, report = tuning_dataset.build_outputs(
+            self.data_dir,
+            extra_image_dirs=[("backfill-2", self.extra)],
+            total_notes_map=self.total_notes_map,
+            master_titles=self.master_titles,
+            reference_date="2026-01-01T00:00:00Z",
+            near_duplicate_threshold=-1,
+        )
+        self.assertEqual(report["parameters"]["grouping_method"],
+                         "exact_sha_only")
+        self.assertEqual(report["inventory"]["near_duplicate_groups"], 0)
+        self.assertEqual(
+            report["inventory"]["primary_evaluation_images"], 4)
+
+    def test_label_signature_and_aspect_safeguards(self):
+        different_label = [
+            grouping_record("a.png", "a" * 64, hash_with_bits()),
+            grouping_record(
+                "b.png", "b" * 64, hash_with_bits(0), title="Song B"),
+        ]
+        tuning_dataset.assign_groups(
+            different_label, near_duplicate_threshold=6)
+        self.assertNotEqual(
+            different_label[0]["group_id"],
+            different_label[1]["group_id"])
+
+        same_label = [
+            grouping_record("a.png", "a" * 64, hash_with_bits()),
+            grouping_record("b.png", "b" * 64, hash_with_bits(0)),
+        ]
+        tuning_dataset.assign_groups(same_label, near_duplicate_threshold=6)
+        self.assertEqual(same_label[0]["group_id"],
+                         same_label[1]["group_id"])
+
+        different_aspect = [
+            grouping_record("a.png", "a" * 64, hash_with_bits()),
+            grouping_record(
+                "b.png", "b" * 64, hash_with_bits(),
+                aspect_ratio=4 / 3),
+        ]
+        tuning_dataset.assign_groups(
+            different_aspect, near_duplicate_threshold=6)
+        self.assertNotEqual(
+            different_aspect[0]["group_id"],
+            different_aspect[1]["group_id"])
+
+    def test_recompressed_same_and_distinct_result_layout(self):
+        root = Path(tempfile.mkdtemp(prefix="tuning-result-like-"))
+        data_dir = root / "labeling"
+        images = data_dir / "images"
+        images.mkdir(parents=True)
+
+        base_path = images / "base.png"
+        base = make_result_like(base_path)
+        write_json(Path(str(base_path) + ".json"), label())
+        write_json(Path(str(base_path) + ".ocr.json"), prediction())
+
+        recompressed_path = images / "recompressed.jpg"
+        recompressed = base.resize((854, 480)).filter(
+            ImageFilter.GaussianBlur(0.6))
+        rng = random.Random(1)
+        pixels = recompressed.load()
+        for _ in range(5000):
+            x = rng.randrange(recompressed.width)
+            y = rng.randrange(recompressed.height)
+            red, green, blue = pixels[x, y]
+            delta = rng.randint(-10, 10)
+            pixels[x, y] = tuple(
+                max(0, min(255, value + delta))
+                for value in (red, green, blue))
+        recompressed.save(recompressed_path, quality=70)
+        write_json(Path(str(recompressed_path) + ".json"), label())
+        write_json(
+            Path(str(recompressed_path) + ".ocr.json"), prediction())
+
+        distinct_path = images / "distinct.png"
+        make_result_like(
+            distinct_path, seed=3, counts=(700, 200, 80, 20, 30),
+            title_width=560, jacket=(40, 180, 90))
+        write_json(
+            Path(str(distinct_path) + ".json"), label(title="Song B"))
+        write_json(
+            Path(str(distinct_path) + ".ocr.json"),
+            prediction(title="Song B"))
+
+        manifest, report = tuning_dataset.build_outputs(
+            data_dir, total_notes_map=self.total_notes_map,
+            master_titles=self.master_titles,
+            reference_date="2026-01-01T00:00:00Z")
+        by_path = {
+            r["relative_path"]: r for r in manifest["records"]}
+        self.assertEqual(
+            by_path["images/base.png"]["group_id"],
+            by_path["images/recompressed.jpg"]["group_id"])
+        self.assertNotEqual(
+            by_path["images/base.png"]["group_id"],
+            by_path["images/distinct.png"]["group_id"])
+        self.assertEqual(report["inventory"]["groups"], 2)
+        self.assertEqual(
+            report["inventory"]["primary_evaluation_images"], 2)
+        self.assertTrue(all(
+            check["ok"] for check in report["reconciliation"]))
 
     def test_deterministic_outputs_and_cli(self):
         manifest1, report1 = self.build()
@@ -295,6 +535,26 @@ class TuningDatasetTest(unittest.TestCase):
             text = data.decode("utf-8")
             self.assertNotIn(SECRET_USER_ID, text)
             self.assertNotIn(SECRET_PLAYER_NAME, text)
+
+        exact_only_output = self.root / "output-exact-only"
+        self.assertEqual(tuning_report.main([
+            "--data-dir", str(self.data_dir),
+            "--output-dir", str(exact_only_output),
+            "--assets-dir", str(assets),
+            "--extra-images-dir", f"backfill-2={self.extra}",
+            "--reference-date", "2026-01-01T00:00:00Z",
+            "--near-duplicate-threshold", "-1",
+        ]), 0)
+        exact_report = json.loads(
+            (exact_only_output / "baseline-report.json").read_text(
+                encoding="utf-8"))
+        self.assertEqual(exact_report["inventory"]["near_duplicate_groups"], 0)
+        self.assertEqual(
+            exact_report["inventory"]["primary_evaluation_images"], 4)
+        markdown = (exact_only_output / "baseline-report.md").read_text(
+            encoding="utf-8")
+        self.assertIn("最大グループ", markdown)
+        self.assertIn("A/B/C（人間確認済み全体）", markdown)
 
 
 if __name__ == "__main__":
