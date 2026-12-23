@@ -1747,6 +1747,7 @@ async function select(name, opts = {}) {
       const cj = await cr.json();
       document.getElementById('msg').textContent =
         '注意: ' + (cj.claimed_by || '他の人') + ' が作業中だよ';
+      if (opts.failOnClaim) return false;
     }
   } catch (e) { /* ロック失敗は保存時の版チェックで守る */ }
   prefilled = false;
@@ -1838,11 +1839,7 @@ async function submit(source) {
   else if (j.discord_edit && j.discord_edit.startsWith('ok')) msg += '（Discord のメッセージは更新したけど注意あり: ' + j.discord_edit + '）';
   else if (j.discord_edit) msg += '（Discord のメッセージは更新できてないよ: ' + j.discord_edit + '）';
   document.getElementById('msg').textContent = msg;
-  const data = await refresh({ light: true });
-  const next = myRole !== 'owner'
-    ? queueItems.find(i => i.name !== current)
-    : data.images.find(i => !i.labeled);
-  if (next) select(next.name, { skipRefresh: true });
+  await goNext();
 }
 let busyDepth = 0;
 async function withBusy(fn) {
@@ -1860,9 +1857,14 @@ async function withBusy(fn) {
 }
 async function goNext() {
   const data = await refresh({ light: true });
-  // 左一覧の一番上（優先キューの先頭）を選ぶ
-  const next = queueItems.find(i => i.name !== current);
-  if (next) await select(next.name, { skipRefresh: true });
+  // 左一覧の一番上（優先キューの先頭）を選ぶ。
+  // 同時に同じ先頭を取った人がいたら（担当ロック409）次点へ進む
+  for (const item of queueItems) {
+    if (item.name === current) continue;
+    const ok = await select(item.name,
+      { skipRefresh: true, failOnClaim: true });
+    if (ok !== false) break;
+  }
 }
 // 一括画面:
 //  鯖民: 未確認画像から「リザルトでない」ものを選んで申告
