@@ -210,8 +210,10 @@ nullありを「null」、真値が判明した行が無い場合を「真値不
 
 収集は上限と層別サンプルを付け、まず dry-run で内訳を見る。
 `--manifest` 指定時は Phase 0 の `evaluation_representative` だけが候補になり、
-backfill 原本など `labeling/images` に対応するラベル付き pair が無い代表は
-「対応pairが無い件数」として表示される（黙って落とさない）。
+同一SHAのpairファイルが複数あっても代表pairを1件だけ残す。層別選択では
+同一groupの近重複も複数選ばない。backfill 原本など `labeling/images` に
+対応するラベル付き pair が無い代表は「対応pairが無い件数」、同一SHAで
+除外したpairは「重複pair除外」として表示される（黙って落とさない）。
 主層はラベル品質×主要失敗タグで比例配分し、非空層には可能な範囲で
 最低1件を割り当てる。副次的に時期・アスペクト比・画面種別・split の
 未充足値を優先し、結果なし、曲名null、portrait、multi、2023年以前、
@@ -239,12 +241,19 @@ docker compose -f docker-compose.prod.yml exec labeling-app \
 docker compose -f docker-compose.prod.yml exec labeling-app \
   python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
   --manifest /app/data/labeling/tuning/phase0/manifest.json \
-  --trace-output /app/data/labeling/tuning/traces-300.jsonl --dry-run
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl \
+  --concurrency 2 --dry-run
 docker compose -f docker-compose.prod.yml exec labeling-app \
   python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
   --manifest /app/data/labeling/tuning/phase0/manifest.json \
-  --trace-output /app/data/labeling/tuning/traces-300.jsonl
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl \
+  --concurrency 2
 ```
+
+`--concurrency` は1〜3（既定1）。result-calc側も同時実行数を1〜3で
+自動調整し、labeling-appは低優先sourceとして送るため、通常投稿を
+追い越さない。トレース収集では最初の成功を確認するまで逐次実行し、
+設定ミス時に大量送信しない。
 
 トレースJSONLは1件ごとに追記・flushされる。途中失敗や中断の後は、
 同じコマンドを再実行すると収録済み `image_id` をスキップして再開する。
@@ -276,9 +285,9 @@ JSONLは1画像1行で、`{"trace": {...}, "label": {...}}` envelope。
 閾値、難易度逆引き・マルチでの画面ラベル使用、判定数候補の信頼度・
 残差補正・先頭候補フォールバックなど、保存済み候補の選別条件だけ。
 切り抜き、OCR、前処理、候補生成そのものの変更は保存済みトレースでは
-再現できないため、未対応項目を指定するとエラーになる。候補が上限で
-切り捨てられている場合は、閾値を緩める方向の再評価が下限評価になる
-ことを警告する。
+再現できないため、未対応項目を指定するとエラーになる。警告は種類ごとに
+件数付きで集約される。候補切り捨ての警告は、閾値を緩める上書きが
+影響し得る場合だけ表示され、その再評価が下限評価になることを示す。
 
 コード版・マスターデータ版・設定ハッシュが混在する場合は警告する。
 期待値を固定したい場合は `--expected-code-version` /
