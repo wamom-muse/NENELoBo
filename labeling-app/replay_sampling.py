@@ -241,16 +241,76 @@ def load_manifest_representatives(path):
             representatives[sha256] = record
     return {
         "records": len(records),
-        "representative_count": representative_count,
+        # 同じSHAの代表レコードが複数あっても候補は1件に一意化する。
+        # 件数照合は一意な代表SHAを基準にする。
+        "representative_count": len(representatives),
+        "representative_record_count": representative_count,
         "by_sha256": representatives,
         "dataset_version": manifest.get("dataset_version"),
     }
 
 
-def annotate_pairs(images_dir, pairs, manifest_path=None):
+def _normalized_label_source(label):
+    if not isinstance(label, dict):
+        return None
+    source = str(label.get("source") or "").strip().lower()
+    if source in ("manual", "community"):
+        return source
+    if source in ("ocr-confirmed", "ocr_confirmed",
+                  "prediction-confirmed", "prediction_confirmed"):
+        return "ocr-confirmed"
+    return "unknown"
+
+
+def _prediction_status(prediction):
+    if not isinstance(prediction, dict):
+        return "missing"
+    results = prediction.get("results")
+    if not isinstance(results, list) or not results:
+        return "empty_results"
+    if any(isinstance(r, dict) and r.get("error") for r in results):
+        return "error_rows"
+    return "present"
+
+
+def _representative_pair_key(entry):
+    """同一SHAのpairから代表に最も近いものを決定的に選ぶキー。
+
+    manifestのrelative_pathは長いIDがredacted化されるため完全一致
+    しないことがある。その場合は品質・ラベルsource・予測状態の
+    一致、予測あり、ファイル名順で決める。選択したpairのラベルは
+    そのまま使い、別pairのラベルと混ぜない。
+    """
+    pair = entry["pair"]
+    record = entry.get("record") or {}
+    relative_path = str(record.get("relative_path") or "")
+    relative_name = relative_path.rsplit("/", 1)[-1]
+    quality_rank = {"A": 0, "B": 1, "C": 2}.get(
+        _label_quality(pair.get("label")), 3)
+    return (
+        0 if relative_name and relative_name == pair["image"] else 1,
+        0 if relative_path.startswith("images/") else 1,
+        0 if record.get("label_quality") == _label_quality(
+            pair.get("label")) else 1,
+        0 if record.get("label_source") == _normalized_label_source(
+            pair.get("label")) else 1,
+        0 if record.get("prediction_status") == _prediction_status(
+            pair.get("prediction")) else 1,
+        quality_rank,
+        0 if isinstance(pair.get("prediction"), dict) else 1,
+        pair["image"],
+    )
+
+
+def annotate_pairs(images_dir, pairs, manifest_path=None,
+                   dedupe_candidates=None):
     """各 pair に _sha256 / _sampling を付け、候補と診断情報を返す。
 
-    manifest 指定時は代表画像に対応する pair だけを候補にする。
+    manifest 指定時は代表画像に対応する pair だけを候補にし、同一SHAの
+    pairファイルが複数あっても代表pairを1件だけ残す。manifestなしでも
+    dedupe_candidates=True（層別選択）なら同一SHAを一意化する。
+    単純上限・全件リプレイの既定挙動を変えないため、manifestなしの
+    既定では一意化しない。
     backfill 原本など labeling/images に対応 pair が無い代表は
     unavailable として数え、黙って落とさない。
     """
@@ -260,8 +320,10 @@ def annotate_pairs(images_dir, pairs, manifest_path=None):
     manifest = (
         load_manifest_representatives(manifest_path)
         if manifest_path else None)
+    if dedupe_candidates is None:
+        dedupe_candidates = manifest is not None
 
-    candidates = []
+    entries = []
     matched_representatives = set()
     for pair in pairs:
         path = images_dir / pair["image"]
@@ -304,26 +366,47 @@ def annotate_pairs(images_dir, pairs, manifest_path=None):
         metadata["failure_tags"] = sorted(tags)
         metadata["primary_failure"] = _primary_failure(tags)
         pair["_sampling"] = metadata
-        candidates.append(pair)
+        entries.append({
+            "pair": pair,
+            "record": record,
+            "sha256": sha256,
+        })
+
+    duplicate_pair_excluded = 0
+    if dedupe_candidates:
+        by_sha256 = defaultdict(list)
+        for entry in entries:
+            by_sha256[entry["sha256"]].append(entry)
+        candidates = [
+            sorted(group, key=_representative_pair_key)[0]["pair"]
+            for group in by_sha256.values()
+        ]
+        duplicate_pair_excluded = len(entries) - len(candidates)
+    else:
+        candidates = [entry["pair"] for entry in entries]
 
     candidates.sort(key=lambda p: p["image"])
     info = {
         "pair_total": len(pairs),
+        "matched_pair_total": len(entries),
         "candidate_total": len(candidates),
+        "duplicate_pair_excluded": duplicate_pair_excluded,
         "manifest": None,
         "manifest_unavailable": 0,
     }
     if manifest is not None:
         unavailable = (
-            manifest["representative_count"] - len(matched_representatives))
+            manifest["representative_count"]
+            - len(matched_representatives))
         info["manifest"] = {
             "records": manifest["records"],
             "representatives": manifest["representative_count"],
+            "representative_records": manifest[
+                "representative_record_count"],
             "dataset_version": manifest["dataset_version"],
         }
         info["manifest_unavailable"] = unavailable
     return candidates, info
-
 
 def _seed_rank(seed, pair):
     key = pair.get("_sha256") or pair["image"]
@@ -385,6 +468,42 @@ def _allocate_strata(strata, limit):
     return allocation
 
 
+def _unique_stratified_candidates(candidates):
+    """層別選択用に同一SHA・同一groupを1件へ一意化する。
+
+    annotate_pairsで既に代表pairが選ばれている場合はそれを尊重し、
+    直接候補を渡された場合もファイル名順で決定的に選ぶ。
+    """
+    unique = []
+    seen_sha256 = set()
+    seen_groups = set()
+
+    def representative_key(pair):
+        metadata = pair.get("_sampling") or {}
+        quality_rank = {"A": 0, "B": 1, "C": 2}.get(
+            metadata.get("label_quality"), 3)
+        failure = metadata.get("primary_failure")
+        failure_rank = (
+            _FAILURE_PRIORITY.index(failure)
+            if failure in _FAILURE_PRIORITY
+            else len(_FAILURE_PRIORITY))
+        return (quality_rank, failure_rank, pair["image"])
+
+    for pair in sorted(candidates, key=representative_key):
+        sha256 = pair.get("_sha256")
+        group_id = (pair.get("_sampling") or {}).get("group_id")
+        if sha256 and sha256 in seen_sha256:
+            continue
+        if group_id and group_id in seen_groups:
+            continue
+        if sha256:
+            seen_sha256.add(sha256)
+        if group_id:
+            seen_groups.add(group_id)
+        unique.append(pair)
+    return sorted(unique, key=lambda p: p["image"])
+
+
 def select_pairs(candidates, limit=None, stratified=False,
                  seed=DEFAULT_SEED):
     """上限・層別条件で候補を選ぶ。戻り値はファイル名順。"""
@@ -397,6 +516,7 @@ def select_pairs(candidates, limit=None, stratified=False,
     if limit is None:
         raise ReplaySamplingError(
             "--stratified には --limit の指定が必要です")
+    ordered = _unique_stratified_candidates(ordered)
     if limit >= len(ordered):
         return ordered
 

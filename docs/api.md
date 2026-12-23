@@ -227,12 +227,17 @@ docker compose -f docker-compose.prod.yml exec labeling-app \
 docker compose -f docker-compose.prod.yml exec labeling-app \
   python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
   --manifest /app/data/labeling/tuning/phase0/manifest.json \
-  --trace-output /app/data/labeling/tuning/traces-300.jsonl --dry-run
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl \
+  --concurrency 2 --dry-run
 docker compose -f docker-compose.prod.yml exec labeling-app \
   python evaluate.py --replay --limit 300 --stratified --seed 20261223 \
   --manifest /app/data/labeling/tuning/phase0/manifest.json \
-  --trace-output /app/data/labeling/tuning/traces-300.jsonl
+  --trace-output /app/data/labeling/tuning/traces-300.jsonl \
+  --concurrency 2
 ```
+
+`--concurrency` は1〜3（既定1）。result-calcの適応同時実行数1〜3に
+合わせ、labeling-appは低優先sourceとして送る。
 
 トレースJSONLは1件ごとに追記される。中断後は同じコマンドを再実行すると
 収録済み `image_id` をスキップして再開する。既存ファイルの上書きは

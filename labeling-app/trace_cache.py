@@ -92,6 +92,66 @@ def _thresholds(trace, overrides):
     return base
 
 
+def _recorded_thresholds(trace):
+    base = dict(DEFAULT_THRESHOLDS)
+    recorded = trace.get("thresholds") or {}
+    for key in DEFAULT_THRESHOLDS:
+        if key in recorded:
+            base[key] = recorded[key]
+    return base
+
+
+def _truncation_may_affect(trace, overrides):
+    """切り捨て候補が、緩める方向の上書きで結果へ影響し得るか。
+
+    既定条件・同値・厳しくする方向では、保存候補の外側にある候補が
+    新たに採用されることはないため警告しない。ジャケット／曲名の
+    どちらの候補が切り捨てられたかと、対応する閾値の方向を分ける。
+    """
+    overrides = validate_overrides(overrides)
+    if not overrides:
+        return False
+    base = _recorded_thresholds(trace)
+    jacket = trace.get("jacket") or {}
+    title = trace.get("title") or {}
+
+    jacket_relaxed = (
+        ("jacket_max_distance" in overrides
+         and overrides["jacket_max_distance"]
+         > base["jacket_max_distance"])
+        or ("jacket_min_margin" in overrides
+            and overrides["jacket_min_margin"]
+            < base["jacket_min_margin"])
+    )
+    if jacket.get("truncated") and jacket_relaxed:
+        return True
+
+    title_relaxed = (
+        ("title_levenshtein_close_distance" in overrides
+         and overrides["title_levenshtein_close_distance"]
+         > base["title_levenshtein_close_distance"])
+        or ("title_phrase_min_length" in overrides
+            and overrides["title_phrase_min_length"]
+            < base["title_phrase_min_length"])
+        or ("title_two_char_phrase_enabled" in overrides
+            and overrides["title_two_char_phrase_enabled"] is True
+            and base["title_two_char_phrase_enabled"] is False)
+    )
+    if "title_levenshtein_max_distance" in overrides:
+        override_value = overrides["title_levenshtein_max_distance"]
+        base_value = base["title_levenshtein_max_distance"]
+        if override_value is None and base_value is not None:
+            title_relaxed = True
+        elif override_value is not None and base_value is None:
+            # 既定は曲名長依存のため、固定値が緩める方向かは
+            # 候補ごとに変わる。影響し得るものとして扱う。
+            title_relaxed = True
+        elif (override_value is not None and base_value is not None
+              and override_value > base_value):
+            title_relaxed = True
+    return bool(title.get("truncated") and title_relaxed)
+
+
 def load_trace_records(path):
     """JSONLを読む。各行は trace 単体か {trace, label} envelope。"""
     records = []
@@ -439,10 +499,10 @@ def reconstruct_trace(trace, overrides=None):
 
     prediction = {"results": results}
     changed = _core_results(results) != _core_results(final_results)
-    if jacket.get("truncated") or title_trace.get("truncated"):
+    if _truncation_may_affect(trace, overrides):
         warnings.append(
-            "候補が上限で切り捨てられているため、"
-            "閾値を緩める方向の再評価は下限評価です")
+            "候補が上限で切り捨てられており、閾値を緩める上書きが"
+            "影響し得るため、この再評価は下限評価です")
     return prediction, {
         "changed": changed,
         "warnings": warnings,
@@ -451,6 +511,22 @@ def reconstruct_trace(trace, overrides=None):
         "ocr_reason": ocr_reason,
         "path": screen_type or "standard",
     }
+
+
+def _aggregate_warnings(warning_entries):
+    """警告を文面ごとに集約し、件数と対象image_idを失わない。"""
+    aggregated = {}
+    for entry in warning_entries:
+        warning = entry["warning"]
+        item = aggregated.setdefault(warning, {
+            "warning": warning,
+            "count": 0,
+            "image_ids": [],
+        })
+        item["count"] += 1
+        if entry.get("image_id") is not None:
+            item["image_ids"].append(entry["image_id"])
+    return list(aggregated.values())
 
 
 def evaluate_trace_records(records, overrides=None, *,
@@ -536,7 +612,8 @@ def evaluate_trace_records(records, overrides=None, *,
         "overrides": overrides,
         "changed_count": len(changed),
         "changed_image_ids": changed,
-        "warnings": warnings,
+        "warnings": _aggregate_warnings(warnings),
+        "warning_count": len(warnings),
         "code_versions": sorted(code_versions),
         "config_hashes": sorted(config_hashes),
         "metrics": metrics,

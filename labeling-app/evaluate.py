@@ -97,7 +97,14 @@ def print_selection_summary(summary, stream=None):
             f"{summary['manifest_unavailable']}件",
             file=stream)
     print(f"候補: {summary['candidate_total']}件", file=stream)
+    if summary.get("manifest") or summary.get("stratified"):
+        print(
+            "重複pair除外: "
+            f"{summary.get('duplicate_pair_excluded', 0)}件",
+            file=stream)
     print(f"選択: {summary['selected']}件", file=stream)
+    if summary.get("concurrency"):
+        print(f"並行数: {summary['concurrency']}", file=stream)
     if summary.get("limit") is not None:
         print(f"上限: {summary['limit']}件", file=stream)
     if summary.get("stratified"):
@@ -152,6 +159,9 @@ def main(argv=None):
     ap.add_argument("--overwrite-trace", action="store_true",
                     help="既存トレースJSONLを上書きする"
                          "（既定は追記・再開）")
+    ap.add_argument("--concurrency", type=int, choices=(1, 2, 3),
+                    default=None,
+                    help="リプレイ並行数（1〜3、既定: 1）")
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--assets-dir", default=None,
@@ -174,6 +184,8 @@ def main(argv=None):
         replay_only.append("--trace-output")
     if args.overwrite_trace:
         replay_only.append("--overwrite-trace")
+    if args.concurrency is not None:
+        replay_only.append("--concurrency")
     if replay_only and not args.replay:
         ap.error(
             ", ".join(replay_only)
@@ -206,7 +218,10 @@ def main(argv=None):
                 info["candidate_total"] = len(pairs)
             else:
                 candidates, info = replay_sampling.annotate_pairs(
-                    images_dir, pairs, manifest_path=args.manifest)
+                    images_dir, pairs, manifest_path=args.manifest,
+                    dedupe_candidates=(
+                        True if args.manifest or args.stratified
+                        else None))
                 selected = replay_sampling.select_pairs(
                     candidates, limit=args.limit,
                     stratified=args.stratified, seed=seed)
@@ -225,6 +240,7 @@ def main(argv=None):
         summary = {
             **info,
             "selected": len(selected),
+            "concurrency": args.concurrency or 1,
             "limit": args.limit,
             "stratified": args.stratified,
             "seed": seed if args.stratified else None,
@@ -249,7 +265,8 @@ def main(argv=None):
             images_dir, selected, args.url,
             trace_path=args.trace_output,
             overwrite_trace=args.overwrite_trace,
-            progress=True)
+            progress=True,
+            concurrency=args.concurrency or 1)
         mode = f"リプレイ ({args.url})"
     m = evaluate_pairs(pairs)
     if args.json:

@@ -1,13 +1,16 @@
 """Phase 1 トレース保存・キャッシュ再評価のテスト。"""
 
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import evaluation
 import trace_cache
+import trace_evaluate
 
 
 def counts_candidate(values, phase="fixed", confidence=0.5,
@@ -245,6 +248,67 @@ class EvaluateTraceRecordsTest(unittest.TestCase):
         result = trace_cache.evaluate_trace_records(records)
         self.assertTrue(any(
             "コード版が混在" in w["warning"] for w in result["warnings"]))
+
+
+    def test_truncation_warning_only_when_relaxing_and_aggregated(self):
+        records = []
+        for i in range(20):
+            trace = make_trace(image_id=f"sha256:{i:064x}")
+            trace["jacket"] = dict(trace["jacket"], truncated=True)
+            trace["title"] = dict(trace["title"], truncated=True)
+            records.append({"trace": trace, "label": label(), "line": i + 1})
+
+        default = trace_cache.evaluate_trace_records(records)
+        self.assertFalse(any(
+            "切り捨て" in w["warning"] for w in default["warnings"]))
+
+        tightening = trace_cache.evaluate_trace_records(
+            records, {"jacket_min_margin": 10})
+        self.assertFalse(any(
+            "切り捨て" in w["warning"] for w in tightening["warnings"]))
+
+        relaxing = trace_cache.evaluate_trace_records(
+            records, {"jacket_min_margin": 3})
+        truncation = [
+            w for w in relaxing["warnings"] if "切り捨て" in w["warning"]]
+        self.assertEqual(len(truncation), 1)
+        self.assertEqual(truncation[0]["count"], 20)
+        self.assertEqual(len(truncation[0]["image_ids"]), 20)
+
+    def test_no_player_warning_is_aggregated_in_result_and_cli(self):
+        records = [
+            {
+                "trace": make_trace(
+                    image_id=f"sha256:{i:064x}",
+                    screen_type="unknown_no_label_regions",
+                    players=[], final={"results": []}),
+                "label": label(),
+                "line": i + 1,
+            }
+            for i in range(3)
+        ]
+        result = trace_cache.evaluate_trace_records(records)
+        warnings = [
+            w for w in result["warnings"]
+            if "プレイヤー候補が無い" in w["warning"]]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["count"], 3)
+        self.assertEqual(len(warnings[0]["image_ids"]), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "traces.jsonl"
+            trace_cache.write_trace_jsonl(path, [
+                {"trace": record["trace"], "label": record["label"]}
+                for record in records
+            ])
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                self.assertEqual(trace_evaluate.main([str(path)]), 0)
+            lines = [
+                line for line in stderr.getvalue().splitlines()
+                if "プレイヤー候補が無い" in line]
+            self.assertEqual(len(lines), 1)
+            self.assertIn("（3件）", lines[0])
 
 
 class ReplayTraceTest(unittest.TestCase):
