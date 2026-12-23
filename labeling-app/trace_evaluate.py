@@ -104,8 +104,10 @@ def main(argv=None):
         print(f"難易度: {difficulty['match']}/{difficulty['total']} "
               f"(null {difficulty['null_predictions']})")
         print(f"完全一致: {full['match']}/{full['total']}")
-    for warning in result["warnings"][:20]:
-        print(f"警告: {warning['warning']}", file=sys.stderr)
+    for warning in result["warnings"]:
+        count = warning.get("count", 1)
+        suffix = f"（{count}件）" if count != 1 else ""
+        print(f"警告: {warning['warning']}{suffix}", file=sys.stderr)
     return 0
 
 
