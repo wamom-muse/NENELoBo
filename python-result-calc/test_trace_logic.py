@@ -1,0 +1,131 @@
+"""Phase 1 トレース共通部品と公開境界のテスト。"""
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import api_guard
+import trace_logic
+from jacket_crop import detect_jacket_crop_with_info
+
+
+class TraceAllowedTest(unittest.TestCase):
+    def test_requires_operator_and_env_opt_in(self):
+        with patch.dict(os.environ, {"OCR_API_KEY": "op"}, clear=True):
+            self.assertFalse(api_guard.trace_allowed({"X-API-Key": "op"}))
+        with patch.dict(
+                os.environ,
+                {"OCR_API_KEY": "op", "OCR_ALLOW_TRACE": "1"},
+                clear=True):
+            self.assertTrue(api_guard.trace_allowed({"X-API-Key": "op"}))
+            self.assertFalse(api_guard.trace_allowed({"X-API-Key": "wrong"}))
+            self.assertFalse(api_guard.trace_allowed({}))
+            self.assertFalse(api_guard.trace_allowed(
+                {"X-Nenelobo-Source": "labeling-app"}))
+
+    def test_anonymous_debug_opt_in_does_not_allow_trace(self):
+        with patch.dict(
+                os.environ,
+                {"OCR_ALLOW_DEBUG": "1", "OCR_ALLOW_TRACE": "1"},
+                clear=True):
+            self.assertTrue(api_guard.debug_allowed({}))
+            self.assertFalse(api_guard.trace_allowed({}))
+
+
+class CandidateSelectionTest(unittest.TestCase):
+    def test_jacket_margin_and_threshold_override(self):
+        candidates = [
+            {"title": "Song A", "distance": 15},
+            {"title": "Song B", "distance": 18},
+        ]
+        self.assertEqual(
+            trace_logic.select_jacket_candidate(candidates),
+            (None, "margin_too_small"))
+        self.assertEqual(
+            trace_logic.select_jacket_candidate(
+                candidates, {"jacket_min_margin": 3}),
+            ("Song A", "accepted"))
+        self.assertEqual(
+            trace_logic.select_jacket_candidate(
+                [{"title": "Song A", "distance": 17}]),
+            (None, "distance_over_threshold"))
+
+    def test_title_null_and_threshold_override(self):
+        candidates = [{
+            "title": "Song A",
+            "method": "levenshtein",
+            "distance": 4,
+        }]
+        self.assertEqual(
+            trace_logic.select_title_candidate(candidates),
+            (None, "levenshtein_over_threshold"))
+        self.assertEqual(
+            trace_logic.select_title_candidate(
+                candidates, {"title_levenshtein_max_distance": 4}),
+            ("Song A", "levenshtein_threshold"))
+
+    def test_title_phrase_competition_is_null(self):
+        candidates = [
+            {"title": "Song A", "method": "unique_phrase",
+             "phrase_length": 5, "phrase": "abcde"},
+            {"title": "Song B", "method": "unique_phrase",
+             "phrase_length": 5, "phrase": "fghij"},
+        ]
+        selected, _reason = trace_logic.select_title_candidate(candidates)
+        self.assertIsNone(selected)
+
+
+class TraceCollectorTest(unittest.TestCase):
+    def test_finalize_strips_private_fields_and_caps(self):
+        collector = trace_logic.TraceCollector(
+            image_sha256="a" * 64, width=1000, height=500,
+            assets_dir="/nonexistent-assets")
+        capped = collector.cap("tokens", list(range(10)), 3)
+        self.assertEqual(capped, [0, 1, 2])
+        record = collector.finalize([{
+            "player": 1,
+            "song_title": "Song A",
+            "song_difficulty": "MASTER",
+            "perfect": 10,
+            "great": 0,
+            "good": 0,
+            "bad": 0,
+            "miss": 0,
+            "score": 30,
+            "name": "Secret Player",
+            "name_image_base64": "secret-image",
+        }], screen_type="multi")
+        dumped = json.dumps(record, ensure_ascii=False)
+        self.assertNotIn("Secret Player", dumped)
+        self.assertNotIn("secret-image", dumped)
+        self.assertEqual(record["image_id"], "sha256:" + "a" * 64)
+        self.assertEqual(record["truncation"]["tokens"]["total"], 10)
+        self.assertIn("total", record["timings_ms"])
+        self.assertTrue(record["config_hash"])
+        self.assertTrue(record["master_data"]["musics.json"]["missing"])
+
+
+class JacketCropInfoTest(unittest.TestCase):
+    def test_pink_frame_bbox_and_method(self):
+        img = np.zeros((600, 1000, 3), dtype=np.uint8)
+        # BGRでピンク枠相当。枠の内側は別色にする。
+        img[10:110, 20:120] = (220, 120, 240)
+        img[25:95, 35:105] = (30, 30, 30)
+        crop, info = detect_jacket_crop_with_info(img)
+        self.assertIsNotNone(crop)
+        self.assertEqual(info["method"], "pink_frame_mask")
+        self.assertIsNotNone(info["bbox"])
+        self.assertGreater(info["mask_pixels"], 100)
+
+    def test_portrait_like_no_frame_failure_reason(self):
+        img = np.zeros((1200, 600, 3), dtype=np.uint8)
+        crop, info = detect_jacket_crop_with_info(img)
+        self.assertIsNone(crop)
+        self.assertEqual(info["failure_reason"], "frame_mask_too_small")
+
+
+if __name__ == "__main__":
+    unittest.main()
