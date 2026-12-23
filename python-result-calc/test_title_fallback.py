@@ -1,0 +1,223 @@
+"""title_fallback の単体テスト。
+
+実行: python3 -m unittest test_title_fallback
+"""
+
+import unittest
+
+import numpy as np
+
+import title_fallback
+
+
+BRIGHT_FRAME_BGR = (200, 120, 240)
+DIM_FRAME_BGR = (132, 71, 96)
+MAGENTA_FRAME_BGR = (220, 50, 220)
+
+
+def draw_frame(img, x0, y0, x1, y1, color, thickness=12):
+    img[y0:y0 + thickness, x0:x1 + 1] = color
+    img[y1 - thickness + 1:y1 + 1, x0:x1 + 1] = color
+    img[y0:y1 + 1, x0:x0 + thickness] = color
+    img[y0:y1 + 1, x1 - thickness + 1:x1 + 1] = color
+    return img
+
+
+def jacket_analysis(title, distance=2, second_distance=20):
+    candidates = [{"title": title, "distance": distance}]
+    if second_distance is not None:
+        candidates.append({
+            "title": "Other Song",
+            "distance": second_distance,
+        })
+        candidates[0]["margin_to_second"] = second_distance - distance
+    return {
+        "selected": title,
+        "reason": "accepted",
+        "phash": "0000000000000000",
+        "candidates": candidates,
+        "candidate_total": len(candidates),
+        "reference_count": len(candidates),
+        "truncated": False,
+        "thresholds": {"max_distance": 16, "min_margin": 6},
+        "crop": None,
+    }
+
+
+class TitleFallbackTest(unittest.TestCase):
+    def test_primary_title_does_not_run_fallback(self):
+        calls = []
+
+        def runner():
+            calls.append(True)
+            raise AssertionError("fallback must not run")
+
+        result = title_fallback.maybe_run_title_fallback(
+            "Known Song", runner)
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["selected"], "Known Song")
+        self.assertEqual(calls, [])
+
+    def test_portrait_margin_frame_is_found_by_wide_search(self):
+        # portrait: コンテンツが上27%付近から始まり、通常の
+        # 左19%・上20%探索では枠が入らない。
+        img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
+        img[810:900, 250:430] = (180, 180, 180)
+        draw_frame(img, 250, 810, 429, 989, BRIGHT_FRAME_BGR)
+
+        def analyze_jacket(_img, crop=None, crop_info=None):
+            self.assertIsNotNone(crop)
+            analysis = jacket_analysis("Portrait Song")
+            analysis["crop"] = crop_info
+            return analysis
+
+        title, analysis, trace = title_fallback.choose_wide_jacket(
+            img, analyze_jacket)
+        self.assertEqual(title, "Portrait Song")
+        self.assertEqual(analysis["selected"], "Portrait Song")
+        self.assertEqual(trace["outcome"], "accepted")
+        self.assertTrue(any(
+            attempt["y_range"] == [0.18, 0.42]
+            and attempt["method"] == "pink_frame_mask"
+            for attempt in trace["search_windows"]))
+
+    def test_multi_center_dim_frame_is_found(self):
+        # ultrawide multi: 枠が中央寄りで、暗転紫枠になっている。
+        img = np.full((1170, 2532, 3), (95, 90, 90), dtype=np.uint8)
+        img[80:240, 760:920] = (170, 170, 170)
+        draw_frame(img, 760, 80, 919, 239, DIM_FRAME_BGR)
+
+        def analyze_jacket(_img, crop=None, crop_info=None):
+            analysis = jacket_analysis("Multi Song", distance=4)
+            analysis["crop"] = crop_info
+            return analysis
+
+        title, _analysis, trace = title_fallback.choose_wide_jacket(
+            img, analyze_jacket)
+        self.assertEqual(title, "Multi Song")
+        self.assertTrue(any(
+            attempt["method"] == "dim_frame_projection"
+            for attempt in trace["search_windows"]))
+
+    def test_magenta_frame_is_found(self):
+        img = np.full((1080, 1920, 3), (70, 70, 70), dtype=np.uint8)
+        img[60:220, 820:980] = (160, 160, 160)
+        draw_frame(img, 820, 60, 979, 219, MAGENTA_FRAME_BGR)
+
+        def analyze_jacket(_img, crop=None, crop_info=None):
+            analysis = jacket_analysis("Magenta Song", distance=3)
+            analysis["crop"] = crop_info
+            return analysis
+
+        title, _analysis, trace = title_fallback.choose_wide_jacket(
+            img, analyze_jacket)
+        self.assertEqual(title, "Magenta Song")
+        self.assertTrue(any(
+            attempt["mask_kind"] == "magenta"
+            and attempt["method"] == "custom_frame_mask"
+            for attempt in trace["search_windows"]))
+
+    def test_competing_wide_jackets_stay_null(self):
+        img = np.full((1080, 1920, 3), (70, 70, 70), dtype=np.uint8)
+        img[60:220, 120:280] = (200, 50, 50)
+        img[60:220, 1500:1660] = (50, 50, 200)
+        draw_frame(img, 120, 60, 279, 219, BRIGHT_FRAME_BGR)
+        draw_frame(img, 1500, 60, 1659, 219, BRIGHT_FRAME_BGR)
+
+        def analyze_jacket(_img, crop=None, crop_info=None):
+            # 左の赤いジャケットと右の青いジャケットで別曲になる。
+            if crop[:, :, 2].mean() > crop[:, :, 0].mean():
+                analysis = jacket_analysis("Left Song", distance=2)
+            else:
+                analysis = jacket_analysis("Right Song", distance=3)
+            analysis["crop"] = crop_info
+            return analysis
+
+        title, analysis, trace = title_fallback.choose_wide_jacket(
+            img, analyze_jacket)
+        self.assertIsNone(title)
+        self.assertIsNone(analysis["selected"])
+        self.assertEqual(analysis["reason"], "ambiguous_wide_jacket")
+        self.assertEqual(trace["outcome"], "ambiguous")
+
+    def test_wide_ocr_selects_title_cluster_not_player_name(self):
+        results = [
+            ([[500, 850], [900, 850], [900, 900], [500, 900]],
+             "Portrait Song", 0.95),
+            ([[500, 920], [700, 920], [700, 960], [500, 960]],
+             "MASTER", 0.9),
+            ([[500, 1300], [900, 1300], [900, 1350], [500, 1350]],
+             "Player Name", 0.99),
+        ]
+        selected = title_fallback.select_wide_title_tokens(
+            results, image_width=2250, image_height=3000)
+        self.assertEqual(selected["target"], "Portrait Song")
+        self.assertEqual(selected["fragments"], ["Portrait Song"])
+        self.assertEqual(selected["label_difficulty"], "MASTER")
+        self.assertEqual(selected["cluster_reason"],
+                         "near_difficulty_label")
+
+    def test_fallback_ocr_exception_keeps_null(self):
+        img = np.full((1080, 1920, 3), (70, 70, 70), dtype=np.uint8)
+
+        class BrokenReader:
+            def readtext(self, _img):
+                raise RuntimeError("ocr failed")
+
+        result = title_fallback.run_title_wide_fallback(
+            img,
+            analyze_jacket=lambda *_args, **_kwargs: jacket_analysis(
+                "Unused"),
+            analyze_title=lambda *_args: {"selected": "Unused"},
+            reader_factory=lambda: BrokenReader(),
+        )
+        self.assertTrue(result["executed"])
+        self.assertIsNone(result["selected"])
+        self.assertEqual(result["trace"]["errors"][0]["stage"],
+                         "wide_title_ocr")
+        self.assertNotIn("Player Name", str(result["trace"]))
+
+    def test_fallback_jacket_wins_over_ocr(self):
+        img = np.full((1080, 1920, 3), (70, 70, 70), dtype=np.uint8)
+        img[60:220, 120:280] = (180, 180, 180)
+        draw_frame(img, 120, 60, 279, 219, BRIGHT_FRAME_BGR)
+
+        class Reader:
+            def readtext(self, _img):
+                return [
+                    ([[400, 80], [800, 80], [800, 120], [400, 120]],
+                     "OCR Song", 0.95),
+                    ([[400, 140], [600, 140], [600, 170], [400, 170]],
+                     "EXPERT", 0.9),
+                ]
+
+        def analyze_jacket(_img, crop=None, crop_info=None):
+            analysis = jacket_analysis("Jacket Song")
+            analysis["crop"] = crop_info
+            return analysis
+
+        result = title_fallback.run_title_wide_fallback(
+            img,
+            analyze_jacket=analyze_jacket,
+            analyze_title=lambda target, fragments: {
+                "selected": "OCR Song",
+                "reason": "levenshtein_close",
+                "candidates": [{
+                    "title": "OCR Song",
+                    "method": "levenshtein",
+                    "distance": 0,
+                }],
+                "candidate_total": 1,
+                "truncated": False,
+            },
+            reader_factory=lambda: Reader(),
+        )
+        self.assertEqual(result["selected"], "Jacket Song")
+        self.assertEqual(result["ocr_title"], "OCR Song")
+        self.assertEqual(result["label_difficulty"], "EXPERT")
+        self.assertEqual(result["trace"]["title_source"], "jacket_wide")
+        self.assertEqual(result["trace"]["ocr"]["token_count"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
