@@ -11,6 +11,9 @@ permissions:
 jobs:
   # 変更されたディレクトリを検知するジョブ
   changes:
+    # GHCRへのpushは上流リポジトリだけ。フォーク同期時に認証情報がなく
+    # ログインで失敗するノイズを避けるため、入口ジョブごとスキップする。
+    if: github.repository == 'wamom-question/NENELoBo'
     runs-on: ubuntu-latest
     outputs:
       # 各サービスに変更があったかどうかのフラグを抽出
