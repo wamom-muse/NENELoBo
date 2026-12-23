@@ -211,6 +211,55 @@ class ReconstructTraceTest(unittest.TestCase):
         self.assertEqual(prediction, {"results": []})
         self.assertTrue(info["warnings"])
 
+    def test_empty_final_with_rejected_blur_candidate_stays_empty(self):
+        trace = make_trace(
+            screen_type="unknown_no_label_regions",
+            jacket={"selected": "Song A", "reason": "accepted",
+                    "candidates": [{"title": "Song A", "distance": 1}]},
+            players=[{
+                "player": 1,
+                "counts_candidates": [counts_candidate(
+                    [80, 10, 0, 0, 0], phase="lenient",
+                    confidence=0.5, source="lenient")],
+                "selected_counts": [80, 10, 0, 0, 0],
+                "selection": "blur_lenient",
+                "counts_corrected": False,
+            }],
+            final={"results": []},
+        )
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertEqual(prediction, {"results": []})
+        self.assertFalse(info["changed"])
+        self.assertTrue(any(
+            "空結果を保持" in warning for warning in info["warnings"]))
+
+        prediction, info = trace_cache.reconstruct_trace(
+            trace, {"counts_min_confidence": 0.4})
+        self.assertTrue(info["changed"])
+        self.assertEqual(prediction["results"][0]["perfect"], 80)
+
+    def test_rejected_candidate_keeps_original_error_row(self):
+        trace = make_trace(
+            jacket={"selected": "Song A", "reason": "accepted",
+                    "candidates": [{"title": "Song A", "distance": 1}]},
+            players=[{
+                "player": 1,
+                "counts_candidates": [counts_candidate(
+                    [80, 10, 0, 0, 0], phase="lenient",
+                    confidence=0.5, source="lenient")],
+                "selected_counts": None,
+                "selection": "failed",
+                "counts_corrected": False,
+            }],
+            final={"results": [{
+                "player": 1,
+                "error": "スコア認識に失敗（すべての候補でNG）",
+            }]},
+        )
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertFalse(info["changed"])
+        self.assertEqual(prediction["results"], trace["final"]["results"])
+
     def test_unsupported_override_is_explicit(self):
         with self.assertRaises(trace_cache.TraceCacheError):
             trace_cache.reconstruct_trace(
