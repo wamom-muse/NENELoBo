@@ -500,20 +500,22 @@ def api_queue():
                                  i["ocr_at"] if i["ocr_at"] is not None
                                  else float("inf"),
                                  i["name"]))
-    # 整合性OKはサンプル検証用に少量（9件に1件）混ぜる
-    priority = tiers[0] + tiers[1]
-    samples = tiers[2]
-    queue = []
-    pi = si = 0
-    while pi < len(priority) or si < len(samples):
-        take = priority[pi:pi + 9]
-        queue.extend(take)
-        pi += len(take)
-        if si < len(samples):
-            queue.append(samples[si])
-            si += 1
-        if not take and si >= len(samples):
-            break
+    # 役割で割り当てを分ける:
+    #  鯖民: 曲名・難易度が特定できてコンボ数も合うもの（tier2）と、
+    #        何も取得できていないもの（結果なし・予測なし）を優先
+    #  オーナー: 曲名・難易度が特定できていないものと、
+    #            コンボ数が合わないもの（補正あり）を優先
+    def role_rank(item):
+        no_result = item["reason"] in ("結果なし", "予測なし")
+        if a.get("role") == "owner":
+            return 1 if (item["tier"] == 2 or no_result) else 0
+        return 0 if (item["tier"] == 2 or no_result) else 1
+
+    queue = tiers[0] + tiers[1] + tiers[2]
+    queue.sort(key=lambda i: (role_rank(i), i["skipped"],
+                              i["ocr_at"] if i["ocr_at"] is not None
+                              else float("inf"),
+                              i["name"]))
     return jsonify({
         "total": total_images,
         "labeled": total_labeled,
