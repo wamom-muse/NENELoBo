@@ -20,6 +20,9 @@ result_calc.py は EasyOCR 等の重い依存を import するため、判定ロ
 - debug 出力: 運用者キーのときだけ許可する。OCR_ALLOW_DEBUG=1 の
   明示許可は認証なし運用・匿名リクエスト向けで、ユーザーキーでは
   常に不可。
+- tuning trace 出力: 運用者キー認証に加え、サーバー側で
+  OCR_ALLOW_TRACE=1 を明示した場合だけ許可する。debug と違い、
+  認証なし運用でも匿名・ユーザーキーへは出さない。
 - サイズ制限: アップロードのバイト数と、デコード後のピクセル数。
   content_length は欠けることがあるので、実バイト数で判定する。
 """
@@ -344,6 +347,21 @@ def debug_allowed(headers, auth=None, registry=None):
     if auth.is_user or not auth.authorized:
         return False
     return os.environ.get("OCR_ALLOW_DEBUG", "").strip() == "1"
+
+
+def trace_allowed(headers, auth=None, registry=None):
+    """認識チューニング用トレースを返してよいか。
+
+    公開API・ユーザーキー・bot-mini の通常経路へ候補や切り抜き座標を
+    出さないため、条件は運用者キー認証 AND サーバー側の明示有効化
+    （OCR_ALLOW_TRACE=1）の両方とする。クライアントが trace=1 や
+    X-Nenelobo-Source を付けるだけでは取得できない。
+    """
+    if os.environ.get("OCR_ALLOW_TRACE", "").strip() != "1":
+        return False
+    if auth is None:
+        auth = authenticate(headers, registry=registry)
+    return bool(auth is not None and auth.is_operator)
 
 
 def max_upload_bytes():

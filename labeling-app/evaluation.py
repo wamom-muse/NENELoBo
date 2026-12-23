@@ -28,6 +28,7 @@ import uuid
 from pathlib import Path
 
 import label_format
+import trace_cache
 
 COUNT_KEYS = ("perfect", "great", "good", "bad", "miss")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -234,7 +235,7 @@ def _image_content_type(filename):
     return "image/png"
 
 
-def fetch_prediction(url, filename, data: bytes, timeout=180):
+def fetch_prediction(url, filename, data: bytes, timeout=180, trace=False):
     """result-calc の /ocr に画像を送り、予測 JSON を返す。"""
     boundary = "----eval-" + uuid.uuid4().hex
     head = (
@@ -242,9 +243,13 @@ def fetch_prediction(url, filename, data: bytes, timeout=180):
         f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
         f"Content-Type: {_image_content_type(filename)}\r\n\r\n"
     ).encode()
+    trace_value = "1" if trace else "0"
     tail = (
         f"\r\n--{boundary}\r\n"
         'Content-Disposition: form-data; name="debug"\r\n\r\n0\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="trace"\r\n\r\n'
+        f"{trace_value}\r\n"
         f"--{boundary}--\r\n"
     ).encode()
     req = urllib.request.Request(
@@ -268,12 +273,33 @@ def fetch_prediction(url, filename, data: bytes, timeout=180):
         raise RuntimeError(f"HTTP {e.code}: {body}") from e
 
 
-def replay_pairs(images_dir, pairs, url):
-    """各ラベル画像を現在の result-calc に送り直し、予測を差し替えたペアを返す。"""
+def replay_pairs(images_dir, pairs, url, trace_path=None):
+    """各ラベル画像を現在の result-calc に送り直し、予測を差し替えたペアを返す。
+
+    trace_path を明示した場合だけ、運用者専用トレースを要求して
+    {trace, label} envelope をJSONLへ保存する。result-calc 側で
+    OCR_ALLOW_TRACE=1 と運用者キーが揃っていない場合は、黙って
+    トレース無しで進めずエラーにする。返却する prediction からは
+    trace を剥がし、通常の保存済み予測へ混ぜない。
+    """
     images_dir = Path(images_dir)
     out = []
+    envelopes = []
     for pair in pairs:
         img_path = images_dir / pair["image"]
-        pred = fetch_prediction(url, pair["image"], img_path.read_bytes())
+        pred = fetch_prediction(
+            url, pair["image"], img_path.read_bytes(),
+            trace=trace_path is not None)
+        if trace_path is not None:
+            trace = pred.pop("trace", None)
+            trace_error = pred.pop("trace_error", None)
+            if not isinstance(trace, dict):
+                raise RuntimeError(
+                    "トレースが返りませんでした。result-calc の "
+                    "OCR_ALLOW_TRACE=1 と運用者キー（OCR_API_KEY）を"
+                    f"確認してください: {trace_error or 'trace missing'}")
+            envelopes.append({"trace": trace, "label": pair["label"]})
         out.append({"image": pair["image"], "label": pair["label"], "prediction": pred})
+    if trace_path is not None:
+        trace_cache.write_trace_jsonl(trace_path, envelopes)
     return out

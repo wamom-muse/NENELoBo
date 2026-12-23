@@ -3,7 +3,7 @@ FROM python:3.15-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py promote_backfill.py evaluation.py evaluate.py tuning_dataset.py tuning_report.py discord_edit.py label_format.py migrate_cards.py cleanup_cards.py scan_old_cards.py migrate_multi_difficulty.py ./
+COPY app.py promote_backfill.py evaluation.py evaluate.py tuning_dataset.py tuning_report.py trace_cache.py trace_evaluate.py discord_edit.py label_format.py migrate_cards.py cleanup_cards.py scan_old_cards.py migrate_multi_difficulty.py ./
 
 EXPOSE 53750
 CMD ["python", "app.py"]
