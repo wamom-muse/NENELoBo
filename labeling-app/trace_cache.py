@@ -451,6 +451,15 @@ def reconstruct_trace(trace, overrides=None):
             player, title=title, chart=chart,
             label_difficulty=label_difficulty, th=th)
         if values is None:
+            if not final_results:
+                # ラベル領域未検出時のぼけフォールバック等では、候補が
+                # 棄却されると元の最終結果自体が空になる。error行を
+                # 捏造せず空結果を再現し、閾値上書きで候補が採用
+                # 可能になった場合だけ結果行を生成する。
+                warnings.append(
+                    "元の最終結果が空で判定数候補も棄却されたため、"
+                    "空結果を保持しました")
+                continue
             results.append({
                 "player": player_number,
                 "error": "スコア認識に失敗（すべての候補でNG）",
