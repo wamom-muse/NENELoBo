@@ -47,6 +47,7 @@ from api_guard import (
 )
 from jacket_crop import detect_jacket_crop, detect_jacket_crop_with_info
 from name_extract import extract_player_name
+from title_fallback import maybe_run_title_fallback, run_title_wide_fallback
 from priority_queue import PriorityGate, QueueFull, QueueTimeout
 from trace_logic import (
     DEFAULT_THRESHOLDS,
@@ -1226,6 +1227,37 @@ def _trace_jacket(analysis, width, height):
     }
 
 
+def _trace_title_fallback(fallback_trace, width, height):
+    """広域フォールバックのトレース座標を正規化する。
+
+    OCRトークン本文やプレイヤー名は含めない。候補曲名は通常の
+    jacket/title トレースと同じく、再評価に必要な範囲で残す。
+    """
+    if not fallback_trace:
+        return {"executed": False}
+    traced = dict(fallback_trace)
+    jacket = traced.get("jacket")
+    if isinstance(jacket, dict):
+        jacket = dict(jacket)
+        windows = []
+        for window in jacket.get("search_windows") or []:
+            item = dict(window)
+            for key in ("search_box", "frame_bbox", "bbox"):
+                if item.get(key):
+                    item[key] = normalized_box(item[key], width, height)
+            windows.append(item)
+        jacket["search_windows"] = windows
+        traced["jacket"] = jacket
+    ocr = traced.get("ocr")
+    if isinstance(ocr, dict):
+        ocr = dict(ocr)
+        if ocr.get("search_box"):
+            ocr["search_box"] = normalized_box(
+                ocr["search_box"], width, height)
+        traced["ocr"] = ocr
+    return traced
+
+
 def _master_charts_for_titles(titles):
     """候補曲名の総ノーツ数表だけをトレースへ入れる。"""
     total_map = load_total_notes_map()
@@ -1687,7 +1719,84 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     if jacket_title:
         song_title = jacket_title
 
+    # Phase 3: 通常経路で曲名が取れなかった場合だけ、上部帯を
+    # 広く探す。曲名が取れている画像の結果・仲裁・処理時間は変えない。
+    # 誤判定の上書きもしない。
+    def _run_title_fallback():
+        return run_title_wide_fallback(
+            img,
+            analyze_jacket=analyze_song_by_jacket,
+            analyze_title=analyze_song_title,
+            reader_factory=get_jp_en_reader,
+            existing_label_difficulty=label_difficulty,
+        )
+
+    try:
+        if collector is not None and not song_title:
+            with collector.stage("title_wide_fallback"):
+                title_fallback = maybe_run_title_fallback(
+                    song_title, _run_title_fallback)
+        else:
+            title_fallback = maybe_run_title_fallback(
+                song_title, _run_title_fallback)
+    except Exception as e:
+        logging.warning(f"曲名広域フォールバックで例外: {e}")
+        if collector is not None:
+            collector.error("title_wide_fallback", e)
+        title_fallback = {
+            "executed": True,
+            "reason": "primary_title_null",
+            "selected": None,
+            "jacket_title": None,
+            "ocr_title": None,
+            "jacket_analysis": None,
+            "title_analysis": None,
+            "label_difficulty": label_difficulty,
+            "difficulty_label_candidates": [],
+            "trace": {
+                "executed": True,
+                "reason": "primary_title_null",
+                "errors": [{
+                    "stage": "title_wide_fallback",
+                    "type": type(e).__name__,
+                }],
+            },
+        }
+
+    if title_fallback.get("executed"):
+        if title_fallback.get("jacket_analysis") is not None:
+            jacket_analysis = title_fallback["jacket_analysis"]
+            jacket_title = title_fallback.get("jacket_title")
+        if title_fallback.get("title_analysis") is not None:
+            title_analysis = title_fallback["title_analysis"]
+            ocr_title = title_fallback.get("ocr_title")
+        if not label_difficulty:
+            label_difficulty = title_fallback.get("label_difficulty")
+        for candidate in title_fallback.get(
+                "difficulty_label_candidates") or []:
+            item = dict(candidate)
+            if item.get("box"):
+                item["box"] = normalized_box(
+                    item["box"], original_w, original_h)
+            difficulty_label_candidates.append(item)
+        song_title = jacket_title or ocr_title
+        if collector is not None:
+            # 有効候補を通常の jacket/title へ反映し、保存済み
+            # トレースの既定再構成でも同じ曲名になるようにする。
+            if title_fallback.get("jacket_analysis") is not None:
+                collector.set("jacket", _trace_jacket(
+                    jacket_analysis, original_w, original_h))
+            ocr_trace = (
+                (title_fallback.get("trace") or {}).get("ocr") or {})
+            if ocr_trace.get("search_box"):
+                collector.update("regions", {
+                    "wide_title_ocr": normalized_box(
+                        ocr_trace["search_box"], original_w, original_h),
+                })
+
     if collector is not None:
+        collector.set("title_fallback", _trace_title_fallback(
+            title_fallback.get("trace"), original_w, original_h))
         song_block_box = (
             song_block_x_offset, 0,
             song_block_x_offset + song_3top_block.shape[1],
@@ -1739,6 +1848,10 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             "title_null_reason": (
                 None if song_title else
                 "jacket_and_ocr_rejected"),
+            "title_fallback_executed": bool(
+                title_fallback.get("executed")),
+            "title_fallback_source": (
+                (title_fallback.get("trace") or {}).get("title_source")),
         })
 
     # 画像のアスペクト比を調整して中央切り抜き
