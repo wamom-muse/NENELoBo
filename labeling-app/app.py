@@ -1662,6 +1662,7 @@ async function refresh(opts = {}) {
     (await api('/api/queue?limit=100')).json(),
   ]);
   setProgress(data.labeled, data.total);
+  queueItems = queueData.queue || [];
   const mk = (items) => items.map(i => `
     <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}" title="${i.name}">
       <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
@@ -1859,12 +1860,8 @@ async function withBusy(fn) {
 }
 async function goNext() {
   const data = await refresh({ light: true });
-  const pool = myRole !== 'owner'
-    ? queueItems.filter(i => i.name !== current)
-    : (data.images || []).filter(i => !i.labeled && i.name !== current
-        && !(i.claimed_by && !i.claimed_by_me));
-  // 中サイズ生成済み（キャッシュあり）を優先して待ち時間を減らす
-  const next = pool.find(i => i.cached) || pool[0];
+  // 左一覧の一番上（優先キューの先頭）を選ぶ
+  const next = queueItems.find(i => i.name !== current);
   if (next) await select(next.name, { skipRefresh: true });
 }
 // 一括画面:
