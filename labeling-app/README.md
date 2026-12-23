@@ -201,6 +201,43 @@ nullありを「null」、真値が判明した行が無い場合を「真値不
 `relative_path` では `redacted` に置き換える。実ファイルとの照合は
 `image_id` / `sha256` で行う。
 
+## 認識チューニング Phase 1（トレースとキャッシュ再評価）
+
+運用者専用トレースは、result-calc 側で `OCR_ALLOW_TRACE=1` を明示し、
+運用者キーで認証されたリクエストだけに返る。公開APIのユーザーキーや
+匿名では `trace=1` を付けても取得できない。常時保存はせず、リプレイ時に
+保存先を明示した場合だけJSONLへ書く。
+
+```sh
+# 収集時だけ result-calc の OCR_ALLOW_TRACE=1 を有効化して反映する
+python evaluate.py --replay   --trace-output /app/data/labeling/tuning/traces.jsonl
+
+# 保存済み候補だけから閾値を変えて再評価する（OCR再実行なし）
+python trace_evaluate.py /app/data/labeling/tuning/traces.jsonl
+python trace_evaluate.py /app/data/labeling/tuning/traces.jsonl   --set jacket_min_margin=3
+python trace_evaluate.py /app/data/labeling/tuning/traces.jsonl   --thresholds-json '{"title_levenshtein_max_distance": 3}' --json
+```
+
+JSONLは1画像1行で、`{"trace": {...}, "label": {...}}` envelope。
+トレース単体だけの行も読める。`trace` には画像SHA-256、画面種別、
+コード版、マスターデータ版、設定ハッシュ、段階別所要時間、曲情報
+ブロック・ジャケット・PERFECT/MISS・プレイヤー行の正規化座標、
+ジャケット／曲名／難易度／判定数候補、最終仲裁と最終結果が入る。
+プレイヤー名、名前切り抜き、Discord ID、秘密情報は含めない。
+
+再評価で上書きできるのは、ジャケット距離／マージン、曲名候補採用
+閾値、難易度逆引き・マルチでの画面ラベル使用、判定数候補の信頼度・
+残差補正・先頭候補フォールバックなど、保存済み候補の選別条件だけ。
+切り抜き、OCR、前処理、候補生成そのものの変更は保存済みトレースでは
+再現できないため、未対応項目を指定するとエラーになる。候補が上限で
+切り捨てられている場合は、閾値を緩める方向の再評価が下限評価になる
+ことを警告する。
+
+コード版・マスターデータ版・設定ハッシュが混在する場合は警告する。
+期待値を固定したい場合は `--expected-code-version` /
+`--expected-config-hash` を指定する。収集が終わったら
+`OCR_ALLOW_TRACE` を外して result-calc を再作成すること。
+
 ## 設定
 
 | 環境変数 | 既定値 | 説明 |
