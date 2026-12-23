@@ -125,6 +125,7 @@
 |---|---|---|
 | `image` | ○ | リザルト画像（PNG / JPEG / WebP、10MB以下） |
 | `debug` | - | `1` で debug 出力を要求（下記条件あり） |
+| `trace` | - | `1` で運用者専用チューニングトレースを要求（下記条件あり） |
 
 ```bash
 curl -F "image=@result.png" https://nenelobo-calc.wamom.f5.si/ocr
@@ -187,6 +188,31 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 本番露出を抑えるため、debug は運用者キーのリクエストでのみ有効で、
 それ以外では無視されて通常レスポンスが返る。ユーザーキーでは常に
 無効。`OCR_ALLOW_DEBUG=1` の明示許可は認証なし運用（匿名）向け。
+
+### tuning trace 出力（運用者専用）
+
+`trace=1` を付けると、認識チューニング用の候補・領域・閾値・失敗理由を
+`trace` フィールドで返す。ただし有効になるのは、運用者キーで認証され、
+かつサーバー側で `OCR_ALLOW_TRACE=1` が明示されている場合だけ。
+公開APIのユーザーキー、匿名、単体 bot-mini の通常経路では、
+`trace=1` や `X-Nenelobo-Source` を付けても無視されて通常レスポンスが
+返る。debug と違い、認証なし運用向けの匿名許可はない。
+
+トレースにはプレイヤー名、名前切り抜き、Discord ID、秘密情報を含めない。
+曲情報ブロックのOCRトークン、ジャケット候補、曲名候補、難易度候補、
+PERFECT/MISS領域、判定数候補、最終仲裁、段階別所要時間、コード版・
+マスターデータ版・設定ハッシュを含む。候補数には上限があり、切り捨ては
+`truncation` に明示される。
+
+通常の収集は labeling-app のリプレイから明示保存する。
+
+```bash
+# result-calc 側で OCR_ALLOW_TRACE=1 を一時的に有効化して反映した後
+docker compose -f docker-compose.prod.yml exec labeling-app   python evaluate.py --replay   --trace-output /app/data/labeling/tuning/traces.jsonl
+```
+
+保存は明示指定時だけ行い、常時保存はしない。収集が終わったら
+`OCR_ALLOW_TRACE` を外して result-calc を再作成すること。
 
 ## POST /render-card
 
