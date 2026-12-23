@@ -4,6 +4,7 @@
 使い方:
   python3 evaluate.py [--data-dir DIR] [--json]
   python3 evaluate.py --replay [--url http://python-result-calc:53744/ocr]
+  python3 evaluate.py --replay --trace-output traces.jsonl
 
 既定では保存済みの予測（bot が記録した OCR 結果）と正解ラベルを突き合わせる。
 --replay ではラベル画像を現在の result-calc に送り直して計測するので、
@@ -63,19 +64,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default=os.environ.get("LABELING_DATA_DIR", "/app/data/labeling"))
     ap.add_argument("--replay", action="store_true", help="現在の result-calc で予測を取り直す")
+    ap.add_argument("--trace-output", default=None,
+                    help="リプレイ時に運用者専用トレースを保存するJSONL"
+                         "（--replay 必須、明示指定時のみ保存）")
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--assets-dir", default=None,
                     help="マスターデータのディレクトリ（既定: /app/assets、"
                          "旧形式ラベル・旧予測の難易度逆引き用）")
     args = ap.parse_args()
+    if args.trace_output and not args.replay:
+        ap.error("--trace-output は --replay と一緒に指定してください")
 
     images_dir = Path(args.data_dir) / "images"
     total_notes_map = label_format.default_total_notes_map(args.assets_dir)
     pairs = load_pairs(images_dir, total_notes_map)
     mode = "保存済み予測"
     if args.replay:
-        pairs = replay_pairs(images_dir, pairs, args.url)
+        pairs = replay_pairs(images_dir, pairs, args.url, trace_path=args.trace_output)
         mode = f"リプレイ ({args.url})"
     m = evaluate_pairs(pairs)
     if args.json:
