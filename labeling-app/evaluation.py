@@ -19,8 +19,10 @@ prediction は bot が保存した OCR 結果（{"results": [...]} 形式）。
 旧予測の難易度コピーの個別逆引き）。渡さない場合、旧形式複数人
 ラベルの真値難易度は不明として扱う。
 """
+import hashlib
 import json
 import os
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -273,33 +275,163 @@ def fetch_prediction(url, filename, data: bytes, timeout=180, trace=False):
         raise RuntimeError(f"HTTP {e.code}: {body}") from e
 
 
-def replay_pairs(images_dir, pairs, url, trace_path=None):
+def _pair_sha256(images_dir, pair, data=None):
+    sha256 = pair.get("_sha256")
+    if isinstance(sha256, str) and sha256:
+        return sha256.lower()
+    if data is None:
+        data = (Path(images_dir) / pair["image"]).read_bytes()
+    sha256 = hashlib.sha256(data).hexdigest()
+    pair["_sha256"] = sha256
+    return sha256
+
+
+def replay_pairs(images_dir, pairs, url, trace_path=None,
+                 overwrite_trace=False, progress=False):
     """各ラベル画像を現在の result-calc に送り直し、予測を差し替えたペアを返す。
 
     trace_path を明示した場合だけ、運用者専用トレースを要求して
-    {trace, label} envelope をJSONLへ保存する。result-calc 側で
-    OCR_ALLOW_TRACE=1 と運用者キーが揃っていない場合は、黙って
-    トレース無しで進めずエラーにする。返却する prediction からは
-    trace を剥がし、通常の保存済み予測へ混ぜない。
+    {trace, label} envelope をJSONLへ1件ごとに追記・flushする。
+    既存JSONLに収録済みの image_id は再送せず、保存済みトレースの
+    最終結果を予測として使うため、同じコマンドで途中から再開できる。
+    overwrite_trace=True の場合も、最初のトレース取得に成功するまでは
+    既存ファイルを消さない（設定ミスで収集済み分を失わないため）。
+
+    result-calc 側で OCR_ALLOW_TRACE=1 と運用者キーが揃っていない場合は、
+    最初の試行で明確に止める。個別画像のOCR失敗は記録して次へ進み、
+    収集済み分は残す。返却する prediction からは trace を剥がし、
+    通常の保存済み予測へ混ぜない。
     """
     images_dir = Path(images_dir)
+    trace_path = Path(trace_path) if trace_path is not None else None
+    existing_records = {}
+    if trace_path is not None and not overwrite_trace:
+        # 壊れた既存JSONLは行番号付きエラー。黙って上書き・無視しない。
+        for record in trace_cache.load_trace_records(trace_path) \
+                if trace_path.exists() else []:
+            image_id = record["trace"].get("image_id")
+            if not isinstance(image_id, str) or not image_id:
+                raise trace_cache.TraceCacheError(
+                    f"{trace_path}:{record['line']}: "
+                    "trace.image_id がありません")
+            existing_records[image_id] = record["trace"]
+
     out = []
-    envelopes = []
-    for pair in pairs:
-        img_path = images_dir / pair["image"]
-        pred = fetch_prediction(
-            url, pair["image"], img_path.read_bytes(),
-            trace=trace_path is not None)
-        if trace_path is not None:
-            trace = pred.pop("trace", None)
-            trace_error = pred.pop("trace_error", None)
-            if not isinstance(trace, dict):
-                raise RuntimeError(
-                    "トレースが返りませんでした。result-calc の "
-                    "OCR_ALLOW_TRACE=1 と運用者キー（OCR_API_KEY）を"
-                    f"確認してください: {trace_error or 'trace missing'}")
-            envelopes.append({"trace": trace, "label": pair["label"]})
-        out.append({"image": pair["image"], "label": pair["label"], "prediction": pred})
-    if trace_path is not None:
-        trace_cache.write_trace_jsonl(trace_path, envelopes)
+    attempted = succeeded = skipped = failed = 0
+    failures = []
+    started = time.monotonic()
+    trace_file = None
+
+    def emit_progress(done):
+        if not progress:
+            return
+        elapsed = time.monotonic() - started
+        eta = ""
+        if attempted and done < len(pairs):
+            # 実測した1件あたり時間からの概算。保証値ではない。
+            eta_seconds = elapsed / max(1, attempted) * (len(pairs) - done)
+            eta = f" ETA約{eta_seconds:.0f}秒（実測からの概算）"
+        print(
+            f"リプレイ進捗: {done}/{len(pairs)} "
+            f"成功{succeeded} スキップ{skipped} 失敗{failed} "
+            f"経過{elapsed:.0f}秒{eta}",
+            flush=True)
+
+    try:
+        for index, pair in enumerate(pairs, start=1):
+            img_path = images_dir / pair["image"]
+            data = None
+            if trace_path is not None:
+                data = img_path.read_bytes()
+                image_id = "sha256:" + _pair_sha256(
+                    images_dir, pair, data)
+                existing_trace = existing_records.get(image_id)
+                if existing_trace is not None:
+                    skipped += 1
+                    final = existing_trace.get("final") or {}
+                    out.append({
+                        "image": pair["image"],
+                        "label": pair["label"],
+                        "prediction": {
+                            "results": final.get("results") or []},
+                    })
+                    if index % 10 == 0 or index == len(pairs):
+                        emit_progress(index)
+                    continue
+            if data is None:
+                data = img_path.read_bytes()
+            attempted += 1
+            try:
+                pred = fetch_prediction(
+                    url, pair["image"], data,
+                    trace=trace_path is not None)
+            except Exception as e:
+                failed += 1
+                failures.append((pair["image"], str(e)))
+                out.append({
+                    "image": pair["image"],
+                    "label": pair["label"],
+                    "prediction": None,
+                    "_replay_error": str(e),
+                })
+                if index % 10 == 0 or index == len(pairs):
+                    emit_progress(index)
+                continue
+
+            if trace_path is not None:
+                trace = pred.pop("trace", None)
+                trace_error = pred.pop("trace_error", None)
+                if not isinstance(trace, dict):
+                    message = (
+                        "トレースが返りませんでした。result-calc の "
+                        "OCR_ALLOW_TRACE=1 と運用者キー（OCR_API_KEY）を"
+                        f"確認してください: {trace_error or 'trace missing'}")
+                    if attempted == 1 and succeeded == 0:
+                        raise RuntimeError(message)
+                    failed += 1
+                    failures.append((pair["image"], message))
+                    out.append({
+                        "image": pair["image"],
+                        "label": pair["label"],
+                        "prediction": None,
+                        "_replay_error": message,
+                    })
+                    if index % 10 == 0 or index == len(pairs):
+                        emit_progress(index)
+                    continue
+                if trace_file is None:
+                    trace_path.parent.mkdir(parents=True, exist_ok=True)
+                    # overwrite は最初の成功後にだけ既存を切り捨てる。
+                    mode = "w" if overwrite_trace else "a"
+                    trace_file = open(trace_path, mode, encoding="utf-8")
+                envelope = {"trace": trace, "label": pair["label"]}
+                trace_file.write(
+                    json.dumps(envelope, ensure_ascii=False) + "\n")
+                trace_file.flush()
+                os.fsync(trace_file.fileno())
+                image_id = trace.get("image_id")
+                if isinstance(image_id, str) and image_id:
+                    existing_records[image_id] = trace
+            succeeded += 1
+            out.append({
+                "image": pair["image"],
+                "label": pair["label"],
+                "prediction": pred,
+            })
+            if index % 10 == 0 or index == len(pairs):
+                emit_progress(index)
+    finally:
+        if trace_file is not None:
+            trace_file.close()
+
+    if attempted and succeeded == 0 and skipped == 0:
+        first = failures[0][1] if failures else "unknown error"
+        raise RuntimeError(
+            f"リプレイが全件失敗しました（{attempted}件）: {first}")
+    if failures and progress:
+        print(f"リプレイ失敗: {len(failures)}件", flush=True)
+        for image, message in failures[:20]:
+            print(f"  {image}: {message}", flush=True)
+        if len(failures) > 20:
+            print(f"  ...ほか{len(failures) - 20}件", flush=True)
     return out
