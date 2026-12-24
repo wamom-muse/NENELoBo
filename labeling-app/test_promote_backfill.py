@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -106,6 +108,78 @@ class PromoteBackfillTest(unittest.TestCase):
         self.assertEqual(len(again), 1)
         self.assertEqual(stats["existing_name"], 2)
 
+    def test_discarded_name_and_hash_excluded_and_counted(self):
+        discarded = self.dest.parent / "discarded"
+        discarded.mkdir()
+        # 同名が discarded にある
+        write_image(self.src1, "2026-12-01T00-00-00-a.webp", b"a",
+                    pred(title=None))
+        write_image(discarded, "2026-12-01T00-00-00-a.webp", b"a", pred())
+        # 別名だが同一ハッシュが discarded にある
+        write_image(self.src1, "2026-12-02T00-00-00-b.webp", b"same",
+                    pred(title=None))
+        write_image(discarded, "2026-01-01T00-00-00-x.webp", b"same",
+                    pred())
+        # 通常候補
+        write_image(self.src1, "2026-12-03T00-00-00-c.webp", b"c",
+                    pred(title=None))
+        candidates, stats = pb.collect_candidates(
+            [self.src1], self.dest, {0, 1}, 0,
+            exclude_dirs=[str(discarded)])
+        self.assertEqual([c["name"] for c in candidates],
+                         ["2026-12-03T00-00-00-c.webp"])
+        self.assertEqual(stats["discarded"], 2)
+        self.assertEqual(stats["duplicate"], 0)
+        self.assertEqual(stats["existing_name"], 0)
+
+    def test_main_dry_run_excludes_discarded_by_default(self):
+        discarded = self.dest.parent / "discarded"
+        discarded.mkdir()
+        write_image(self.src1, "2026-12-01T00-00-00-a.webp", b"a",
+                    pred(title=None))
+        write_image(discarded, "2026-12-01T00-00-00-a.webp", b"a", pred())
+        write_image(self.src1, "2026-12-02T00-00-00-b.webp", b"b",
+                    pred(title=None))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = pb.main(["--source", str(self.src1),
+                          "--dest", str(self.dest),
+                          "--tiers", "0,1,2", "--limit", "0"])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("dry-run（昇格予定）: 1 件", text)
+        self.assertIn("discarded 1", text)
+        # dry-runなのでコピーされていない
+        self.assertFalse(
+            (self.dest / "2026-12-02T00-00-00-b.webp").exists())
+
+    def test_auto_promote_rescans_until_no_remaining(self):
+        discarded = self.dest.parent / "discarded"
+        discarded.mkdir()
+        for i in range(3):
+            write_image(self.src1, f"2026-12-0{i + 1}T00-00-00-{i}.webp",
+                        f"img{i}".encode(), pred(title=None))
+        state = {}
+        fingerprint = (("src", 1),)
+        selected, remaining = pb.auto_promote_once(
+            [self.src1], self.dest, discarded, 2, state, fingerprint)
+        self.assertEqual(len(selected), 2)
+        self.assertTrue(remaining)
+        self.assertNotIn("fingerprint", state)
+        # 取得元が変わらなくても残りを取りに行く
+        selected, remaining = pb.auto_promote_once(
+            [self.src1], self.dest, discarded, 2, state, fingerprint)
+        self.assertEqual(len(selected), 1)
+        self.assertFalse(remaining)
+        self.assertEqual(state["fingerprint"], fingerprint)
+        # 候補ゼロ確認後は同じ fingerprint で再走査しない
+        write_image(self.src1, "2026-12-04T00-00-00-3.webp", b"img3",
+                    pred(title=None))
+        selected, remaining = pb.auto_promote_once(
+            [self.src1], self.dest, discarded, 2, state, fingerprint)
+        self.assertEqual(selected, [])
+        self.assertFalse(remaining)
+
     def test_include_ok_sample(self):
         write_image(self.src1, "2026-12-01T00-00-00-a.webp", b"a", pred())
         write_image(self.src1, "2026-12-02T00-00-00-b.webp", b"b", pred())
@@ -137,6 +211,16 @@ class CleanupTest(unittest.TestCase):
             write_image(dest, "2026-12-02T00-00-00-b.webp", b"b")
             # 未昇格 → 対象外
             write_image(src, "2026-12-03T00-00-00-c.webp", b"c", pred())
+            discarded = dest.parent / "discarded"
+            discarded.mkdir()
+            # discarded に画像＋サイドカー → コピーが残るので掃除対象
+            write_image(src, "2026-12-04T00-00-00-d.webp", b"d", pred())
+            write_image(discarded, "2026-12-04T00-00-00-d.webp", b"d",
+                        pred())
+            # discarded に画像だけ（サイドカーなし）→ 対象外
+            write_image(src, "2026-12-05T00-00-00-e.webp", b"e", pred())
+            write_image(discarded, "2026-12-05T00-00-00-e.webp", b"e")
             targets = pb.cleanup_candidates([src], dest)
             self.assertEqual([p.name for p in targets],
-                             ["2026-12-01T00-00-00-a.webp"])
+                             ["2026-12-01T00-00-00-a.webp",
+                              "2026-12-04T00-00-00-d.webp"])
