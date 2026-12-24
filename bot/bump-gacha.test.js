@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   normalizeCatalog,
   isCatalogFresh,
+  isTargetGacha,
   selectActiveGacha,
   rankActiveGachas,
   classifyGacha,
@@ -197,6 +198,32 @@ test('ガチャ種別判定: 恒常は緑券+ボーナス、限定はピンク�
   );
   assert.deepEqual(
     (({ ticketType, bonusEligible }) => ({ ticketType, bonusEligible }))(classifyGacha(limited, catalog)),
+    { ticketType: 'limited', bonusEligible: false },
+  );
+});
+
+test('○回限定ガチャは対象外（シール券の使用・交換ができないため）', () => {
+  const catalog = fixtureCatalog();
+  const limited = catalog.gachas.find((g) => g.id === 101);
+  const prize = {
+    ...limited,
+    id: 900,
+    name: '[100回限定]25時、ナイトコードで。 Memories 育成応援プライズガチャ',
+  };
+  assert.equal(isTargetGacha(prize, catalog), false);
+  assert.equal(isTargetGacha(limited, catalog), true);
+  // 開催中でも選択候補に入らない
+  const withPrize = { ...catalog, gachas: [prize] };
+  assert.equal(selectActiveGacha(withPrize, NOW, []), null);
+  assert.deepEqual(rankActiveGachas(withPrize, NOW, []), []);
+});
+
+test('復刻限定ガチャ（星4率3%）の券はピンク（limited）', () => {
+  const catalog = rankingCatalog();
+  const revival = catalog.gachas.find((g) => g.id === 203);
+  assert.equal(revival.rates.rarity_4, 3);
+  assert.deepEqual(
+    (({ ticketType, bonusEligible }) => ({ ticketType, bonusEligible }))(classifyGacha(revival, catalog)),
     { ticketType: 'limited', bonusEligible: false },
   );
 });

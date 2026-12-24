@@ -66,7 +66,7 @@ function loadCatalog() {
 const HELP_TEXT = [
   '🧪 ガチャデバッグBot コマンド',
   '`!gacha` … Bump1回分（10連）をシミュレーション',
-  `\`!gacha <N>\` … N回連続（上限${MAX_RUNS}回。1回につき3メッセージ出るので注意）`,
+  `\`!gacha <N>\` … N回連続（上限${MAX_RUNS}回。1回分は1投稿で、カードが1枚ずつ開示されるため約10秒かかる）`,
   '`!gacha list` … 開催中ガチャを優先順位順に表示',
   '`!gacha reset` … デバッグ用状態ファイル（所持・シール・累計）を初期化',
   '`!gacha help` … このヘルプ',
