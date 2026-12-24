@@ -596,7 +596,8 @@ function formatSettlementLines(events) {
 // 編集に失敗しても最終形が必ず届くよう、失敗時は最終内容を送り直す。
 async function sendWithReveal(mainChannel, { headerLines, emojis, restLines, revealIntervalMs, sleep }) {
   const maskedRows = (revealedCount) => {
-    const cells = emojis.map((emoji, i) => (i < revealedCount ? emoji : '？'));
+    const masked = process.env.EMOJI_MASKED || '❓';
+    const cells = emojis.map((emoji, i) => (i < revealedCount ? emoji : masked));
     // カード絵文字の行は見出し記法で大きく表示する。
     return [`# ${cells.slice(0, 5).join(' ')}`, `# ${cells.slice(5).join(' ')}`];
   };
