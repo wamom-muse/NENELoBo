@@ -14,7 +14,9 @@ import {
   normalizeCatalog,
   isCatalogFresh,
   rankActiveGachas,
+  pickRotationEntry,
   normalizeSeasonState,
+  formatTopRate,
 } from './bump-gacha.js';
 
 const MAX_RUNS = 30;
@@ -45,12 +47,12 @@ function stateFilePath() {
   return path.join(DATA_DIR, `bumpGachaCount${jstNow.getFullYear()}.json`);
 }
 
-function loadOwnedCardIds() {
+function loadState() {
   try {
     const raw = JSON.parse(fs.readFileSync(stateFilePath(), 'utf-8'));
-    return normalizeSeasonState(raw).ownedCardIds;
+    return normalizeSeasonState(raw);
   } catch {
-    return [];
+    return normalizeSeasonState(null);
   }
 }
 
@@ -83,20 +85,22 @@ async function handleList(channel) {
     await channel.send('⚠️ カタログが古いため、本番では簡易抽選にフォールバックします。downloaderの更新を待ってください。');
     return;
   }
-  const ranked = rankActiveGachas(catalog, nowMs, loadOwnedCardIds());
+  const state = loadState();
+  const ranked = rankActiveGachas(catalog, nowMs, state.ownedCardIds);
+  const nextPick = pickRotationEntry(ranked, state.lastDrawnGachaKey);
   if (ranked.length === 0) {
-    await channel.send('開催中の対象ガチャがありません（バースデー・セレクト・有償確定は対象外）。');
+    await channel.send('開催中の対象ガチャがありません（セレクト・有償確定・○回限定は対象外）。');
     return;
   }
   const fmtDate = (ms) => new Date(ms).toLocaleString('ja-JP', {
     timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
   });
-  const lines = ['🎰 開催中ガチャ（優先順位順、先頭が選択される）'];
+  const lines = ['🎰 開催中ガチャ（優先順位順、同レベルは順番に引く）'];
   ranked.forEach((r, i) => {
-    const selected = i === 0 ? ' ← 選択中' : '';
+    const selected = r === nextPick ? ' ← 次に引く' : '';
     lines.push(
       `${i + 1}. [${r.categoryLabel}] ${r.gacha.name}`
-      + `（未所持PU ${r.unownedPickupCount}/${r.pickupCount}・星4率${r.gacha.rates.rarity_4 ?? '?'}%・${fmtDate(r.gacha.endAt)}まで）${selected}`,
+      + `（未所持PU ${r.unownedPickupCount}/${r.pickupCount}・${formatTopRate(r.gacha)}・${fmtDate(r.gacha.endAt)}まで）${selected}`,
     );
   });
   await channel.send(lines.join('\n'));
