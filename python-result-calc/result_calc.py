@@ -33,6 +33,7 @@ from difficulty_resolve import (
     custom_chart_suspected,
     load_total_notes_map,
     resolve_difficulties,
+    select_label_difficulty,
 )
 from api_guard import (
     API_VERSION,
@@ -1708,9 +1709,14 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     song_title = None
     target = None
 
+    # 全文OCRでラベルを落としても、下半分OCRの候補が一意に強ければ使う。
+    # マルチでは resolve_difficulties がラベルを使わないため影響しない。
+    label_difficulty = select_label_difficulty(
+        difficulty_info[0] if difficulty_info else None,
+        difficulty_label_candidates,
+    )
     if difficulty_info:
         _, diff_y, _ = difficulty_info
-        label_difficulty = difficulty_info[0]
 
         # 曲名候補は難易度と最も y が遠いもの
         if other_texts:
