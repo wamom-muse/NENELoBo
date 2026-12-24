@@ -383,7 +383,8 @@ test('連動Bumpガチャ: 絵文字環境変数がシール行・累計行に�
     assert.match(final, /シール \d+\/300（券 <:ticketN:3>\d+）/);
     assert.match(final, /> -# <:fragment:1>想いのカケラ/);
     assert.match(final, /> -# <:crystal:2>純結晶/);
-    assert.match(final, /> -# ガチャシール券\.+<:ticketN:3>\d+枚・<:ticketL:4>\d+枚/);
+    assert.match(final, /> -# <:ticketN:3>\.+0枚/);
+    assert.match(final, /> -# <:ticketL:4>\.+0枚/);
   } finally {
     delete process.env.EMOJI_FRAGMENT;
     delete process.env.EMOJI_CRYSTAL;
