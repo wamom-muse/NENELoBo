@@ -204,6 +204,26 @@ PERFECT/MISS領域、判定数候補、最終仲裁、段階別所要時間、�
 マスターデータ版・設定ハッシュを含む。候補数には上限があり、切り捨ては
 `truncation` に明示される。
 
+段階別所要時間は `timings_ms`（同名段階は蓄積、入れ子は内訳）と
+`performance` に入る。`performance` にはキュー待ち
+（`queue_wait_ms`）、画像デコード（`image_decode_ms`）、実行時間、
+最上位段階の合計と未分類残差（`residual_ms`）、レイアウト種別
+（normal／portrait／multi／versus／no_result）、人数、reader／用途別の
+OCR呼び出し回数・時間・入力ピクセル数、フォールバックの発火・採用が
+入る。曲名・OCRテキスト本文・プレイヤー名・識別子は計測項目に含めない。
+計測は trace 有効時だけ行い、公開API・ユーザーキー経路の応答には出ない。
+集計は labeling-app の `trace_analyze.py` が段階ごとに件数・中央値・
+p90・p95・最大・合計・実行時間に占める割合・発火率・寄与
+（発火率×中央値）を出し、レイアウト別・人数別・split別
+（dev／validation／dev+validation）に分ける。test は holdout のため
+件数と総時間だけを表示し、旧トレースの計測欠測は absent として数える。
+
+速度計測として読む場合は、同時実行数の自動調整とリプレイ並行数の
+影響を避けるため、収集時だけ `.env` に
+`OCR_ADAPTIVE_CONCURRENCY=0` と `OCR_MAX_CONCURRENT=1` を設定して
+result-calc を再作成し、リプレイも `--concurrency 1` で回すこと。
+収集後は元の設定へ戻す。
+
 通常の収集は labeling-app のリプレイから明示保存する。上限・層別・
 dry-run・再開が使えるので、全件リプレイではなくまず20件スモーク、
 次に300件層別収集の順が安全である。`--manifest` 指定時は Phase 0 の
