@@ -35,6 +35,20 @@ JACKET_Y_RANGES = ((0.0, 0.22), (0.08, 0.32), (0.18, 0.42))
 
 TITLE_OCR_Y_RANGE = (0.0, 0.35)
 
+# portrait 追加フォールバック。実データ（dev+validation）では
+# ジャケット枠が x0.49〜0.67 / y0.26〜0.32 付近、曲情報が右寄り・
+# 中段にあり、上35%全幅OCRの最上部クラスタ選別では断片を
+# 取りこぼす。コンテンツ帯だけを切り出して拡大し、帯内の
+# 意味のある断片をまとめて候補生成する。
+PORTRAIT_BAND_X_RANGE = (0.30, 1.0)
+PORTRAIT_BAND_Y_RANGE = (0.18, 0.45)
+PORTRAIT_CONTENT_Y_RANGE = (0.22, 0.48)
+# ジャケット単独では弱い候補でも、OCR候補と一致した場合だけ
+# portrait 限定でここまで許す。通常閾値は距離16・margin6。
+PORTRAIT_JACKET_MAX_DISTANCE_WITH_OCR = 20
+PORTRAIT_JACKET_MIN_MARGIN_WITH_OCR = 3
+PORTRAIT_JACKET_MAX_RANK_WITH_OCR = 3
+
 _UI_TOKENS = {
     "RESULT", "SCORE", "COMBO", "FULLCOMBO", "FULL", "CLEAR",
     "PERFECT", "GREAT", "GOOD", "BAD", "MISS", "MAXCOMBO",
@@ -610,3 +624,412 @@ def run_title_wide_fallback(img, *, analyze_jacket, analyze_title,
         "difficulty_label_candidates": difficulty_label_candidates,
         "trace": trace,
     }
+
+
+def is_portrait_image(img):
+    """既存の portrait 定義（aspect < 1）に合わせる。"""
+    h, w = img.shape[:2]
+    return bool(h and w and w < h)
+
+
+def _contrast_stretch(img):
+    """numpyだけでグレースケール化＋コントラスト伸張する。"""
+    if img.ndim == 3 and img.shape[2] >= 3:
+        gray = (
+            img[:, :, 0].astype(np.float32) * 0.114
+            + img[:, :, 1].astype(np.float32) * 0.587
+            + img[:, :, 2].astype(np.float32) * 0.299)
+    else:
+        gray = img.astype(np.float32)
+    lo, hi = np.percentile(gray, [2, 98])
+    if hi <= lo:
+        stretched = gray
+    else:
+        stretched = np.clip((gray - lo) * 255.0 / (hi - lo), 0, 255)
+    gray_u8 = stretched.astype(np.uint8)
+    return np.stack([gray_u8, gray_u8, gray_u8], axis=2)
+
+
+def _upscale_for_ocr(img, *, min_height=900):
+    """小さい帯だけ最近傍で拡大し、倍率も返す。"""
+    h = img.shape[0]
+    factor = 1
+    while h * factor < min_height and factor < 3:
+        factor += 1
+    if factor == 1:
+        return img, 1
+    return np.repeat(np.repeat(img, factor, axis=0), factor, axis=1), factor
+
+
+def portrait_ocr_bands(img, jacket_analysis=None):
+    """portrait曲情報帯の候補を返す。
+
+    ジャケット枠が分かればその周辺帯を優先し、無ければ診断で
+    曲情報があった右寄り・中段の固定帯を使う。2本目は
+    コンテンツ帯全幅のコントラスト伸張版。
+    """
+    h, w = img.shape[:2]
+    frame = ((jacket_analysis or {}).get("crop") or {}).get("frame_bbox")
+    if frame:
+        fx0, fy0, fx1, fy1 = [float(v) for v in frame[:4]]
+        box = (
+            max(0, int(fx0 - w * 0.08)),
+            max(0, int(fy0 - h * 0.07)),
+            w,
+            min(h, int(fy1 + h * 0.12)),
+        )
+        first = {"variant": "jacket_surround", "box": box}
+    else:
+        first = {
+            "variant": "right_band",
+            "box": (
+                int(w * PORTRAIT_BAND_X_RANGE[0]),
+                int(h * PORTRAIT_BAND_Y_RANGE[0]),
+                int(w * PORTRAIT_BAND_X_RANGE[1]),
+                int(h * PORTRAIT_BAND_Y_RANGE[1]),
+            ),
+        }
+    second = {
+        "variant": "content_contrast",
+        "box": (
+            0,
+            int(h * PORTRAIT_CONTENT_Y_RANGE[0]),
+            w,
+            int(h * PORTRAIT_CONTENT_Y_RANGE[1]),
+        ),
+    }
+    return [first, second]
+
+
+def select_portrait_title_tokens(results, *, image_width, image_height,
+                                 x_offset=0, y_offset=0, scale=1):
+    """portrait帯内トークンから曲名断片を選ぶ。
+
+    帯自体が曲情報周辺に限定されているため、最上部クラスタでは
+    切らず、難易度ラベル近傍か帯内の意味のある断片をまとめる。
+    UI語・数字だけ・難易度ラベルは既存選別と同じく除く。
+    """
+    tokens = []
+    difficulty_candidates = []
+    for bbox, text, conf in results or []:
+        raw_text = str(text or "").strip()
+        if not raw_text:
+            continue
+        try:
+            confidence = float(conf)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if confidence < 0.1:
+            continue
+        box = _token_box(
+            bbox, x_offset=x_offset, y_offset=y_offset, scale=scale)
+        token = {
+            "text": raw_text,
+            "confidence": confidence,
+            "box": box,
+            "y_center": (box[1] + box[3]) / 2,
+            "height": max(1.0, box[3] - box[1]),
+        }
+        tokens.append(token)
+        if raw_text.upper() in DIFFICULTY_LABELS:
+            difficulty_candidates.append({
+                "difficulty": raw_text.upper(),
+                "confidence": confidence,
+                "source": "portrait_title_ocr",
+                "box": box,
+                "_y_center": token["y_center"],
+                "_height": token["height"],
+            })
+
+    difficulty_candidates.sort(
+        key=lambda c: (-c["confidence"], c["_y_center"]))
+    label_difficulty = (
+        difficulty_candidates[0]["difficulty"]
+        if difficulty_candidates else None)
+
+    meaningful = []
+    for token in tokens:
+        text = token["text"]
+        compact = re.sub(r"[^A-Za-z0-9]", "", text).upper()
+        if text.upper() in DIFFICULTY_LABELS:
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?%?", text):
+            continue
+        if compact in _UI_TOKENS:
+            continue
+        if len(text) < 2:
+            continue
+        meaningful.append(token)
+
+    if difficulty_candidates:
+        anchor = difficulty_candidates[0]
+        tolerance = max(image_height * 0.07, anchor["_height"] * 2.2)
+        selected = [
+            token for token in meaningful
+            if abs(token["y_center"] - anchor["_y_center"]) <= tolerance
+        ]
+        cluster_reason = "near_difficulty_label"
+    else:
+        selected = list(meaningful)
+        cluster_reason = "portrait_band_all" if selected else "no_meaningful_tokens"
+
+    selected.sort(key=lambda t: (t["box"][1], t["box"][0]))
+    fragments = [token["text"] for token in selected]
+    target = None
+    if selected:
+        target = max(
+            selected, key=lambda t: (len(t["text"]), t["confidence"]))["text"]
+    for candidate in difficulty_candidates:
+        candidate.pop("_y_center", None)
+        candidate.pop("_height", None)
+    return {
+        "target": target,
+        "fragments": fragments,
+        "label_difficulty": label_difficulty,
+        "difficulty_label_candidates": difficulty_candidates,
+        "token_count": len(tokens),
+        "selected_fragment_count": len(selected),
+        "cluster_reason": cluster_reason,
+    }
+
+
+def _ocr_evidence_for_title(title, analyses):
+    """OCR候補群に title への裏付けがあるか返す。
+
+    裏付けは、通常の動的Levenshtein上限以内で最良級か、
+    3文字以上のユニークフレーズ／読み一致。候補に居るだけでは
+    裏付けにしない。
+    """
+    lev = []
+    phrase = False
+    for analysis in analyses or []:
+        for candidate in (analysis or {}).get("candidates") or []:
+            if candidate.get("method") == "levenshtein":
+                lev.append(candidate)
+            if candidate.get("title") == title and candidate.get(
+                    "method") in ("unique_phrase", "reading") and (
+                    candidate.get("phrase_length") or 0) >= 3:
+                phrase = True
+    if phrase:
+        return True, "phrase"
+    own = [c for c in lev if c.get("title") == title]
+    if not own or not lev:
+        return False, None
+    own_best = min(c.get("distance", 10 ** 9) for c in own)
+    overall_best = min(c.get("distance", 10 ** 9) for c in lev)
+    limit = max(2, len(title) // 3)
+    if own_best <= limit and own_best <= overall_best + 1:
+        return True, "levenshtein"
+    return False, None
+
+
+def _portrait_joint_arbitration(jacket_analysis, ocr_analyses):
+    """弱いジャケット候補をOCR一致時だけ採用できるか判定する。"""
+    candidates = sorted(
+        [c for c in (jacket_analysis or {}).get("candidates") or []
+         if c.get("title")],
+        key=lambda c: (c.get("distance", 10 ** 9), c.get("title") or ""))
+    for rank, candidate in enumerate(candidates, start=1):
+        if rank > PORTRAIT_JACKET_MAX_RANK_WITH_OCR:
+            break
+        title = candidate["title"]
+        distance = candidate.get("distance", 10 ** 9)
+        if distance > PORTRAIT_JACKET_MAX_DISTANCE_WITH_OCR:
+            continue
+        second = next(
+            (c.get("distance", 10 ** 9) for c in candidates
+             if c.get("title") != title),
+            None)
+        margin = None if second is None else second - distance
+        if margin is not None and margin < (
+                PORTRAIT_JACKET_MIN_MARGIN_WITH_OCR):
+            continue
+        evidence, source = _ocr_evidence_for_title(title, ocr_analyses)
+        if evidence:
+            return {
+                "decision": "accepted",
+                "reason": "portrait_jacket_ocr_agreement",
+                "jacket_title": title,
+                "jacket_distance": distance,
+                "jacket_margin": margin,
+                "jacket_rank": rank,
+                "ocr_agreement": True,
+                "agreement_source": source,
+            }
+    best = candidates[0] if candidates else {}
+    return {
+        "decision": "withheld",
+        "reason": "portrait_no_ocr_agreement",
+        "jacket_title": best.get("title"),
+        "jacket_distance": best.get("distance"),
+        "jacket_margin": best.get("margin_to_second"),
+        "jacket_rank": 1 if candidates else None,
+        "ocr_agreement": False,
+        "agreement_source": None,
+    }
+
+
+def run_portrait_title_fallback(img, fallback, *, analyze_title,
+                                reader_factory,
+                                existing_title_analysis=None):
+    """portraitかつ曲名nullの場合だけ追加帯OCRと共同仲裁を行う。
+
+    呼び出し側で multi でないことを確定してから呼ぶ想定。
+    landscape・曲名確定済みでは何もしない。
+    """
+    result = dict(fallback or {})
+    trace = dict(result.get("trace") or {})
+    h, w = img.shape[:2]
+    portrait_trace = {
+        "executed": False,
+        "reason": None,
+        "aspect": round(w / h, 6) if h else None,
+        "bands": [],
+        "errors": [],
+        "arbitration": None,
+    }
+    if result.get("selected"):
+        portrait_trace["reason"] = "title_already_found"
+        trace["portrait"] = portrait_trace
+        result["trace"] = trace
+        return result
+    if not is_portrait_image(img):
+        portrait_trace["reason"] = "not_portrait"
+        trace["portrait"] = portrait_trace
+        result["trace"] = trace
+        return result
+
+    portrait_trace["executed"] = True
+    portrait_trace["reason"] = "portrait_title_null"
+    ocr_analyses = [
+        a for a in (
+            existing_title_analysis,
+            result.get("title_analysis"),
+        ) if a
+    ]
+    portrait_analysis = None
+    difficulty_label_candidates = list(
+        result.get("difficulty_label_candidates") or [])
+    label_difficulty = result.get("label_difficulty")
+
+    try:
+        reader = reader_factory()
+    except Exception as e:
+        portrait_trace["errors"].append({
+            "stage": "portrait_reader", "type": type(e).__name__})
+        reader = None
+
+    if reader is not None:
+        for band in portrait_ocr_bands(img, result.get("jacket_analysis")):
+            x0, y0, x1, y1 = band["box"]
+            crop = img[y0:y1, x0:x1]
+            if crop.size == 0:
+                continue
+            if band["variant"] == "content_contrast":
+                crop = _contrast_stretch(crop)
+            ocr_img, factor = _upscale_for_ocr(crop)
+            ocr_img, stride = _downscale_by_stride(
+                ocr_img, max_width=2560, max_height=2560)
+            scale = stride / factor
+            try:
+                results = reader.readtext(ocr_img)
+            except Exception as e:
+                portrait_trace["errors"].append({
+                    "stage": "portrait_title_ocr",
+                    "variant": band["variant"],
+                    "type": type(e).__name__,
+                })
+                continue
+            selected = select_portrait_title_tokens(
+                results,
+                image_width=w,
+                image_height=h,
+                x_offset=x0,
+                y_offset=y0,
+                scale=scale,
+            )
+            analysis = None
+            if selected["fragments"]:
+                analysis = analyze_title(
+                    selected["target"], selected["fragments"])
+                ocr_analyses.append(analysis)
+                if analysis.get("selected"):
+                    portrait_analysis = analysis
+            portrait_trace["bands"].append({
+                "variant": band["variant"],
+                "search_box": band["box"],
+                "upscale_factor": factor,
+                "token_count": selected["token_count"],
+                "selected_fragment_count": selected[
+                    "selected_fragment_count"],
+                "cluster_reason": selected["cluster_reason"],
+                "label_difficulty": selected["label_difficulty"],
+                "selected": analysis.get("selected") if analysis else None,
+                "reason": (
+                    analysis.get("reason") if analysis else "no_ocr_text"),
+                "candidates": (
+                    analysis.get("candidates") or [] if analysis else []),
+                "candidate_total": (
+                    analysis.get("candidate_total") or 0 if analysis else 0),
+                "truncated": bool(analysis and analysis.get("truncated")),
+            })
+            for candidate in selected["difficulty_label_candidates"]:
+                if candidate not in difficulty_label_candidates:
+                    difficulty_label_candidates.append(candidate)
+            if not label_difficulty:
+                label_difficulty = selected["label_difficulty"]
+            if portrait_analysis is not None:
+                break
+            # 1本目で共同仲裁が成立すれば2本目のOCRは省く。
+            joint = _portrait_joint_arbitration(
+                result.get("jacket_analysis"), ocr_analyses)
+            if joint["decision"] == "accepted":
+                break
+
+    arbitration = _portrait_joint_arbitration(
+        result.get("jacket_analysis"), ocr_analyses)
+    portrait_trace["arbitration"] = arbitration
+
+    if portrait_analysis is not None and portrait_analysis.get("selected"):
+        ocr_title = portrait_analysis["selected"]
+        result["title_analysis"] = portrait_analysis
+        result["ocr_title"] = ocr_title
+        result["selected"] = ocr_title
+        trace["selected"] = ocr_title
+        trace["title_source"] = "ocr_portrait"
+        arbitration = {
+            **arbitration,
+            "decision": "accepted",
+            "reason": "portrait_ocr_selected",
+            "ocr_agreement": True,
+            "agreement_source": "portrait_ocr_selected",
+        }
+        portrait_trace["arbitration"] = arbitration
+    elif arbitration["decision"] == "accepted":
+        title = arbitration["jacket_title"]
+        jacket_analysis = dict(result.get("jacket_analysis") or {})
+        jacket_analysis["selected"] = title
+        jacket_analysis["reason"] = "accepted_portrait_ocr_agreement"
+        result["jacket_analysis"] = jacket_analysis
+        result["jacket_title"] = title
+        result["selected"] = title
+        # 再構成でOCR候補を参照できるよう、最後のportrait解析が
+        # あれば title 側へ反映する。無ければ既存解析を残す。
+        last_band = (
+            portrait_trace["bands"][-1] if portrait_trace["bands"] else None)
+        if last_band and last_band.get("candidates"):
+            result["title_analysis"] = {
+                "selected": None,
+                "reason": last_band.get("reason"),
+                "candidates": last_band["candidates"],
+                "candidate_total": last_band.get("candidate_total") or 0,
+                "truncated": bool(last_band.get("truncated")),
+            }
+        trace["selected"] = title
+        trace["title_source"] = "jacket_portrait_ocr_agreement"
+
+    result["label_difficulty"] = label_difficulty
+    result["difficulty_label_candidates"] = difficulty_label_candidates
+    trace["portrait"] = portrait_trace
+    result["trace"] = trace
+    return result
