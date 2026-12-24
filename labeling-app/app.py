@@ -2121,16 +2121,12 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     # 取得元に変化が無ければ全件走査をしない（毎分のHDD走査が
     # 画面の読み込みを詰まらせていた）
     fingerprint = _sources_fingerprint(sources)
-    if fingerprint == _promote_state.get("fingerprint"):
-        selected = []
-    else:
-        _promote_state["fingerprint"] = fingerprint
-        candidates, _stats = promote_backfill.collect_candidates(
-            sources, dest, {0, 1, 2}, 0, limit=limit,
-            exclude_dirs=[str(DISCARDED_DIR)])
-        selected = promote_backfill.promote(candidates, dest, limit, True)
-        if selected:
-            _invalidate_list_cache()
+    # 上限で残り候補がある間は fingerprint を記録せず次回も再走査する
+    # （promote_backfill.auto_promote_once 側で判定する）
+    selected, _remaining = promote_backfill.auto_promote_once(
+        sources, dest, DISCARDED_DIR, limit, _promote_state, fingerprint)
+    if selected:
+        _invalidate_list_cache()
     # キュー先頭（tier順・OCRした古い順）の中サイズとサムネイルを
     # 先に作っておく。昇格した分ではなく、次に表示される順に合わせる
     for name in _queue_head_names(20):
