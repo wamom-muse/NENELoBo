@@ -135,6 +135,76 @@ class ReconstructTraceTest(unittest.TestCase):
         self.assertEqual(prediction["results"][0]["song_title"], "Song B")
         self.assertEqual(info["title_source"], "ocr")
 
+
+    def _ocr_only_trace(self, total_values, candidates):
+        trace = make_trace(
+            jacket={"selected": None, "reason": "margin_too_small",
+                    "candidates": [
+                        {"title": "Song C", "distance": 10},
+                        {"title": "Song D", "distance": 13}]},
+            title={"ocr_selected": "Song A",
+                   "ocr_reason": "levenshtein_close",
+                   "candidates": candidates},
+            players=[{
+                "player": 1,
+                "counts_candidates": [
+                    counts_candidate(total_values),
+                    counts_candidate(
+                        total_values, source="fixed[1]"),
+                ],
+                "selected_counts": list(total_values),
+                "selection": "first_fixed_candidate",
+                "counts_corrected": False,
+            }],
+        )
+        return trace
+
+    def test_ocr_total_notes_mismatch_keeps_custom_title(self):
+        # カスタム譜面想定: 総ノーツ不一致でも曲名を維持する。
+        trace = self._ocr_only_trace(
+            [110, 13, 0, 0, 0],
+            [{"title": "Song A", "method": "levenshtein",
+              "distance": 0}])
+        trace["final"]["results"][0].update(
+            song_title="Song A", song_difficulty=None,
+            perfect=110, great=13, score=356,
+            custom_chart_suspected=True)
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertFalse(info["changed"])
+        self.assertEqual(prediction["results"][0]["song_title"], "Song A")
+        self.assertEqual(
+            info["ocr_total_notes_validation"]["decision"],
+            "mismatch_kept")
+
+    def test_ocr_total_notes_strong_next_candidate_switches(self):
+        trace = self._ocr_only_trace(
+            [80, 10, 0, 0, 0],
+            [{"title": "Song A", "method": "levenshtein",
+              "distance": 2},
+             {"title": "Song B", "method": "levenshtein",
+              "distance": 1}])
+        trace["final"]["results"][0].update(
+            song_title="Song B", song_difficulty="MASTER",
+            perfect=80, great=10, score=260)
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertFalse(info["changed"])
+        self.assertEqual(prediction["results"][0]["song_title"], "Song B")
+
+    def test_ocr_total_notes_not_applied_with_jacket(self):
+        trace = self._ocr_only_trace(
+            [80, 10, 0, 0, 0],
+            [{"title": "Song A", "method": "levenshtein",
+              "distance": 2},
+             {"title": "Song B", "method": "levenshtein",
+              "distance": 1}])
+        trace["jacket"] = {
+            "selected": "Song A", "reason": "accepted",
+            "candidates": [{"title": "Song A", "distance": 4},
+                           {"title": "Song C", "distance": 20}]}
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertEqual(prediction["results"][0]["song_title"], "Song A")
+        self.assertIsNone(info["ocr_total_notes_validation"])
+
     def test_primary_arbitration_not_applied_to_multi(self):
         trace = make_trace(
             screen_type="multi",
