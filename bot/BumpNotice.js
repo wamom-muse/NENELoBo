@@ -565,7 +565,7 @@ export async function runLinkedBumpGacha(mainChannel, { nowMs = Date.now(), rand
   }
   headerLines.push(...settlementLines);
 
-  const gacha = catalogUsable ? selectActiveGacha(catalog, nowMs) : null;
+  const gacha = catalogUsable ? selectActiveGacha(catalog, nowMs, state.ownedCardIds) : null;
   const entry = gacha ? ensureSealEntry(state, gacha, catalog) : null;
   const draw = gacha
     ? drawTen({ catalog, gacha, bonusPoints: entry.bonusPoints, random })
