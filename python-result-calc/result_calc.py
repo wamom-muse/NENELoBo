@@ -68,6 +68,7 @@ from trace_logic import (
     normalized_xywh,
     select_jacket_candidate,
     select_title_candidate,
+    validate_ocr_title_total_notes,
 )
 
 logging.basicConfig(
@@ -1963,6 +1964,8 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     if not label_regions:
         logging.warning("ラベル領域が 0 件だったためスコア認識処理をスキップします")
     all_player_scores = []
+    single_counts_pool = []
+    single_counts_corrected = False
     player_number = 1
     summary_lines = []
     trace_players = []
@@ -2458,6 +2461,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             if not ocr_success:
                 player_trace["failure_reason"] = "counts_not_recognized"
             trace_players.append(player_trace)
+        if player_number == 1:
+            single_counts_pool = list(candidates)
+            single_counts_corrected = bool(counts_corrected)
         player_number += 1
 
     # ラベル領域が検出できなかった場合の最終フォールバック（ぼけ画像向け）
@@ -2492,6 +2498,64 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     # 全員にコピーせず、各人の判定合計（総ノーツ数）から個別に逆引き
     # する（切断・逆引き不能は None）。1人ではラベルを優先し、読めて
     # いなければ総ノーツ数で逆引きする。
+    # OCR単独採用曲名の総ノーツ検証。カスタム譜面では正しい曲名でも
+    # 公式総ノーツ数と一致しないため、不一致だけでは曲名を落とさず、
+    # 強い次候補が総ノーツ一致する場合だけ切り替える。
+    ocr_validation = None
+    if (not is_multi and len(label_regions) == 1
+            and not is_portrait_image(original_img)
+            and not jacket_title and ocr_title
+            and song_title == ocr_title
+            and not title_fallback.get("executed")
+            and len(all_player_scores) == 1
+            and "perfect" in all_player_scores[0]):
+        total = sum(
+            all_player_scores[0][key]
+            for key in ("perfect", "great", "good", "bad", "miss"))
+        pool_totals = [sum(c[0]) for c in single_counts_pool]
+        counts_reliable = (
+            pool_totals.count(total) >= 2
+            or any(
+                sum(c[0]) == total and (c[1] or 0) >= 0.75
+                for c in single_counts_pool))
+        ocr_validation = validate_ocr_title_total_notes(
+            selected_title=song_title,
+            candidates=(
+                title_analysis["candidates"] if title_analysis else []),
+            total_notes=total,
+            master_charts=load_total_notes_map(),
+            label_difficulty=label_difficulty,
+            counts_reliable=counts_reliable,
+            counts_corrected=single_counts_corrected,
+        )
+        if ocr_validation["decision"] == "mismatch_next_candidate":
+            song_title = ocr_validation["selected"]
+            all_player_scores[0]["song_title"] = song_title
+            # 誤った曲名の総ノーツで選別・補正された判定数を、
+            # 切り替え先の総ノーツで選び直す。
+            totals = set(
+                load_total_notes_map().get(song_title, {}).values())
+            chosen = choose_counts(single_counts_pool, totals)
+            if chosen is not None:
+                values, description = chosen
+                entry = all_player_scores[0]
+                for key, value in zip(
+                        ("perfect", "great", "good", "bad", "miss"),
+                        values):
+                    entry[key] = value
+                entry["score"] = math.floor(
+                    values[0] * 3 + values[1] * 2 + values[2])
+                if description.startswith("残差補正"):
+                    entry["counts_corrected"] = True
+                else:
+                    entry.pop("counts_corrected", None)
+        if collector is not None:
+            collector.update("arbitration", {
+                "final_title": song_title,
+                "title_source": (
+                    "ocr" if song_title else None),
+                "ocr_total_notes_validation": ocr_validation,
+            })
     player_totals = [
         sum(ps[key] for key in ("perfect", "great", "good", "bad", "miss"))
         if "perfect" in ps

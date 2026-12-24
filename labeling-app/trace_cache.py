@@ -332,6 +332,127 @@ def arbitrate_title_candidates(*, jacket_title, jacket_candidates,
     return result
 
 
+def _ocr_candidate_evidence(candidates, title):
+    """候補曲名のOCR根拠を (score, lev_distance, phrase_length) で返す。"""
+    score = None
+    lev_distance = None
+    phrase_length = None
+    for candidate in candidates or []:
+        if candidate.get("title") != title:
+            continue
+        method = candidate.get("method")
+        if method == "levenshtein":
+            distance = candidate.get("distance")
+            if distance is not None and (
+                    lev_distance is None or distance < lev_distance):
+                lev_distance = distance
+            value = 80 - (distance or 0) * 5
+        elif method in ("unique_phrase", "reading"):
+            length = candidate.get("phrase_length") or 0
+            if phrase_length is None or length > phrase_length:
+                phrase_length = length
+            value = 100 + min(length, 10)
+        elif method == "two_char_phrase":
+            value = 50
+        else:
+            continue
+        if score is None or value > score:
+            score = value
+    return score, lev_distance, phrase_length
+
+
+def validate_ocr_title_total_notes(
+        *, selected_title, candidates, total_notes, master_charts,
+        label_difficulty=None, counts_reliable=True,
+        counts_corrected=False):
+    """OCR単独採用曲名を総ノーツ数で保守的に検証する。
+
+    カスタム譜面では正しい曲名でも公式総ノーツ数と一致しないため、
+    不一致だけでは曲名を落とさない。次候補へ切り替えるのは、
+    次候補が総ノーツ一致し、OCR根拠が強く（フレーズ/読み4文字以上
+    または編集距離1以内）、元候補との根拠差が小さい場合だけ。
+    それ以外は曲名を維持し、不一致を記録する。
+    """
+    result = {
+        "selected": selected_title,
+        "decision": "not_applicable",
+        "reason": "no_selected_title",
+        "total_notes": total_notes,
+        "counts_reliable": bool(counts_reliable),
+    }
+    if not selected_title:
+        return result
+    chart = (master_charts or {}).get(selected_title)
+    if not chart:
+        result.update(decision="unknown",
+                      reason="master_chart_missing")
+        return result
+    if (label_difficulty
+            and str(label_difficulty).upper() not in chart):
+        # PR #100 のカスタム譜面ガード: その曲に無い難易度表示では
+        # 公式総ノーツ数を信用しない。
+        result.update(decision="unknown",
+                      reason="custom_chart_suspected")
+        return result
+    if not total_notes:
+        result.update(decision="unknown", reason="counts_missing")
+        return result
+    if total_notes in chart.values():
+        result.update(decision="match", reason="total_notes_match")
+        return result
+    if counts_corrected:
+        result.update(decision="unknown", reason="counts_corrected")
+        return result
+    if not counts_reliable:
+        result.update(decision="unknown", reason="counts_unreliable")
+        return result
+
+    selected_score, selected_lev, _ = _ocr_candidate_evidence(
+        candidates, selected_title)
+    alternatives = []
+    titles = {
+        c.get("title") for c in candidates or []
+        if c.get("title") and c.get("title") != selected_title
+    }
+    for title in titles:
+        alt_chart = (master_charts or {}).get(title)
+        if not alt_chart or total_notes not in alt_chart.values():
+            continue
+        if (label_difficulty
+                and str(label_difficulty).upper() not in alt_chart):
+            continue
+        score, lev, phrase = _ocr_candidate_evidence(candidates, title)
+        strong = (
+            (phrase is not None and phrase >= 4)
+            or (lev is not None and lev <= 1))
+        if not strong or score is None:
+            continue
+        # 元候補との差が小さい場合だけ。編集距離同士で比べられる
+        # 場合は距離差1以内、そうでなければ根拠スコア差10以内。
+        if lev is not None and selected_lev is not None:
+            close = lev <= selected_lev + 1
+        elif selected_score is not None:
+            close = score >= selected_score - 10
+        else:
+            close = False
+        if close:
+            alternatives.append((score, title))
+    if alternatives:
+        alternatives.sort(reverse=True)
+        if len(alternatives) == 1 or (
+                alternatives[0][0] > alternatives[1][0]):
+            result.update(
+                selected=alternatives[0][1],
+                decision="mismatch_next_candidate",
+                reason="strong_next_candidate_total_notes_match")
+            return result
+    result.update(
+        decision="mismatch_kept",
+        reason="custom_chart_possible_no_strong_next_candidate")
+    return result
+
+
+
 
 def _portrait_agreement_title(trace, overrides):
     """portrait共同仲裁で採用されたジャケット曲名を再現する。
@@ -705,6 +826,45 @@ def reconstruct_trace(trace, overrides=None):
             "path": screen_type or "unknown",
         }
 
+    # OCR単独採用曲名の総ノーツ検証を本番と同じ条件で再現する。
+    # カスタム譜面では不一致でも曲名を維持し、強い次候補が
+    # 総ノーツ一致する場合だけ切り替える。
+    ocr_validation = None
+    aspect = (trace.get("image") or {}).get("aspect_ratio")
+    if (not is_multi and len(players) == 1
+            and screen_type in (None, "single")
+            and not (aspect is not None and aspect < 1)
+            and not jacket_title and ocr_title
+            and title == ocr_title
+            and not fallback_trace.get("executed")):
+        values0, _selection0, corrected0 = _reconstruct_counts(
+            players[0], title=title, chart=chart,
+            label_difficulty=label_difficulty, th=th)
+        if values0 is not None:
+            total0 = sum(values0)
+            pool = players[0].get("counts_candidates") or []
+            pool_totals = [
+                sum(_candidate_values(c)) for c in pool]
+            counts_reliable = (
+                pool_totals.count(total0) >= 2
+                or any(
+                    sum(_candidate_values(c)) == total0
+                    and (c.get("confidence") or 0) >= 0.75
+                    for c in pool))
+            ocr_validation = validate_ocr_title_total_notes(
+                selected_title=title,
+                candidates=title_trace.get("candidates"),
+                total_notes=total0,
+                master_charts=charts,
+                label_difficulty=label_difficulty,
+                counts_reliable=counts_reliable,
+                counts_corrected=corrected0,
+            )
+            if ocr_validation["decision"] == "mismatch_next_candidate":
+                title = ocr_validation["selected"]
+                title_source = "ocr"
+                chart = charts.get(title, {})
+
     results = []
     for index, player in enumerate(players, start=1):
         player_number = player.get("player") or index
@@ -778,6 +938,7 @@ def reconstruct_trace(trace, overrides=None):
         "warnings": warnings,
         "title_source": title_source,
         "primary_arbitration": primary_arbitration,
+        "ocr_total_notes_validation": ocr_validation,
         "jacket_reason": jacket_reason,
         "ocr_reason": ocr_reason,
         "path": screen_type or "standard",
