@@ -325,5 +325,153 @@ class TitleFallbackTest(unittest.TestCase):
             result["trace"]["arbitration"]["decision"], "accepted")
 
 
+    def _portrait_fallback(self, *, jacket_distance=18,
+                           second_distance=22, ocr_distance=2):
+        img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
+        fallback = {
+            "executed": True,
+            "selected": None,
+            "jacket_title": None,
+            "ocr_title": None,
+            "jacket_analysis": {
+                "selected": None,
+                "reason": "distance_over_threshold",
+                "candidates": [
+                    {"title": "Portrait Song", "distance": jacket_distance,
+                     "margin_to_second": second_distance - jacket_distance},
+                    {"title": "Other Song", "distance": second_distance},
+                ],
+                "candidate_total": 2,
+                "reference_count": 2,
+                "truncated": False,
+                "thresholds": {"max_distance": 16, "min_margin": 6},
+                "crop": {"frame_bbox": (1100, 760, 1500, 940)},
+            },
+            "title_analysis": None,
+            "label_difficulty": None,
+            "difficulty_label_candidates": [],
+            "trace": {"executed": True, "selected": None},
+        }
+
+        class Reader:
+            def readtext(self, _img):
+                return [
+                    ([[100, 100], [700, 100], [700, 160], [100, 160]],
+                     "Portrait Song", 0.95),
+                    ([[100, 200], [400, 200], [400, 240], [100, 240]],
+                     "MASTER", 0.9),
+                    ([[100, 500], [700, 500], [700, 560], [100, 560]],
+                     "Player Name", 0.99),
+                ]
+
+        def analyze_title(_target, fragments):
+            self.assertIn("Portrait Song", fragments)
+            return {
+                "selected": None,
+                "reason": "levenshtein_over_threshold",
+                "candidates": [
+                    {"title": "Portrait Song", "method": "levenshtein",
+                     "distance": ocr_distance},
+                    {"title": "Other Song", "method": "levenshtein",
+                     "distance": ocr_distance + 4},
+                ],
+                "candidate_total": 2,
+                "truncated": False,
+            }
+
+        return title_fallback.run_portrait_title_fallback(
+            img, fallback,
+            analyze_title=analyze_title,
+            reader_factory=lambda: Reader())
+
+    def test_portrait_jacket_ocr_agreement_accepts_weak_jacket(self):
+        result = self._portrait_fallback()
+        self.assertEqual(result["selected"], "Portrait Song")
+        self.assertEqual(result["jacket_title"], "Portrait Song")
+        self.assertEqual(
+            result["jacket_analysis"]["reason"],
+            "accepted_portrait_ocr_agreement")
+        portrait = result["trace"]["portrait"]
+        self.assertTrue(portrait["executed"])
+        self.assertEqual(portrait["bands"][0]["variant"], "jacket_surround")
+        self.assertEqual(
+            portrait["arbitration"]["reason"],
+            "portrait_jacket_ocr_agreement")
+        self.assertNotIn("Player Name", str(portrait))
+
+    def test_portrait_weak_jacket_without_ocr_evidence_stays_null(self):
+        result = self._portrait_fallback(ocr_distance=9)
+        self.assertIsNone(result["selected"])
+        self.assertEqual(
+            result["trace"]["portrait"]["arbitration"]["decision"],
+            "withheld")
+
+    def test_portrait_too_weak_jacket_stays_null_even_with_ocr(self):
+        result = self._portrait_fallback(
+            jacket_distance=24, second_distance=30)
+        self.assertIsNone(result["selected"])
+
+    def test_portrait_ocr_selected_is_accepted(self):
+        img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
+        fallback = {
+            "executed": True, "selected": None, "jacket_title": None,
+            "ocr_title": None, "jacket_analysis": None,
+            "title_analysis": None, "label_difficulty": None,
+            "difficulty_label_candidates": [],
+            "trace": {"executed": True, "selected": None},
+        }
+
+        class Reader:
+            def readtext(self, _img):
+                return [([[100, 100], [700, 100], [700, 160], [100, 160]],
+                         "Portrait Song", 0.95)]
+
+        result = title_fallback.run_portrait_title_fallback(
+            img, fallback,
+            analyze_title=lambda *_args: {
+                "selected": "Portrait Song",
+                "reason": "levenshtein_close",
+                "candidates": [{"title": "Portrait Song",
+                                "method": "levenshtein", "distance": 0}],
+                "candidate_total": 1, "truncated": False,
+            },
+            reader_factory=lambda: Reader())
+        self.assertEqual(result["selected"], "Portrait Song")
+        self.assertEqual(result["trace"]["title_source"], "ocr_portrait")
+        self.assertEqual(result["trace"]["portrait"]["bands"][0]["variant"],
+                         "right_band")
+
+    def test_landscape_does_not_run_portrait_fallback(self):
+        img = np.full((1080, 1920, 3), (80, 80, 80), dtype=np.uint8)
+        fallback = {
+            "executed": True, "selected": None,
+            "trace": {"executed": True, "selected": None},
+        }
+        calls = []
+        result = title_fallback.run_portrait_title_fallback(
+            img, fallback,
+            analyze_title=lambda *_args: calls.append(True),
+            reader_factory=lambda: calls.append(True))
+        self.assertFalse(result["trace"]["portrait"]["executed"])
+        self.assertEqual(
+            result["trace"]["portrait"]["reason"], "not_portrait")
+        self.assertEqual(calls, [])
+
+    def test_portrait_title_already_found_does_not_run(self):
+        img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
+        fallback = {
+            "executed": True, "selected": "Known Song",
+            "trace": {"executed": True, "selected": "Known Song"},
+        }
+        calls = []
+        result = title_fallback.run_portrait_title_fallback(
+            img, fallback,
+            analyze_title=lambda *_args: calls.append(True),
+            reader_factory=lambda: calls.append(True))
+        self.assertFalse(result["trace"]["portrait"]["executed"])
+        self.assertEqual(calls, [])
+
+
+
 if __name__ == "__main__":
     unittest.main()
