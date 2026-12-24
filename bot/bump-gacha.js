@@ -23,6 +23,8 @@ export const HALF_CEILING_SEALS = 200;
 export const CEILING_TICKETS = 10;
 export const MAX_TICKETS_PER_GACHA = 10;
 export const FRAGMENTS_PER_SEAL = 5;
+// バースデーガチャの天井はシール100枚（券は使用不可）。
+export const BIRTHDAY_CEILING_SEALS = 100;
 
 // 被りカードの控え室変換レート。
 export function duplicateReward(card) {
@@ -142,18 +144,43 @@ export function isCatalogFresh(catalog, nowMs, maxAgeMs = CATALOG_MAX_AGE_MS) {
 // 「[100回限定]…育成応援プライズガチャ」のような○回限定ガチャは
 // ガチャシール券が使えず、シールから券への交換もできないため対象外
 // （オーナーがデバッグ実機で確認、2026-12-24）。
-const EXCLUDED_NAME_PATTERN = /バースデー|BIRTHDAY|セレクト|確定ガチャ|おまけ付き|ハピネスパッケージ|\d+回限定/i;
+const EXCLUDED_NAME_PATTERN = /セレクト|確定ガチャ|おまけ付き|ハピネスパッケージ|\d+回限定/i;
 
-// 対象ガチャか: クリスタル3000の10連があるイベント系。
-// バースデー・有償確定・セレクト系・○回限定は除外する。
+function isBirthdayCard(card) {
+  return card?.rarity === 'rarity_birthday' || card?.supplyType === 'birthday';
+}
+
+// PUが全てバースデーカードならバースデーガチャ。対象キャラIDを返す。
+// バースデーでなければ null。
+export function birthdayCharacterId(gacha, catalog) {
+  const pickupCards = gacha.pickupCardIds
+    .map((id) => catalog.cardsById.get(id))
+    .filter(Boolean);
+  if (pickupCards.length === 0) return null;
+  if (!pickupCards.every(isBirthdayCard)) return null;
+  return pickupCards[0].characterId ?? null;
+}
+
+// そのキャラのバースデーカード全部（歴代含む）。releaseAt が
+// limitMs より未来のもの（未実装の来年分など）は除く。
+function birthdayCardsOf(catalog, characterId, limitMs) {
+  return [...catalog.cardsById.values()]
+    .filter((c) => c.characterId === characterId && isBirthdayCard(c)
+      && (c.releaseAt === null || c.releaseAt <= limitMs))
+    .sort((a, b) => (b.releaseAt ?? 0) - (a.releaseAt ?? 0)); // 最新優先
+}
+
+// 対象ガチャか: クリスタル3000の10連があるイベント系とバースデー。
+// 有償確定・セレクト系・○回限定は除外する。
 export function isTargetGacha(gacha, catalog) {
   if (!gacha || gacha.pickupCardIds.length === 0 || gacha.details.length === 0) return false;
   if (Object.keys(gacha.rates).length === 0) return false;
   if (EXCLUDED_NAME_PATTERN.test(gacha.name)) return false;
-  // PUが全てバースデーカードならバースデーガチャ。
   const pickupCards = gacha.pickupCardIds.map((id) => catalog.cardsById.get(id)).filter(Boolean);
   if (pickupCards.length === 0) return false;
-  if (pickupCards.every((c) => c.rarity === 'rarity_birthday' || c.supplyType === 'birthday')) return false;
+  // バースデーガチャは behavior の形が実データで未検証のため、
+  // 10連 behavior の有無では弾かない（名前とPUで判定済み）。
+  if (birthdayCharacterId(gacha, catalog) !== null) return true;
   // 10連（クリスタル3000）の behavior があること。
   // behavior 情報が無いカタログでは名前とPUで判断して通す。
   if (gacha.behaviors.length > 0) {
@@ -183,29 +210,42 @@ function isNewGacha(gacha, pickupCards) {
 }
 
 // 開催中ガチャの優先順位（オーナー決定 2026-12-24）。
-// フェスは限定より希少で期間も短いため最優先。恒常の新規カードは
+// フェスは限定より希少で期間も短いため最優先。バースデーは
+// 1週間限定で次回まで1年空くためフェスの次。恒常の新規カードは
 // 後からでもプールに残るので、期間を逃すと取れない限定系より後。
-// 未所持PUが無いガチャは順位1〜4に入らず「その他」扱い。
+// 未所持PUが無いガチャは順位に入らず「その他」扱い。
 const GACHA_PRIORITY = {
   fes: { priority: 1, label: 'フェス限定' },
-  newLimited: { priority: 2, label: '新規限定' },
-  revivalLimited: { priority: 3, label: '復刻限定' },
-  newNormal: { priority: 4, label: '新規恒常' },
-  other: { priority: 5, label: 'その他' },
+  birthday: { priority: 2, label: 'バースデー' },
+  newLimited: { priority: 3, label: '新規限定' },
+  revivalLimited: { priority: 4, label: '復刻限定' },
+  newNormal: { priority: 5, label: '新規恒常' },
+  other: { priority: 6, label: 'その他' },
 };
 
-function categorizeGacha(gacha, catalog, ownedSet) {
+function categorizeGacha(gacha, catalog, ownedSet, nowMs) {
   const pickupCards = gacha.pickupCardIds
     .map((id) => catalog.cardsById.get(id))
     .filter(Boolean);
-  const unownedPickupCount = pickupCards.filter((c) => !ownedSet.has(c.id)).length;
+  const characterId = birthdayCharacterId(gacha, catalog);
+  const isBirthday = characterId !== null;
+  // バースデーは歴代カード全部が交換対象なので、未所持数はその総数で数える。
+  const targetCards = isBirthday
+    ? birthdayCardsOf(catalog, characterId, nowMs)
+    : pickupCards;
+  const unownedPickupCount = targetCards.filter((c) => !ownedSet.has(c.id)).length;
   const isFes = (gacha.rates.rarity_4 ?? 0) > 3.5;
   const isLimited = pickupCards.some((c) => c.supplyType !== 'normal');
   const isNew = isNewGacha(gacha, pickupCards);
+  const pickupReleaseAt = Math.max(
+    ...pickupCards.map((c) => c.releaseAt ?? 0),
+    0,
+  );
 
   let category = 'other';
   if (unownedPickupCount > 0) {
     if (isFes) category = 'fes';
+    else if (isBirthday) category = 'birthday';
     else if (isLimited && isNew) category = 'newLimited';
     else if (isLimited) category = 'revivalLimited';
     else if (isNew) category = 'newNormal';
@@ -217,8 +257,11 @@ function categorizeGacha(gacha, catalog, ownedSet) {
     categoryLabel: label,
     priority,
     unownedPickupCount,
-    pickupCount: pickupCards.length,
+    pickupCount: targetCards.length,
     isFes,
+    isBirthday,
+    characterId,
+    pickupReleaseAt,
     isLimited,
     isNew,
   };
@@ -229,9 +272,29 @@ function categorizeGacha(gacha, catalog, ownedSet) {
 export function rankActiveGachas(catalog, nowMs, ownedCardIds = []) {
   if (!catalog) return [];
   const ownedSet = ownedCardIds instanceof Set ? ownedCardIds : new Set(ownedCardIds);
-  return catalog.gachas
+  const categorized = catalog.gachas
     .filter((g) => g.startAt <= nowMs && nowMs < g.endAt && isTargetGacha(g, catalog))
-    .map((g) => categorizeGacha(g, catalog, ownedSet))
+    .map((g) => categorizeGacha(g, catalog, ownedSet, nowMs));
+  // 同じキャラの歴代バースデーガチャが同時開催される場合は
+  // 最新版（PUの releaseAt が最も新しいもの）だけを候補に残す。
+  // シールはキャラ単位で共通、天井交換は歴代カード全部が対象。
+  const deduped = [];
+  const birthdayByCharacter = new Map();
+  for (const entry of categorized) {
+    if (!entry.isBirthday) {
+      deduped.push(entry);
+      continue;
+    }
+    const existing = birthdayByCharacter.get(entry.characterId);
+    if (!existing
+      || entry.pickupReleaseAt > existing.pickupReleaseAt
+      || (entry.pickupReleaseAt === existing.pickupReleaseAt
+        && entry.gacha.startAt > existing.gacha.startAt)) {
+      birthdayByCharacter.set(entry.characterId, entry);
+    }
+  }
+  deduped.push(...birthdayByCharacter.values());
+  return deduped
     .sort((a, b) => a.priority - b.priority
       || a.gacha.endAt - b.gacha.endAt
       || b.gacha.startAt - a.gacha.startAt);
@@ -244,18 +307,33 @@ export function selectActiveGacha(catalog, nowMs, ownedCardIds = []) {
 
 // ガチャの種別判定。
 // - ticketType: シール券の色。PUに恒常以外が混ざる/フェスは limited（ピンク）。
+//   バースデーは券が使えないため 'birthday'。
 // - bonusEligible: ガチャボーナス対象か。PU全て恒常かつ星4率3%の恒常ガチャのみ。
 export function classifyGacha(gacha, catalog) {
   const pickupCards = gacha.pickupCardIds.map((id) => catalog.cardsById.get(id)).filter(Boolean);
+  const characterId = birthdayCharacterId(gacha, catalog);
+  const isBirthday = characterId !== null;
   const allNormalPickup = pickupCards.length > 0
     && pickupCards.every((c) => c.supplyType === 'normal' && c.rarity === 'rarity_4');
   const star4Rate = gacha.rates.rarity_4 ?? 0;
   const isFesRate = star4Rate > 3.5;
   return {
-    ticketType: allNormalPickup && !isFesRate ? 'normal' : 'limited',
+    ticketType: isBirthday
+      ? 'birthday'
+      : (allNormalPickup && !isFesRate ? 'normal' : 'limited'),
     bonusEligible: allNormalPickup && Math.abs(star4Rate - 3) < 0.5,
     star4Rate,
+    isBirthday,
+    characterId,
   };
+}
+
+// ヘッダー表示用の最高レアリティ排出率（バースデーは星4が出ない）。
+export function formatTopRate(gacha) {
+  if ((gacha.rates.rarity_birthday ?? 0) > 0) {
+    return `バースデー率${gacha.rates.rarity_birthday}%`;
+  }
+  return `星4率${gacha.rates.rarity_4 ?? '?'}%`;
 }
 
 function weightedPick(items, random) {
@@ -320,7 +398,11 @@ export function drawTen({ catalog, gacha, bonusPoints = 0, random = Math.random 
       star4CardIds.push(detail.cardId);
     }
   }
-  if (star4CardIds.length === 0) return null;
+  // バースデーガチャは星4が出ず、代わりにバースデーレアリティが出る。
+  const topRarity = (gacha.rates.rarity_birthday ?? 0) > 0
+    ? 'rarity_birthday'
+    : 'rarity_4';
+  if (star4CardIds.length === 0 && !detailsByRarity.has(topRarity)) return null;
 
   const pickByRarity = (rarity) => {
     const pool = detailsByRarity.get(rarity);
@@ -351,16 +433,16 @@ export function drawTen({ catalog, gacha, bonusPoints = 0, random = Math.random 
     if (!card) {
       let rarity;
       if (i === 9) {
-        // 星3以上確定枠
-        const star4Rate = gacha.rates.rarity_4 ?? 3;
-        rarity = random() * 100 < star4Rate ? 'rarity_4' : 'rarity_3';
+        // 星3以上確定枠（バースデーガチャではバースデー率で判定）
+        const topRate = gacha.rates[topRarity] ?? 3;
+        rarity = random() * 100 < topRate ? topRarity : 'rarity_3';
       } else {
         rarity = rollRarity(gacha.rates, random);
       }
       card = rarity ? pickByRarity(rarity) : null;
       // そのレアリティの排出が無い構成では星2→星3→星4の順に逃がす。
       if (!card) {
-        for (const fallback of ['rarity_2', 'rarity_3', 'rarity_4']) {
+        for (const fallback of ['rarity_2', 'rarity_3', 'rarity_4', 'rarity_birthday']) {
           card = pickByRarity(fallback);
           if (card) break;
         }
@@ -391,6 +473,8 @@ export function createSeasonState() {
     tickets: { normal: 0, limited: 0 },
     // gachaId -> { name, endAt, ticketType, seals, bonusPoints,
     //              convertedTickets, pickupCards: [{ cardId, supplyType }] }
+    // バースデーはキャラ単位でシール共通のためキーは `birthday:<characterId>`、
+    // kind: 'birthday' と characterId を持ち、pickupCards は歴代カード全部。
     gachaSeals: {},
   };
 }
@@ -424,7 +508,11 @@ export function normalizeSeasonState(raw) {
       state.gachaSeals[gachaId] = {
         name: typeof entry.name === 'string' ? entry.name : `ガチャ${gachaId}`,
         endAt: asNumber(entry.endAt, 0),
-        ticketType: entry.ticketType === 'limited' ? 'limited' : 'normal',
+        kind: entry.kind === 'birthday' ? 'birthday' : 'normal',
+        characterId: asNumber(entry.characterId),
+        ticketType: ['limited', 'birthday'].includes(entry.ticketType)
+          ? entry.ticketType
+          : 'normal',
         seals: asNumber(entry.seals, 0),
         bonusPoints: asNumber(entry.bonusPoints, 0),
         convertedTickets: asNumber(entry.convertedTickets, 0),
@@ -486,13 +574,17 @@ export function applyDrawResults(state, results) {
 }
 
 // シール残高エントリを用意して返す（ガチャ情報は最新で上書き）。
+// バースデーは同じキャラの歴代ガチャでシール共通のため、
+// キャラ単位のキーにし、交換対象は歴代バースデーカード全部。
 export function ensureSealEntry(state, gacha, catalog) {
-  const { ticketType } = classifyGacha(gacha, catalog);
-  const key = String(gacha.id);
+  const { ticketType, isBirthday, characterId } = classifyGacha(gacha, catalog);
+  const key = isBirthday ? `birthday:${characterId}` : String(gacha.id);
   const existing = state.gachaSeals[key];
   const entry = existing ?? {
     name: gacha.name,
     endAt: gacha.endAt,
+    kind: isBirthday ? 'birthday' : 'normal',
+    characterId: isBirthday ? characterId : null,
     ticketType,
     seals: 0,
     bonusPoints: 0,
@@ -501,11 +593,18 @@ export function ensureSealEntry(state, gacha, catalog) {
   };
   entry.name = gacha.name;
   entry.endAt = gacha.endAt;
+  entry.kind = isBirthday ? 'birthday' : 'normal';
+  entry.characterId = isBirthday ? characterId : null;
   entry.ticketType = ticketType;
-  entry.pickupCards = gacha.pickupCardIds.map((cardId) => ({
-    cardId,
-    supplyType: catalog.cardsById.get(cardId)?.supplyType ?? 'normal',
-  }));
+  entry.pickupCards = isBirthday
+    ? birthdayCardsOf(catalog, characterId, gacha.endAt).map((card) => ({
+      cardId: card.id,
+      supplyType: card.supplyType,
+    }))
+    : gacha.pickupCardIds.map((cardId) => ({
+      cardId,
+      supplyType: catalog.cardsById.get(cardId)?.supplyType ?? 'normal',
+    }));
   state.gachaSeals[key] = entry;
   return entry;
 }
@@ -526,6 +625,42 @@ export function settleEndedGachas(state, nowMs, catalog = null) {
     let ticketsUsed = { normal: 0, limited: 0 };
 
     const unownedPickups = () => entry.pickupCards.filter((c) => !owned.has(c.cardId));
+
+    if (entry.kind === 'birthday') {
+      // バースデー: シール100枚ごとに未所持カードと交換（券は使えない）。
+      // 余ったシールは券化せず想いのカケラへ。
+      while (entry.seals >= BIRTHDAY_CEILING_SEALS) {
+        const target = unownedPickups()[0];
+        if (!target) break;
+        entry.seals -= BIRTHDAY_CEILING_SEALS;
+        owned.add(target.cardId);
+        const card = catalog?.cardsById.get(target.cardId);
+        exchanged.push({
+          cardId: target.cardId,
+          rarity: card?.rarity ?? 'rarity_birthday',
+          prefix: card?.prefix ?? '',
+          supplyType: target.supplyType,
+          characterName: card ? (catalog.characters[String(card.characterId)] ?? '') : '',
+          isPickup: true,
+          isNew: true,
+        });
+        state.star4Total++;
+        state.star4PickupTotal++;
+      }
+      const fragmentsGained = entry.seals * FRAGMENTS_PER_SEAL;
+      state.fragments += fragmentsGained;
+      events.push({
+        gachaId,
+        gachaName: entry.name,
+        ticketType: entry.ticketType,
+        exchanged,
+        ticketsUsed,
+        ticketsGained: 0,
+        fragmentsGained,
+      });
+      delete state.gachaSeals[gachaId];
+      continue;
+    }
 
     // a/b. 天井交換。未所持PUがいる間、払える限り繰り返す。
     for (;;) {
