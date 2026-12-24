@@ -111,7 +111,10 @@ def collect_candidates(sources, dest, tiers, include_ok, limit=0,
             except OSError:
                 pass
 
-    # 対象外へ移した画像が自動昇格で戻ってこないよう、除外先も見る
+    # 対象外へ移した画像が昇格で戻ってこないよう、除外先も見る。
+    # 既存教師データとの重複と混ぜず、discardedとして数える。
+    discarded_names = set()
+    discarded_hashes = set()
     for ex in exclude_dirs:
         ex = Path(ex)
         if not ex.is_dir():
@@ -121,15 +124,15 @@ def collect_candidates(sources, dest, tiers, include_ok, limit=0,
         ex_dirty = False
         for p in ex.iterdir():
             if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
-                existing_names.add(p.name)
+                discarded_names.add(p.name)
                 st = p.stat()
                 ent = ex_cache.get(p.name)
                 if (isinstance(ent, dict) and ent.get("size") == st.st_size
                         and ent.get("mtime") == st.st_mtime):
-                    existing_hashes.add(ent["hash"])
+                    discarded_hashes.add(ent["hash"])
                 else:
                     h = sha256_file(p)
-                    existing_hashes.add(h)
+                    discarded_hashes.add(h)
                     ex_cache[p.name] = {"size": st.st_size,
                                         "mtime": st.st_mtime, "hash": h}
                     ex_dirty = True
@@ -143,6 +146,7 @@ def collect_candidates(sources, dest, tiers, include_ok, limit=0,
     stats = {
         "no_sidecar": 0,      # OCR未完了
         "existing_name": 0,   # 昇格済み（同名）
+        "discarded": 0,       # 対象外（discardedに同名または同一ハッシュ）
         "duplicate": 0,       # 既存教師データまたは候補同士で重複
         "tier_excluded": 0,   # 対象階層外
     }
@@ -167,6 +171,9 @@ def collect_candidates(sources, dest, tiers, include_ok, limit=0,
                 continue
             if p.name in existing_names:
                 stats["existing_name"] += 1
+                continue
+            if p.name in discarded_names:
+                stats["discarded"] += 1
                 continue
             key = str(p)
             entry = src_cache.get(key) or {}
@@ -220,6 +227,9 @@ def collect_candidates(sources, dest, tiers, include_ok, limit=0,
             src_cache[key] = {**entry, "size": stat.st_size,
                               "mtime": stat.st_mtime, "hash": digest}
             src_cache_dirty = True
+        if digest in discarded_hashes:
+            stats["discarded"] += 1
+            continue
         if digest in seen_hashes:
             stats["duplicate"] += 1
             continue
@@ -256,16 +266,49 @@ def promote(candidates, dest, limit, execute):
     return selected
 
 
-def cleanup_candidates(sources, dest):
-    """昇格済み（dest に同一ハッシュの画像＋サイドカーがある）元画像一覧。
+def auto_promote_once(sources, dest, discarded_dir, limit, state,
+                      fingerprint):
+    """自動昇格を1回分実行し、(selected, remaining) を返す。
+
+    上限+1件まで候補を見て、残りがある間は fingerprint を記録しない。
+    これにより取得元が変わらなくても次回再走査され、上限で取りこぼした
+    候補が昇格される。残りが無くなった回に fingerprint を記録し、
+    以後は取得元が変わるまで走査しない。
+    """
+    if fingerprint == state.get("fingerprint"):
+        return [], False
+    collect_limit = limit + 1 if limit > 0 else 0
+    candidates, _stats = collect_candidates(
+        sources, dest, {0, 1, 2}, 0, limit=collect_limit,
+        exclude_dirs=[str(discarded_dir)])
+    remaining = limit > 0 and len(candidates) > limit
+    selected = promote(candidates, dest, limit, True)
+    if remaining:
+        state.pop("fingerprint", None)
+    else:
+        state["fingerprint"] = fingerprint
+    return selected, remaining
+
+
+def cleanup_candidates(sources, dest, discarded_dir=None):
+    """昇格済み元画像一覧を返す。
+
+    削除対象は、取得元にサイドカーがあり、かつ同一ハッシュの
+    画像＋サイドカーが labeling 側（dest または dest の隣の discarded）
+    にあるものだけ。discarded 側にコピーが残るため対象外画像の原本も
+    消せるが、discarded に画像だけある場合は消さない。
 
     OCR 実行中に消すとバックフィルの再開判定（サイドカーの有無）が
     壊れて再取得・再OCRになるため、掃除は OCR 全完了後に行うこと。
     """
     dest = Path(dest)
+    if discarded_dir is None:
+        discarded_dir = dest.parent / "discarded"
     dest_hashes = set()
-    if dest.is_dir():
-        for p in dest.iterdir():
+    for labeling_dir in (dest, Path(discarded_dir)):
+        if not labeling_dir.is_dir():
+            continue
+        for p in labeling_dir.iterdir():
             if (p.is_file() and p.suffix.lower() in IMAGE_EXTS
                     and Path(str(p) + ".ocr.json").is_file()):
                 dest_hashes.add(sha256_file(p))
@@ -301,6 +344,9 @@ def main(argv=None):
     parser.add_argument("--cleanup", action="store_true",
                         help="昇格済み画像をバックフィル側から削除する"
                              "（OCR全完了後に使う。既定は dry-run）")
+    parser.add_argument("--include-discarded", action="store_true",
+                        help="対象外（destの隣のdiscarded）も昇格候補に含める"
+                             "（既定は除外。対象外画像が復活するので注意）")
     args = parser.parse_args(argv)
 
     tiers = {int(t) for t in args.tiers.split(",") if t.strip() != ""}
@@ -318,9 +364,11 @@ def main(argv=None):
             print("実際に削除するには --cleanup --execute を付けて"
                   "再実行してください（OCR全完了後に行うこと）")
         return 0
+    exclude_dirs = ([] if args.include_discarded
+                    else [str(Path(args.dest).parent / "discarded")])
     candidates, stats = collect_candidates(
         sources, args.dest, tiers, args.include_ok, limit=args.limit,
-        write_cache=args.execute)
+        write_cache=args.execute, exclude_dirs=exclude_dirs)
     selected = promote(candidates, args.dest, args.limit, args.execute)
 
     by_reason = {}
