@@ -17,6 +17,8 @@ import {
   settleEndedGachas,
   collectionStats,
   formatCardName,
+  formatTopRate,
+  BIRTHDAY_CEILING_SEALS,
 } from './bump-gacha.js';
 
 // 状態は共有データボリューム（/app/data）に置く。コンテナを再作成しても
@@ -654,7 +656,7 @@ export async function runLinkedBumpGacha(mainChannel, {
     headerLines.push(
       `-# [${selected.categoryLabel}] ${gacha.name}`
       + `（未所持PU ${selected.unownedPickupCount}/${selected.pickupCount}`
-      + `・星4率${gacha.rates.rarity_4 ?? '?'}%・${formatEndAtJst(gacha.endAt)}まで）`,
+      + `・${formatTopRate(gacha)}・${formatEndAtJst(gacha.endAt)}まで）`,
     );
   }
   headerLines.push(...settlementLines);
@@ -684,10 +686,11 @@ export async function runLinkedBumpGacha(mainChannel, {
         ? '🎁 ガチャボーナス100P到達！ピックアップ確定'
         : '🎁 ガチャボーナス50P到達！星4確定');
     }
-    detailLines.push(
-      `🎟 「${gacha.name}」シール ${entry.seals}/300`
-      + `（券 ${ticketShortLabel('normal')}${state.tickets.normal}・${ticketShortLabel('limited')}${state.tickets.limited}）`,
-    );
+    // バースデーは天井100枚で券が使えないため、券表示は出さない。
+    detailLines.push(entry.kind === 'birthday'
+      ? `🎟 「${gacha.name}」シール ${entry.seals}/${BIRTHDAY_CEILING_SEALS}`
+      : `🎟 「${gacha.name}」シール ${entry.seals}/300`
+        + `（券 ${ticketShortLabel('normal')}${state.tickets.normal}・${ticketShortLabel('limited')}${state.tickets.limited}）`);
     if (draw.bonusEligible) {
       detailLines.push(`ガチャボーナス ${entry.bonusPoints}/100P`);
     }
