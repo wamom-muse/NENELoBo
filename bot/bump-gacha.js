@@ -264,7 +264,49 @@ function categorizeGacha(gacha, catalog, ownedSet, nowMs) {
     pickupReleaseAt,
     isLimited,
     isNew,
+    // バースデーのフェーズ判定用（rankActiveGachas で確定させる）。
+    birthdayCards: isBirthday ? targetCards : null,
+    birthdayPhase: null,
   };
+}
+
+// 同じキャラのバースデーガチャ群（最新版＋メモリーズ同時開催）から
+// 候補を1つ選ぶ。実物の進め方（オーナー説明 2026-12-24）に合わせ、
+// 最新メンバー未所持なら最新版、最新を取ったらメモリーズで歴代を
+// 全員取るまで、というフェーズ制にする。全員所持なら降格済み
+// （categorizeGacha で category='other'）の最新版を候補に残す。
+function pickBirthdayCandidate(entries, ownedSet) {
+  const cards = entries[0].birthdayCards ?? [];
+  const latestCard = cards[0] ?? null;
+  const unowned = cards.filter((c) => !ownedSet.has(c.id));
+  const latestEntry = entries.find(
+    (e) => latestCard && e.gacha.pickupCardIds.includes(latestCard.id),
+  ) ?? [...entries].sort((a, b) => b.pickupReleaseAt - a.pickupReleaseAt
+    || b.gacha.startAt - a.gacha.startAt)[0];
+  const memoriesEntry = entries
+    .filter((e) => e !== latestEntry)
+    .sort((a, b) => Number(/メモリーズ|Memories/i.test(b.gacha.name))
+      - Number(/メモリーズ|Memories/i.test(a.gacha.name))
+      || b.pickupReleaseAt - a.pickupReleaseAt
+      || b.gacha.startAt - a.gacha.startAt)[0] ?? null;
+
+  let candidate;
+  let phase = null;
+  if (latestCard && !ownedSet.has(latestCard.id) && entries.includes(latestEntry)
+    && latestEntry.gacha.pickupCardIds.includes(latestCard.id)) {
+    candidate = latestEntry;
+    phase = 'latest';
+  } else if (unowned.length > 0) {
+    candidate = memoriesEntry ?? latestEntry;
+    phase = 'memories';
+  } else {
+    candidate = latestEntry;
+  }
+  candidate.birthdayPhase = phase;
+  if (candidate.category === 'birthday') {
+    candidate.categoryLabel = phase === 'memories' ? 'バースデーメモリーズ' : 'バースデー';
+  }
+  return candidate;
 }
 
 // 開催中の対象ガチャを優先順位順に並べる。同順位内は終了が早い順。
@@ -275,8 +317,8 @@ export function rankActiveGachas(catalog, nowMs, ownedCardIds = []) {
   const categorized = catalog.gachas
     .filter((g) => g.startAt <= nowMs && nowMs < g.endAt && isTargetGacha(g, catalog))
     .map((g) => categorizeGacha(g, catalog, ownedSet, nowMs));
-  // 同じキャラの歴代バースデーガチャが同時開催される場合は
-  // 最新版（PUの releaseAt が最も新しいもの）だけを候補に残す。
+  // 同じキャラのバースデーは最新版とメモリーズが同時開催される。
+  // フェーズ（最新未所持か、歴代回収中か）で候補を1つに絞る。
   // シールはキャラ単位で共通、天井交換は歴代カード全部が対象。
   const deduped = [];
   const birthdayByCharacter = new Map();
@@ -285,24 +327,47 @@ export function rankActiveGachas(catalog, nowMs, ownedCardIds = []) {
       deduped.push(entry);
       continue;
     }
-    const existing = birthdayByCharacter.get(entry.characterId);
-    if (!existing
-      || entry.pickupReleaseAt > existing.pickupReleaseAt
-      || (entry.pickupReleaseAt === existing.pickupReleaseAt
-        && entry.gacha.startAt > existing.gacha.startAt)) {
-      birthdayByCharacter.set(entry.characterId, entry);
-    }
+    const group = birthdayByCharacter.get(entry.characterId) ?? [];
+    group.push(entry);
+    birthdayByCharacter.set(entry.characterId, group);
   }
-  deduped.push(...birthdayByCharacter.values());
+  for (const group of birthdayByCharacter.values()) {
+    deduped.push(pickBirthdayCandidate(group, ownedSet));
+  }
   return deduped
     .sort((a, b) => a.priority - b.priority
       || a.gacha.endAt - b.gacha.endAt
-      || b.gacha.startAt - a.gacha.startAt);
+      || b.gacha.startAt - a.gacha.startAt
+      || a.gacha.id - b.gacha.id);
 }
 
-// 開催中の対象ガチャを1つ選ぶ。複数開催時は rankActiveGachas の順位で決める。
-export function selectActiveGacha(catalog, nowMs, ownedCardIds = []) {
-  return rankActiveGachas(catalog, nowMs, ownedCardIds)[0]?.gacha ?? null;
+// ローテーション用の同一性キー。バースデーは最新版↔メモリーズで
+// ガチャが替わっても同じキャラとして扱う。
+export function rotationKeyOf(entry) {
+  if (!entry) return null;
+  return entry.isBirthday ? `birthday:${entry.characterId}` : String(entry.gacha.id);
+}
+
+// 最上位階層に同レベルのガチャが複数ある場合、Bumpごとに順番に引く
+// （バースデー2キャラ、復刻限定の複数同時開催など。オーナー指定
+// 2026-12-24）。前回引いたガチャが最上位階層に残っていればその次、
+// 無ければ（階層が変わった・終了・降格）先頭から。
+export function pickRotationEntry(ranked, lastDrawnGachaKey = null) {
+  if (!ranked || ranked.length === 0) return null;
+  const topPriority = ranked[0].priority;
+  const topTier = ranked.filter((e) => e.priority === topPriority);
+  const lastIndex = topTier.findIndex((e) => rotationKeyOf(e) === lastDrawnGachaKey);
+  if (lastIndex === -1) return topTier[0];
+  return topTier[(lastIndex + 1) % topTier.length];
+}
+
+// 開催中の対象ガチャを1つ選ぶ。複数開催時は rankActiveGachas の順位と
+// ローテーション（lastDrawnGachaKey）で決める。
+export function selectActiveGacha(catalog, nowMs, ownedCardIds = [], lastDrawnGachaKey = null) {
+  return pickRotationEntry(
+    rankActiveGachas(catalog, nowMs, ownedCardIds),
+    lastDrawnGachaKey,
+  )?.gacha ?? null;
 }
 
 // ガチャの種別判定。
@@ -476,6 +541,9 @@ export function createSeasonState() {
     // バースデーはキャラ単位でシール共通のためキーは `birthday:<characterId>`、
     // kind: 'birthday' と characterId を持ち、pickupCards は歴代カード全部。
     gachaSeals: {},
+    // 同レベル複数ガチャのローテーション用。前回引いたガチャのキー
+    // （rotationKeyOf 参照。バースデーは `birthday:<characterId>`）。
+    lastDrawnGachaKey: null,
   };
 }
 
@@ -498,6 +566,9 @@ export function normalizeSeasonState(raw) {
   state.ownedCardIds = [...new Set(
     asArray(raw.ownedCardIds).map((v) => asNumber(v)).filter((v) => v !== null),
   )];
+  state.lastDrawnGachaKey = typeof raw.lastDrawnGachaKey === 'string'
+    ? raw.lastDrawnGachaKey
+    : null;
   if (raw.tickets && typeof raw.tickets === 'object') {
     state.tickets.normal = asNumber(raw.tickets.normal, 0);
     state.tickets.limited = asNumber(raw.tickets.limited, 0);
@@ -609,6 +680,68 @@ export function ensureSealEntry(state, gacha, catalog) {
   return entry;
 }
 
+// バースデーシールの天井交換。シール100枚ごとに未所持カードと交換する
+// （最新優先、券は使えない）。交換したカードの配列を返す。
+// owned は呼び出し側と共有する Set で、state.ownedCardIds への反映も行う。
+function exchangeBirthdayEntry(state, entry, owned, catalog) {
+  const exchanged = [];
+  const unownedPickups = () => entry.pickupCards.filter((c) => !owned.has(c.cardId));
+  while (entry.seals >= BIRTHDAY_CEILING_SEALS) {
+    const target = unownedPickups()[0];
+    if (!target) break;
+    entry.seals -= BIRTHDAY_CEILING_SEALS;
+    owned.add(target.cardId);
+    const card = catalog?.cardsById.get(target.cardId);
+    exchanged.push({
+      cardId: target.cardId,
+      rarity: card?.rarity ?? 'rarity_birthday',
+      prefix: card?.prefix ?? '',
+      supplyType: target.supplyType,
+      characterName: card ? (catalog.characters[String(card.characterId)] ?? '') : '',
+      isPickup: true,
+      isNew: true,
+    });
+    state.star4Total++;
+    state.star4PickupTotal++;
+  }
+  if (exchanged.length > 0) {
+    state.ownedCardIds = [...owned];
+  }
+  return exchanged;
+}
+
+// バースデー天井の即時交換。実物は最新版100連で引けなくなり、
+// シール100枚で最新メンバーと交換してからメモリーズへ移る流れのため、
+// ガチャ終了後の精算を待たず、100枚到達時点で交換する
+// （オーナー説明 2026-12-24）。抽選前と抽選後の両方で呼ぶ想定で、
+// 交換済み分はシールが減るため二重交換にはならない。
+// 戻り値は表示用イベントの配列（精算イベントと同形、immediate: true）。
+export function exchangeBirthdaySeals(state, catalog = null) {
+  const events = [];
+  const owned = new Set(state.ownedCardIds);
+  for (const [gachaId, entry] of Object.entries(state.gachaSeals)) {
+    if (entry.kind !== 'birthday' || entry.seals < BIRTHDAY_CEILING_SEALS) continue;
+    // カタログがあれば交換対象を歴代カード全部（最新優先）に更新する。
+    if (catalog && entry.characterId !== null) {
+      entry.pickupCards = birthdayCardsOf(catalog, entry.characterId, entry.endAt)
+        .map((card) => ({ cardId: card.id, supplyType: card.supplyType }));
+    }
+    const exchanged = exchangeBirthdayEntry(state, entry, owned, catalog);
+    if (exchanged.length === 0) continue;
+    events.push({
+      gachaId,
+      gachaName: entry.name,
+      ticketType: entry.ticketType,
+      exchanged,
+      ticketsUsed: { normal: 0, limited: 0 },
+      ticketsGained: 0,
+      fragmentsGained: 0,
+      immediate: true,
+    });
+  }
+  return events;
+}
+
 // 終了したガチャのシールを精算する。
 // 天井交換（300枚 / 200枚+券10枚）→ 券へ変換（最大10枚）→ カケラ化。
 // 交換で得たカードは所持へ入り、星4累計にも数える。
@@ -628,25 +761,10 @@ export function settleEndedGachas(state, nowMs, catalog = null) {
 
     if (entry.kind === 'birthday') {
       // バースデー: シール100枚ごとに未所持カードと交換（券は使えない）。
+      // 即時交換（exchangeBirthdaySeals）で交換済みの分はシールが
+      // 減っているため、ここでは取りこぼし分だけが対象になる。
       // 余ったシールは券化せず想いのカケラへ。
-      while (entry.seals >= BIRTHDAY_CEILING_SEALS) {
-        const target = unownedPickups()[0];
-        if (!target) break;
-        entry.seals -= BIRTHDAY_CEILING_SEALS;
-        owned.add(target.cardId);
-        const card = catalog?.cardsById.get(target.cardId);
-        exchanged.push({
-          cardId: target.cardId,
-          rarity: card?.rarity ?? 'rarity_birthday',
-          prefix: card?.prefix ?? '',
-          supplyType: target.supplyType,
-          characterName: card ? (catalog.characters[String(card.characterId)] ?? '') : '',
-          isPickup: true,
-          isNew: true,
-        });
-        state.star4Total++;
-        state.star4PickupTotal++;
-      }
+      exchanged.push(...exchangeBirthdayEntry(state, entry, owned, catalog));
       const fragmentsGained = entry.seals * FRAGMENTS_PER_SEAL;
       state.fragments += fragmentsGained;
       events.push({
