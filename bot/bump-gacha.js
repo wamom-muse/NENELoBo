@@ -139,10 +139,13 @@ export function isCatalogFresh(catalog, nowMs, maxAgeMs = CATALOG_MAX_AGE_MS) {
   return age >= -60 * 60 * 1000 && age <= maxAgeMs;
 }
 
-const EXCLUDED_NAME_PATTERN = /バースデー|BIRTHDAY|セレクト|確定ガチャ|おまけ付き|ハピネスパッケージ/i;
+// 「[100回限定]…育成応援プライズガチャ」のような○回限定ガチャは
+// ガチャシール券が使えず、シールから券への交換もできないため対象外
+// （オーナーがデバッグ実機で確認、2026-12-24）。
+const EXCLUDED_NAME_PATTERN = /バースデー|BIRTHDAY|セレクト|確定ガチャ|おまけ付き|ハピネスパッケージ|\d+回限定/i;
 
 // 対象ガチャか: クリスタル3000の10連があるイベント系。
-// バースデー・有償確定・セレクト系は除外する。
+// バースデー・有償確定・セレクト系・○回限定は除外する。
 export function isTargetGacha(gacha, catalog) {
   if (!gacha || gacha.pickupCardIds.length === 0 || gacha.details.length === 0) return false;
   if (Object.keys(gacha.rates).length === 0) return false;
