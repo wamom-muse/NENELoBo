@@ -4,6 +4,7 @@ import {
   normalizeCatalog,
   isCatalogFresh,
   selectActiveGacha,
+  rankActiveGachas,
   classifyGacha,
   drawTen,
   createSeasonState,
@@ -84,10 +85,106 @@ test('カタログ正規化と鮮度判定', () => {
   assert.equal(normalizeCatalog({ cards: [] }), null);
 });
 
-test('開催中ガチャ選択: 終了が早い方を優先し、バースデーは除外', () => {
+test('開催中ガチャ選択: 新規限定は新規恒常より優先し、バースデーは除外', () => {
   const catalog = fixtureCatalog();
   const gacha = selectActiveGacha(catalog, NOW);
-  assert.equal(gacha.id, 101); // 限定の方が先に終わる
+  assert.equal(gacha.id, 101);
+});
+
+// 同時開催の優先順位検証用フィクスチャ。
+// 終了日時は優先順位と逆順にして、順位が終了日時より優先されることを見る。
+function rankingCatalog() {
+  const day = 24 * 60 * 60 * 1000;
+  const startAt = NOW - day;
+  const card = (id, supplyType, releaseAt) => ({
+    id, rarity: 'rarity_4', prefix: `PU${id}`, characterId: 10, supplyType, releaseAt,
+  });
+  const gacha = (id, name, pickupId, star4Rate, endAt) => ({
+    id, name, startAt, endAt,
+    rates: { rarity_2: 97 - star4Rate - 8.5 + 3, rarity_3: 8.5, rarity_4: star4Rate },
+    pickupCardIds: [pickupId],
+    details: [{ cardId: pickupId, weight: 1000 }, { cardId: 5, weight: 1000 }],
+    behaviors: [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }],
+  });
+  return normalizeCatalog({
+    version: 1,
+    generatedAt: NOW,
+    characters: { 10: '星乃一歌' },
+    cards: [
+      card(11, 'colorful_festival_limited', startAt),
+      card(12, 'term_limited', startAt),
+      card(13, 'term_limited', NOW - 180 * day), // 半年前に実装済み=復刻
+      card(14, 'normal', startAt),
+      card(15, 'term_limited', startAt),
+      { id: 5, rarity: 'rarity_2', prefix: '星2', characterId: 10, supplyType: 'normal', releaseAt: NOW - 365 * day },
+    ],
+    gachas: [
+      gacha(201, 'カラフルフェスティバルガチャ', 11, 6, NOW + 4 * day),
+      gacha(202, '新規限定ガチャ', 12, 3, NOW + 3 * day),
+      gacha(203, '[復刻]限定ガチャ', 13, 3, NOW + 2 * day),
+      gacha(204, '新規恒常ガチャ', 14, 3, NOW + 1 * day),
+      gacha(205, '新規限定ガチャ2', 15, 3, NOW + 5 * day),
+    ],
+    everInGachaCardIds: [5, 11, 12, 13, 14, 15],
+  });
+}
+
+test('同時開催の優先順位: フェス>新規限定>復刻限定>新規恒常、同順位は終了早い順', () => {
+  const catalog = rankingCatalog();
+  const ranked = rankActiveGachas(catalog, NOW, []);
+  assert.deepEqual(
+    ranked.map((r) => [r.gacha.id, r.category, r.unownedPickupCount]),
+    [
+      [201, 'fes', 1],
+      [202, 'newLimited', 1], // 205より終了が早い
+      [205, 'newLimited', 1],
+      [203, 'revivalLimited', 1],
+      [204, 'newNormal', 1],
+    ],
+  );
+  assert.equal(selectActiveGacha(catalog, NOW, []).id, 201);
+});
+
+test('同時開催の優先順位: フェスが無ければ新規限定、復刻限定は新規恒常より優先', () => {
+  const catalog = rankingCatalog();
+  // フェスPUを所持済みにするとフェスは「その他」へ落ち、新規限定が選ばれる
+  assert.equal(selectActiveGacha(catalog, NOW, [11]).id, 202);
+  // 新規限定も所持済みなら復刻限定（新規恒常より優先）
+  assert.equal(selectActiveGacha(catalog, NOW, [11, 12, 15]).id, 203);
+  // 復刻も所持済みなら新規恒常
+  assert.equal(selectActiveGacha(catalog, NOW, [11, 12, 15, 13]).id, 204);
+});
+
+test('同時開催の優先順位: PU全所持のフェスは新規恒常より後', () => {
+  const catalog = rankingCatalog();
+  const ranked = rankActiveGachas(catalog, NOW, [11, 12, 15, 13]);
+  assert.equal(ranked[0].gacha.id, 204);
+  const fes = ranked.find((r) => r.gacha.id === 201);
+  assert.equal(fes.category, 'other');
+  assert.equal(fes.unownedPickupCount, 0);
+  assert.ok(ranked.indexOf(fes) > 0);
+});
+
+test('復刻判定: releaseAt欠落時は名前の「復刻」で補助判定', () => {
+  const catalog = normalizeCatalog({
+    version: 1,
+    generatedAt: NOW,
+    characters: { 10: '星乃一歌' },
+    cards: [
+      { id: 21, rarity: 'rarity_4', prefix: '限定PU', characterId: 10, supplyType: 'term_limited' },
+      { id: 5, rarity: 'rarity_2', prefix: '星2', characterId: 10, supplyType: 'normal' },
+    ],
+    gachas: [{
+      id: 301, name: '[復刻]限定ガチャ', startAt: NOW - 1000, endAt: NOW + 100000,
+      rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_4: 3 },
+      pickupCardIds: [21],
+      details: [{ cardId: 21, weight: 1000 }, { cardId: 5, weight: 1000 }],
+      behaviors: [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }],
+    }],
+    everInGachaCardIds: [5, 21],
+  });
+  const [ranked] = rankActiveGachas(catalog, NOW, []);
+  assert.equal(ranked.category, 'revivalLimited');
 });
 
 test('ガチャ種別判定: 恒常は緑券+ボーナス、限定はピンク券', () => {
