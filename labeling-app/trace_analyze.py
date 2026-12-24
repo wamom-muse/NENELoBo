@@ -1650,6 +1650,330 @@ def _layout_diagnostics(by_split_views):
     }
 
 
+# --- 段階別処理時間（速度・省略段階） ---
+
+_PERFORMANCE_META_STAGES = {
+    "total", "execution", "accounted",
+    "queue_wait_ms", "image_decode_ms",
+}
+
+
+def _percentile(sorted_values, ratio):
+    """線形補間のパーセンタイル。空なら None。"""
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    position = (len(sorted_values) - 1) * ratio
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return sorted_values[int(position)]
+    weight = position - lower
+    return (
+        sorted_values[lower] * (1 - weight)
+        + sorted_values[upper] * weight)
+
+
+def _round_ms(value):
+    if value is None:
+        return None
+    return round(float(value), 3)
+
+
+def _timing_distribution(values, total_records):
+    """処理時間分布。欠測は absent として明示し、0で埋めない。"""
+    numbers = sorted(
+        float(value) for value in values if _is_number(value))
+    if not numbers:
+        return {
+            "count": 0,
+            "absent": total_records,
+            "median": None,
+            "p90": None,
+            "p95": None,
+            "max": None,
+            "total": 0.0,
+            "mean": None,
+        }
+    total = sum(numbers)
+    return {
+        "count": len(numbers),
+        "absent": max(0, total_records - len(numbers)),
+        "median": _round_ms(statistics.median(numbers)),
+        "p90": _round_ms(_percentile(numbers, 0.90)),
+        "p95": _round_ms(_percentile(numbers, 0.95)),
+        "max": _round_ms(numbers[-1]),
+        "total": _round_ms(total),
+        "mean": _round_ms(total / len(numbers)),
+    }
+
+
+def _performance_view(view):
+    """1件分の計測値を取り出す。旧トレースは performance_absent。"""
+    trace = view["trace"]
+    performance = trace.get("performance")
+    if not isinstance(performance, dict):
+        performance = {}
+    timings = trace.get("timings_ms")
+    if not isinstance(timings, dict):
+        timings = {}
+    execution = performance.get("execution_ms")
+    if not _is_number(execution):
+        execution = timings.get("execution", timings.get("total"))
+    layout = _safe_token(performance.get("layout"), default="unknown")
+    if layout == "unknown":
+        if view["screen_type"] == "versus":
+            layout = "versus"
+        elif _is_multi(view):
+            layout = "multi"
+        elif not view["pred_rows"]:
+            layout = "no_result"
+        elif _is_portrait(view):
+            layout = "portrait"
+        else:
+            layout = "normal"
+    player_count = performance.get("player_count")
+    if not isinstance(player_count, int) or isinstance(
+            player_count, bool):
+        player_count = len(view["pred_rows"])
+    stages = {}
+    for name, value in timings.items():
+        if name in _PERFORMANCE_META_STAGES:
+            continue
+        if _is_number(value):
+            stages[_safe_token(name)] = float(value)
+    # キュー待ち・デコード・残差も段階として同じ表で見る。
+    for name, value in (
+            ("queue_wait", performance.get("queue_wait_ms")),
+            ("image_decode", performance.get("image_decode_ms")),
+            ("residual", performance.get("residual_ms"))):
+        if _is_number(value):
+            stages[name] = float(value)
+    return {
+        "present": bool(performance),
+        "layout": layout,
+        "player_count": player_count,
+        "execution_ms": (
+            float(execution) if _is_number(execution) else None),
+        "queue_wait_ms": (
+            float(performance["queue_wait_ms"])
+            if _is_number(performance.get("queue_wait_ms")) else None),
+        "image_decode_ms": (
+            float(performance["image_decode_ms"])
+            if _is_number(performance.get("image_decode_ms")) else None),
+        "residual_ms": (
+            float(performance["residual_ms"])
+            if _is_number(performance.get("residual_ms")) else None),
+        "stages": stages,
+        "stage_calls": (
+            performance.get("stage_calls")
+            if isinstance(performance.get("stage_calls"), dict)
+            else {}),
+        "ocr_calls": (
+            performance.get("ocr_calls")
+            if isinstance(performance.get("ocr_calls"), dict)
+            else {}),
+        "fallbacks": (
+            performance.get("fallbacks")
+            if isinstance(performance.get("fallbacks"), dict)
+            else {}),
+    }
+
+
+def _ocr_call_summary(perf_views, group_key):
+    """reader別／用途別のOCR呼び出し集計。"""
+    groups = {}
+    for perf in perf_views:
+        grouped = perf["ocr_calls"].get(group_key)
+        if not isinstance(grouped, dict):
+            continue
+        for name, stats in grouped.items():
+            if not isinstance(stats, dict):
+                continue
+            entry = groups.setdefault(_safe_token(name), {
+                "calls_per_record": [],
+                "calls_total": 0,
+                "total_ms": 0.0,
+                "pixels_total": 0,
+                "pixels_max": 0,
+                "errors": 0,
+            })
+            count = stats.get("count")
+            if _is_number(count):
+                entry["calls_per_record"].append(float(count))
+                entry["calls_total"] += int(count)
+            if _is_number(stats.get("total_ms")):
+                entry["total_ms"] += float(stats["total_ms"])
+            if _is_number(stats.get("pixels_total")):
+                entry["pixels_total"] += int(stats["pixels_total"])
+            if _is_number(stats.get("pixels_max")):
+                entry["pixels_max"] = max(
+                    entry["pixels_max"], int(stats["pixels_max"]))
+            if _is_number(stats.get("errors")):
+                entry["errors"] += int(stats["errors"])
+    result = {}
+    for name, entry in groups.items():
+        result[name] = {
+            "calls_total": entry["calls_total"],
+            "calls_per_record": _timing_distribution(
+                entry["calls_per_record"], len(perf_views)),
+            "total_ms": _round_ms(entry["total_ms"]),
+            "pixels_total": entry["pixels_total"],
+            "pixels_max": entry["pixels_max"],
+            "errors": entry["errors"],
+        }
+    return dict(sorted(
+        result.items(), key=lambda item: -item[1]["total_ms"]))
+
+
+def _performance_scope(views, *, include_groups=True):
+    perf_views = [_performance_view(view) for view in views]
+    records = len(perf_views)
+    execution_values = [p["execution_ms"] for p in perf_views]
+    execution_total = sum(
+        value for value in execution_values if value is not None)
+    request_total = sum(
+        sum(
+            value for value in (
+                perf["queue_wait_ms"], perf["image_decode_ms"],
+                perf["execution_ms"])
+            if value is not None)
+        for perf in perf_views)
+    stage_names = sorted({
+        name for perf in perf_views for name in perf["stages"]})
+    stages = []
+    for name in stage_names:
+        values = [
+            perf["stages"][name] for perf in perf_views
+            if name in perf["stages"]]
+        dist = _timing_distribution(values, records)
+        firing_rate = dist["count"] / records if records else 0.0
+        median = dist["median"] or 0.0
+        stages.append({
+            "stage": name,
+            **dist,
+            "firing_rate": round(firing_rate, 6),
+            # キュー待ち・デコードは実行枠外なのでリクエスト総時間比、
+            # それ以外は実行時間比で出す。
+            "share_of_execution": (
+                round(dist["total"] / (
+                    request_total
+                    if name in ("queue_wait", "image_decode")
+                    else execution_total), 6)
+                if (request_total
+                    if name in ("queue_wait", "image_decode")
+                    else execution_total) else None),
+            "share_basis": (
+                "request_measured"
+                if name in ("queue_wait", "image_decode")
+                else "execution"),
+            # 省略候補の優先順位用: 発火率×中央値（1件あたり寄与の目安）
+            "contribution_ms_per_record": _round_ms(
+                firing_rate * median),
+            "mean_contribution_ms_per_record": _round_ms(
+                dist["total"] / records if records else 0.0),
+            "calls_total": sum(
+                int(perf["stage_calls"].get(name) or 0)
+                for perf in perf_views
+                if _is_number(perf["stage_calls"].get(name))),
+        })
+    stages.sort(
+        key=lambda item: -item["contribution_ms_per_record"])
+
+    fallback_names = sorted({
+        name for perf in perf_views for name in perf["fallbacks"]})
+    fallbacks = {}
+    for name in fallback_names:
+        executed = sum(
+            1 for perf in perf_views
+            if isinstance(perf["fallbacks"].get(name), dict)
+            and perf["fallbacks"][name].get("executed"))
+        adopted = sum(
+            1 for perf in perf_views
+            if isinstance(perf["fallbacks"].get(name), dict)
+            and perf["fallbacks"][name].get("adopted"))
+        fallbacks[name] = {
+            "executed": executed,
+            "adopted": adopted,
+            "executed_rate": (
+                round(executed / records, 6) if records else None),
+            "adopted_rate_of_executed": (
+                round(adopted / executed, 6) if executed else None),
+        }
+
+    result = {
+        "records": records,
+        "performance_present": sum(
+            1 for perf in perf_views if perf["present"]),
+        "performance_absent": sum(
+            1 for perf in perf_views if not perf["present"]),
+        "execution_ms": _timing_distribution(
+            execution_values, records),
+        "queue_wait_ms": _timing_distribution(
+            [p["queue_wait_ms"] for p in perf_views], records),
+        "image_decode_ms": _timing_distribution(
+            [p["image_decode_ms"] for p in perf_views], records),
+        "residual_ms": _timing_distribution(
+            [p["residual_ms"] for p in perf_views], records),
+        "stages": stages,
+        "ocr_calls": {
+            "total": sum(
+                int(p["ocr_calls"].get("count") or 0)
+                for p in perf_views
+                if _is_number(p["ocr_calls"].get("count"))),
+            "by_reader": _ocr_call_summary(perf_views, "by_reader"),
+            "by_purpose": _ocr_call_summary(perf_views, "by_purpose"),
+        },
+        "fallbacks": fallbacks,
+    }
+    if include_groups:
+        by_layout = {}
+        layouts = sorted({p["layout"] for p in perf_views})
+        for layout in layouts:
+            group = [
+                view for view, perf in zip(views, perf_views)
+                if perf["layout"] == layout]
+            by_layout[layout] = _performance_scope(
+                group, include_groups=False)
+        by_player_count = {}
+        counts = sorted({p["player_count"] for p in perf_views})
+        for count in counts:
+            group = [
+                view for view, perf in zip(views, perf_views)
+                if perf["player_count"] == count]
+            by_player_count[str(count)] = _performance_scope(
+                group, include_groups=False)
+        result["by_layout"] = by_layout
+        result["by_player_count"] = by_player_count
+    return result
+
+
+def _performance_diagnostics(by_split_views):
+    dev = by_split_views["dev"]
+    validation = by_split_views["validation"]
+    test_views = by_split_views["test"]
+    test_execution = [
+        _performance_view(view)["execution_ms"] for view in test_views]
+    test_total = sum(
+        value for value in test_execution if value is not None)
+    return {
+        "policy": {
+            "scopes": ["dev", "validation", "dev_validation"],
+            "test": "holdout_records_and_total_time_only",
+            "unknown": "excluded_without_manifest_split",
+            "contribution": "firing_rate_x_median_ms",
+        },
+        "test_records_excluded": len(test_views),
+        "test_execution_total_ms": _round_ms(test_total),
+        "unknown_records_excluded": len(by_split_views["unknown"]),
+        "by_scope": {
+            "dev": _performance_scope(dev),
+            "validation": _performance_scope(validation),
+            "dev_validation": _performance_scope(dev + validation),
+        },
+    }
+
 
 def analyze_records(records, manifest=None):
     manifest = manifest or load_manifest(None)
@@ -1733,6 +2057,7 @@ def analyze_records(records, manifest=None):
             },
         },
         "layout_diagnostics": _layout_diagnostics(by_split_views),
+        "performance": _performance_diagnostics(by_split_views),
     }
 
 
@@ -2081,6 +2406,96 @@ def render_text(result):
                 f"ocr_selected={_format_counter(data['ocr_selected_status'])} "
                 f"validation={_format_counter(data['validation_decision'])} "
                 f"validation_reason={_format_counter(data['validation_reason'])}")
+    performance = result.get("performance") or {}
+    if performance:
+        lines.append("")
+        lines.append("[段階別処理時間（dev+validation）]")
+        lines.append(
+            "testはholdoutのため件数と総時間のみ: "
+            f"test={performance['test_records_excluded']}件 "
+            f"execution_total={performance['test_execution_total_ms']}ms "
+            f"unknown={performance['unknown_records_excluded']}件")
+        combined = performance["by_scope"]["dev_validation"]
+        execution = combined["execution_ms"]
+        queue = combined["queue_wait_ms"]
+        decode = combined["image_decode_ms"]
+        residual = combined["residual_ms"]
+        lines.append(
+            f"records={combined['records']} "
+            f"performance present/absent="
+            f"{combined['performance_present']}/"
+            f"{combined['performance_absent']} "
+            f"execution median/p90/p95/max/total="
+            f"{execution['median']}/{execution['p90']}/"
+            f"{execution['p95']}/{execution['max']}/"
+            f"{execution['total']}ms "
+            f"queue median/p90={queue['median']}/{queue['p90']}ms "
+            f"decode median/p90={decode['median']}/{decode['p90']}ms "
+            f"residual median/p90={residual['median']}/"
+            f"{residual['p90']}ms")
+        lines.append(
+            "段階（寄与=発火率×中央値の降順）:")
+        for stage in combined["stages"]:
+            share = stage["share_of_execution"]
+            share_text = (
+                f"{share * 100:.1f}%" if share is not None else "n/a")
+            lines.append(
+                f"  {stage['stage']}: fired={stage['count']}/"
+                f"{combined['records']} "
+                f"({stage['firing_rate'] * 100:.1f}%) "
+                f"median/p90/p95/max={stage['median']}/"
+                f"{stage['p90']}/{stage['p95']}/{stage['max']}ms "
+                f"total={stage['total']}ms share={share_text} "
+                f"contribution={stage['contribution_ms_per_record']}ms "
+                f"absent={stage['absent']}")
+        lines.append(
+            f"OCR呼び出し total={combined['ocr_calls']['total']}")
+        for purpose, stats in combined["ocr_calls"]["by_purpose"].items():
+            per_record = stats["calls_per_record"]
+            lines.append(
+                f"  ocr/{purpose}: calls={stats['calls_total']} "
+                f"per_record median/p90={per_record['median']}/"
+                f"{per_record['p90']} total={stats['total_ms']}ms "
+                f"pixels_total={stats['pixels_total']} "
+                f"pixels_max={stats['pixels_max']} "
+                f"errors={stats['errors']}")
+        for name, stats in combined["fallbacks"].items():
+            lines.append(
+                f"  fallback/{name}: executed={stats['executed']} "
+                f"adopted={stats['adopted']}")
+        for scope in ("dev", "validation"):
+            data = performance["by_scope"][scope]
+            top = ", ".join(
+                f"{stage['stage']}="
+                f"{stage['contribution_ms_per_record']}ms"
+                for stage in data["stages"][:5])
+            lines.append(
+                f"{scope}: records={data['records']} "
+                f"execution median/p90="
+                f"{data['execution_ms']['median']}/"
+                f"{data['execution_ms']['p90']}ms top={top}")
+        lines.append("レイアウト別:")
+        for layout, data in combined["by_layout"].items():
+            top = ", ".join(
+                f"{stage['stage']}="
+                f"{stage['contribution_ms_per_record']}ms"
+                for stage in data["stages"][:3])
+            lines.append(
+                f"  {layout}: records={data['records']} "
+                f"execution median/p90="
+                f"{data['execution_ms']['median']}/"
+                f"{data['execution_ms']['p90']}ms top={top}")
+        lines.append("人数別:")
+        for count, data in combined["by_player_count"].items():
+            top = ", ".join(
+                f"{stage['stage']}="
+                f"{stage['contribution_ms_per_record']}ms"
+                for stage in data["stages"][:3])
+            lines.append(
+                f"  players={count}: records={data['records']} "
+                f"execution median/p90="
+                f"{data['execution_ms']['median']}/"
+                f"{data['execution_ms']['p90']}ms top={top}")
     return "\n".join(lines)
 
 
