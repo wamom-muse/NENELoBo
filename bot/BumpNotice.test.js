@@ -324,14 +324,32 @@ test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通�
   }));
 
   const sent = [];
-  const channel = { async send(text) { sent.push(text); } };
-  await runLinkedBumpGacha(channel, { nowMs: LINKED_NOW, random: () => 0 });
+  const edits = [];
+  const channel = {
+    async send(text) {
+      sent.push(text);
+      return { async edit(next) { edits.push(next); } };
+    },
+  };
+  await runLinkedBumpGacha(channel, {
+    nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 1,
+  });
 
-  const all = sent.join('\n');
-  assert.match(all, /Bumpガチャ31回目/);
-  assert.match(all, /精算「終わった限定ガチャ」: 天井交換 \[★4\] 限定PU 星乃一歌/);
-  assert.match(all, /シール 10\/300/);
-  assert.match(all, /収集率 全体/);
+  // 1投稿にまとまり、編集で1枚ずつ開示されて最終形になる
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Bumpガチャ31回目/);
+  assert.equal(edits.length, 10);
+  const final = edits[edits.length - 1];
+  assert.match(final, /Bumpガチャ31回目/);
+  // ヘッダーの分類行（未所持PUは抽選前、終了日時はJST）
+  assert.match(final, /-# \[新規恒常\] 恒常ガチャ（未所持PU 1\/1・星4率3%・1\/1 12:01まで）/);
+  assert.match(final, /精算「終わった限定ガチャ」: 天井交換 \[★4\] 限定PU 星乃一歌/);
+  assert.match(final, /シール 10\/300/);
+  // 累計は > -# で小さく、星1は0枚なので行が出ない
+  assert.match(final, /> -# 収集率 全体/);
+  assert.match(final, /> -# 星2\.+\d+枚/);
+  assert.doesNotMatch(final, /星1\./);
+  assert.doesNotMatch(final, /？/); // 最終形に伏せ字は残らない
 
   const saved = JSON.parse(fs.readFileSync(gachaStateFile, 'utf-8'));
   assert.equal(saved.count, 31);
@@ -339,4 +357,48 @@ test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通�
   assert.equal(saved.gachaSeals['100'].seals, 10);
   assert.equal(saved.gachaSeals['100'].bonusPoints, 5); // 10回×0.5P
   assert.equal(saved.gachaSeals['101'], undefined); // 精算済みは消える
+});
+
+test('連動Bumpガチャ: 絵文字環境変数がシール行・累計行に反映される', async () => {
+  process.env.EMOJI_FRAGMENT = '<:fragment:1>';
+  process.env.EMOJI_CRYSTAL = '<:crystal:2>';
+  process.env.EMOJI_TICKET_NORMAL = '<:ticketN:3>';
+  process.env.EMOJI_TICKET_LIMITED = '<:ticketL:4>';
+  try {
+    let final = '';
+    const channel = {
+      async send(text) {
+        final = text;
+        return { async edit(next) { final = next; } };
+      },
+    };
+    await runLinkedBumpGacha(channel, {
+      nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 0,
+    });
+    assert.match(final, /券 <:ticketN:3>\d+・<:ticketL:4>\d+/);
+    assert.match(final, /> -# <:fragment:1>想いのカケラ/);
+    assert.match(final, /> -# <:crystal:2>純結晶/);
+    assert.match(final, /> -# ガチャシール券\.+<:ticketN:3>\d+枚・<:ticketL:4>\d+枚/);
+  } finally {
+    delete process.env.EMOJI_FRAGMENT;
+    delete process.env.EMOJI_CRYSTAL;
+    delete process.env.EMOJI_TICKET_NORMAL;
+    delete process.env.EMOJI_TICKET_LIMITED;
+  }
+});
+
+test('連動Bumpガチャ: 開示編集が失敗しても最終形が送り直される', async () => {
+  const sent = [];
+  const channel = {
+    async send(text) {
+      sent.push(text);
+      return { async edit() { throw new Error('edit failed'); } };
+    },
+  };
+  await runLinkedBumpGacha(channel, {
+    nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 1,
+  });
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /Bumpガチャ累計/);
+  assert.doesNotMatch(sent[1], /？/);
 });
