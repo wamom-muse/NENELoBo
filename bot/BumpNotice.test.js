@@ -349,7 +349,7 @@ test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通�
   assert.match(final, /> -# 収集率 全体/);
   assert.match(final, /> -# 星2\.+\d+枚/);
   assert.doesNotMatch(final, /星1\./);
-  assert.doesNotMatch(final, /？/); // 最終形に伏せ字は残らない
+  assert.doesNotMatch(final, /❓/); // 最終形に伏せ字は残らない
   // カード絵文字の2行は見出し記法で大きく表示する
   assert.equal(final.match(/^# /gm).length, 2);
 
@@ -402,5 +402,5 @@ test('連動Bumpガチャ: 開示編集が失敗しても最終形が送り直�
   });
   assert.equal(sent.length, 2);
   assert.match(sent[1], /Bumpガチャ累計/);
-  assert.doesNotMatch(sent[1], /？/);
+  assert.doesNotMatch(sent[1], /❓/);
 });
