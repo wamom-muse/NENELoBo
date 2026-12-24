@@ -224,6 +224,90 @@ class TraceCollectorTest(unittest.TestCase):
         self.assertTrue(record["master_data"]["musics.json"]["missing"])
 
 
+class StageTimingTest(unittest.TestCase):
+    def make_collector(self):
+        return trace_logic.TraceCollector(
+            image_sha256="b" * 64, width=1000, height=2000,
+            assets_dir="/nonexistent-assets")
+
+    def test_stage_accumulates_nested_and_residual(self):
+        collector = self.make_collector()
+        collector.set_request_timing(
+            queue_wait_ms=12.5, image_decode_ms=3.25)
+        with collector.stage("counts"):
+            with collector.stage("counts_fixed_attempts"):
+                pass
+            with collector.stage("counts_fixed_attempts"):
+                pass
+        with self.assertRaises(RuntimeError):
+            with collector.stage("jacket"):
+                raise RuntimeError("boom")
+        record = collector.finalize(
+            [{"player": 1, "song_title": "Song A"}],
+            screen_type="single", layout="portrait", player_count=1)
+        perf = record["performance"]
+        self.assertEqual(perf["queue_wait_ms"], 12.5)
+        self.assertEqual(perf["image_decode_ms"], 3.25)
+        self.assertEqual(perf["layout"], "portrait")
+        self.assertEqual(perf["player_count"], 1)
+        self.assertEqual(perf["stage_calls"]["counts_fixed_attempts"], 2)
+        self.assertIn("counts", perf["top_level_stages"])
+        self.assertNotIn(
+            "counts_fixed_attempts", perf["top_level_stages"])
+        self.assertIn("jacket", record["timings_ms"])
+        self.assertAlmostEqual(
+            perf["accounted_ms"] + perf["residual_ms"],
+            perf["execution_ms"], places=2)
+        self.assertAlmostEqual(
+            perf["request_measured_ms"],
+            12.5 + 3.25 + perf["execution_ms"], places=2)
+
+    def test_ocr_call_counts_pixels_and_errors(self):
+        collector = self.make_collector()
+        with trace_logic.timing_collector_context(collector):
+            with trace_logic.timing_ocr_call(
+                    "en", "counts_fixed", shape=(10, 20, 3)):
+                pass
+            with self.assertRaises(ValueError):
+                with trace_logic.timing_ocr_call(
+                        "jp_en", "player_name", shape=(5, 4)):
+                    raise ValueError("ocr failed")
+        # collector 無効時は素通しで、例外もそのまま伝播する
+        with trace_logic.timing_stage("counts"):
+            pass
+        record = collector.finalize([], screen_type="unknown_no_label_regions")
+        ocr = record["performance"]["ocr_calls"]
+        self.assertEqual(ocr["count"], 2)
+        self.assertEqual(ocr["pixels_total"], 220)
+        self.assertEqual(ocr["pixels_max"], 200)
+        self.assertEqual(ocr["by_reader"]["en"]["count"], 1)
+        self.assertEqual(
+            ocr["by_purpose"]["player_name"]["errors"], 1)
+        self.assertEqual(record["performance"]["layout"], "no_result")
+        dumped = json.dumps(record["performance"], ensure_ascii=False)
+        self.assertNotIn("Song", dumped)
+
+    def test_fallback_flags_derive_from_trace(self):
+        collector = self.make_collector()
+        collector.set("title_fallback", {
+            "executed": True,
+            "title_source": "ocr_wide",
+            "portrait": {"executed": True},
+        })
+        collector.flag(
+            "label_easyocr_supplement", executed=True, adopted=True)
+        record = collector.finalize(
+            [{"player": 1}], screen_type="multi")
+        fallbacks = record["performance"]["fallbacks"]
+        self.assertTrue(fallbacks["title_wide_fallback"]["executed"])
+        self.assertTrue(fallbacks["title_wide_fallback"]["adopted"])
+        self.assertTrue(
+            fallbacks["title_portrait_fallback"]["executed"])
+        self.assertTrue(
+            fallbacks["label_easyocr_supplement"]["adopted"])
+        self.assertEqual(record["performance"]["layout"], "multi")
+
+
 class JacketCropInfoTest(unittest.TestCase):
     def test_pink_frame_bbox_and_method(self):
         img = np.zeros((600, 1000, 3), dtype=np.uint8)

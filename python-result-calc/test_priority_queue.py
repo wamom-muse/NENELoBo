@@ -289,5 +289,35 @@ class TestAdaptiveConcurrency(unittest.TestCase):
         self.assertIsNotNone(adaptive["stretch"])
 
 
+class TestSlotWaitSeconds(unittest.TestCase):
+    def test_immediate_and_queued_wait(self):
+        gate = PriorityGate(max_concurrent=1, max_waiting=10)
+        waits = {}
+        release = threading.Event()
+        entered = threading.Event()
+
+        def holder():
+            with gate.acquire("high") as slot:
+                waits["first"] = slot.wait_seconds
+                entered.set()
+                release.wait(timeout=5)
+
+        def waiter():
+            with gate.acquire("low") as slot:
+                waits["second"] = slot.wait_seconds
+
+        t1 = threading.Thread(target=holder)
+        t2 = threading.Thread(target=waiter)
+        t1.start()
+        entered.wait(timeout=5)
+        t2.start()
+        time.sleep(0.05)
+        release.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(waits["first"], 0.0)
+        self.assertGreaterEqual(waits["second"], 0.04)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,11 @@ import re
 import numpy as np
 
 from jacket_crop import detect_jacket_crop_with_info
-from trace_logic import select_jacket_candidate
+from trace_logic import (
+    select_jacket_candidate,
+    timing_ocr_call,
+    timing_stage,
+)
 
 DIFFICULTY_LABELS = (
     "EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND",
@@ -244,6 +248,11 @@ def _merged_jacket_analysis(analyses, *, selected, reason, crop_info):
 
 def choose_wide_jacket(img, analyze_jacket):
     """広域ジャケット探索と競合時の安全側仲裁を行う。"""
+    with timing_stage("jacket_wide_search"):
+        return _choose_wide_jacket(img, analyze_jacket)
+
+
+def _choose_wide_jacket(img, analyze_jacket):
     attempts = detect_wide_jacket_crops(img)
     analyses = []
     attempt_summaries = []
@@ -258,8 +267,10 @@ def choose_wide_jacket(img, analyze_jacket):
             )
         }
         if attempt.get("crop") is not None and not attempt.get("duplicate"):
-            analysis = analyze_jacket(
-                img, crop=attempt["crop"], crop_info=attempt["crop_info"])
+            with timing_stage("jacket_wide_match"):
+                analysis = analyze_jacket(
+                    img, crop=attempt["crop"],
+                    crop_info=attempt["crop_info"])
             analyses.append(analysis)
             best = _best_candidate(analysis)
             summary.update({
@@ -464,7 +475,10 @@ def run_wide_title_ocr(img, *, reader, analyze_title):
     band = img[y0:y1, :]
     ocr_img, scale = _downscale_by_stride(
         band, max_width=2560, max_height=2560)
-    results = reader.readtext(ocr_img)
+    with timing_stage("title_wide_ocr"):
+        with timing_ocr_call(
+                "jp_en", "title_wide_fallback", shape=ocr_img.shape):
+            results = reader.readtext(ocr_img)
     selected = select_wide_title_tokens(
         results,
         image_width=w,
@@ -944,7 +958,11 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
                 ocr_img, max_width=2560, max_height=2560)
             scale = stride / factor
             try:
-                results = reader.readtext(ocr_img)
+                with timing_stage("title_portrait_band_ocr"):
+                    with timing_ocr_call(
+                            "jp_en", "title_portrait_band",
+                            shape=ocr_img.shape):
+                        results = reader.readtext(ocr_img)
             except Exception as e:
                 portrait_trace["errors"].append({
                     "stage": "portrait_title_ocr",

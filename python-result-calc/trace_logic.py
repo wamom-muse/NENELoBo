@@ -6,6 +6,7 @@ EasyOCR / OpenCV などの重い依存を持たず、候補選別とトレース
 trace_version / thresholds の意味を前提に同じ選別を再現する。
 """
 
+import contextvars
 import hashlib
 import json
 import os
@@ -551,11 +552,68 @@ def code_fingerprint(base_dir=None):
     return f"sha256:{digest.hexdigest()}" if found else "unknown"
 
 
+# 計測対象の下位関数（title_fallback / name_extract 等）へ collector を
+# 引数で引き回さずに済むよう、trace 有効時だけ contextvar へ置く。
+# trace 無効時は None のままなので、公開経路では計測も直列化もしない。
+_ACTIVE_TIMING_COLLECTOR = contextvars.ContextVar(
+    "nenelobo_active_timing_collector", default=None)
+
+
+def active_timing_collector():
+    """現在のリクエストで有効な TraceCollector（無ければ None）。"""
+    return _ACTIVE_TIMING_COLLECTOR.get()
+
+
+@contextmanager
+def timing_collector_context(collector):
+    """collector を現在の実行コンテキストへ紐付ける。"""
+    token = _ACTIVE_TIMING_COLLECTOR.set(collector)
+    try:
+        yield collector
+    finally:
+        _ACTIVE_TIMING_COLLECTOR.reset(token)
+
+
+@contextmanager
+def timing_stage(name):
+    """trace 有効時だけ段階時間を測る。無効時は素通し。"""
+    collector = active_timing_collector()
+    if collector is None:
+        yield
+    else:
+        with collector.stage(name):
+            yield
+
+
+@contextmanager
+def timing_ocr_call(reader, purpose, shape=None):
+    """trace 有効時だけ OCR 呼び出し回数・時間・入力ピクセル数を測る。"""
+    collector = active_timing_collector()
+    if collector is None:
+        yield
+    else:
+        with collector.ocr_call(reader, purpose, shape=shape):
+            yield
+
+
+def _shape_pixels(shape):
+    """numpy shape 等から高さ×幅のピクセル数を返す。読めなければ 0。"""
+    try:
+        height, width = list(shape)[:2]
+        pixels = int(height) * int(width)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, pixels)
+
+
 class TraceCollector:
     """1画像分のトレースを組み立てる小さな collector。
 
     enabled=False のときは呼び出し側がそもそも作らない想定だが、
     念のため各メソッドは軽く済むようにしてある。
+
+    段階時間は同名段階を蓄積する。入れ子段階は内訳として記録するが、
+    残差計算では最上位段階だけを合計し、二重計上しない。
     """
 
     def __init__(self, *, image_sha256=None, width=None, height=None,
@@ -586,16 +644,121 @@ class TraceCollector:
             "final": {"results": []},
             "errors": [],
             "truncation": {},
+            "performance": {},
         }
+        self._stage_stack = []
+        self._top_level_stages = []
+        self._stage_calls = {}
+        self._ocr_call_stats = {}
+        self._flags = {}
+        self._request_timing = {}
+        self._layout = None
+        self._player_count = None
+        self._init_ms = (time.perf_counter() - self._started) * 1000
+        self.record["timings_ms"]["trace_init"] = _round_float(
+            self._init_ms, 3)
+        self._top_level_stages.append("trace_init")
+        self._stage_calls["trace_init"] = 1
+
+    def begin_stage(self, name):
+        """段階計測を開始し、end_stage へ渡す開始時刻を返す。
+
+        大きな既存ループを with でインデントし直さずに親段階として
+        測るための入口。通常は stage() を使う。
+        """
+        if not self._stage_stack and name not in self._top_level_stages:
+            self._top_level_stages.append(name)
+        self._stage_calls[name] = self._stage_calls.get(name, 0) + 1
+        self._stage_stack.append(name)
+        return time.perf_counter()
+
+    def end_stage(self, name, started):
+        """begin_stage で始めた段階を閉じて時間を蓄積する。"""
+        try:
+            elapsed = (time.perf_counter() - started) * 1000
+            current = self.record["timings_ms"].get(name) or 0.0
+            self.record["timings_ms"][name] = _round_float(
+                current + elapsed, 3)
+        except Exception:
+            # 計測側の失敗で元の例外や認識結果を変えない。
+            pass
+        finally:
+            if self._stage_stack and self._stage_stack[-1] == name:
+                self._stage_stack.pop()
+            elif name in self._stage_stack:
+                self._stage_stack.remove(name)
 
     @contextmanager
     def stage(self, name):
-        started = time.perf_counter()
+        """段階時間を蓄積する。例外は握り潰さず、そのまま伝播させる。"""
+        started = self.begin_stage(name)
         try:
             yield
         finally:
-            elapsed = (time.perf_counter() - started) * 1000
-            self.record["timings_ms"][name] = _round_float(elapsed, 3)
+            self.end_stage(name, started)
+
+    @contextmanager
+    def ocr_call(self, reader, purpose, shape=None):
+        """OCR 1回分の reader／用途／入力ピクセル数／時間を記録する。
+
+        OCR テキスト本文や曲名・プレイヤー名は記録しない。例外時は
+        errors 件数だけ増やし、例外自体はそのまま伝播させる。
+        """
+        started = time.perf_counter()
+        failed = False
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                elapsed = (time.perf_counter() - started) * 1000
+                key = (str(reader), str(purpose))
+                stats = self._ocr_call_stats.setdefault(key, {
+                    "count": 0,
+                    "total_ms": 0.0,
+                    "pixels_total": 0,
+                    "pixels_max": 0,
+                    "errors": 0,
+                })
+                pixels = _shape_pixels(shape)
+                stats["count"] += 1
+                stats["total_ms"] += elapsed
+                stats["pixels_total"] += pixels
+                stats["pixels_max"] = max(stats["pixels_max"], pixels)
+                if failed:
+                    stats["errors"] += 1
+            except Exception:
+                pass
+
+    def set_request_timing(self, *, queue_wait_ms=None,
+                           image_decode_ms=None):
+        """キュー待ちと画像デコードなど、実行枠外の時間を記録する。"""
+        for key, value in (
+                ("queue_wait_ms", queue_wait_ms),
+                ("image_decode_ms", image_decode_ms)):
+            if value is not None:
+                self._request_timing[key] = _round_float(value, 3)
+                self.record["timings_ms"][key] = self._request_timing[key]
+
+    def set_layout(self, layout, player_count=None):
+        """レイアウト種別と人数を記録する（計測集計の層別用）。"""
+        if layout:
+            self._layout = str(layout)
+        if player_count is not None:
+            try:
+                self._player_count = max(0, int(player_count))
+            except (TypeError, ValueError):
+                pass
+
+    def flag(self, name, *, executed, adopted=None):
+        """フォールバック等の発火・採用を記録する（複数回は OR で蓄積）。"""
+        current = self._flags.setdefault(
+            str(name), {"executed": False, "adopted": None})
+        current["executed"] = bool(current["executed"] or executed)
+        if adopted is not None:
+            current["adopted"] = bool(current["adopted"] or adopted)
 
     def set(self, key, value):
         self.record[key] = _jsonable(value)
@@ -625,16 +788,164 @@ class TraceCollector:
             }
         return capped
 
-    def finalize(self, results, *, screen_type=None, arbitration=None):
+    def _derived_fallback_flags(self, results):
+        """既存トレース項目からフォールバック発火・採用を補う。"""
+        flags = {
+            name: dict(value) for name, value in self._flags.items()}
+        fallback = self.record.get("title_fallback") or {}
+        portrait = fallback.get("portrait") or {}
+        title_source = fallback.get("title_source")
+        arbitration = self.record.get("arbitration") or {}
+        if not title_source:
+            title_source = arbitration.get("title_fallback_source")
+        screen_type = self.record.get("screen_type")
+        players = self.record.get("players") or []
+        phases = {
+            candidate.get("generation_phase")
+            for player in players if isinstance(player, dict)
+            for candidate in player.get("counts_candidates") or []
+            if isinstance(candidate, dict)
+        }
+        selections = {
+            player.get("selection")
+            for player in players if isinstance(player, dict)
+        }
+        derived = {
+            "title_wide_fallback": {
+                "executed": bool(fallback.get("executed")),
+                "adopted": title_source in ("jacket_wide", "ocr_wide"),
+            },
+            "title_portrait_fallback": {
+                "executed": bool(portrait.get("executed")),
+                "adopted": title_source in (
+                    "ocr_portrait", "jacket_portrait_ocr_agreement"),
+            },
+            "label_easyocr_supplement": {
+                "executed": False, "adopted": False},
+            "counts_lenient_selection": {
+                "executed": "lenient_selection" in phases,
+                "adopted": None,
+            },
+            "counts_lenient_fallback": {
+                "executed": "fallback_lenient" in phases,
+                "adopted": "fallback_lenient" in selections,
+            },
+            "blur_fallback": {
+                "executed": screen_type == "single_blur_fallback",
+                "adopted": bool(
+                    screen_type == "single_blur_fallback" and results),
+            },
+            "versus_screen": {
+                "executed": screen_type == "versus",
+                "adopted": bool(screen_type == "versus" and results),
+            },
+        }
+        for name, value in derived.items():
+            current = flags.setdefault(
+                name, {"executed": False, "adopted": None})
+            current["executed"] = bool(
+                current["executed"] or value["executed"])
+            if value["adopted"] is not None:
+                current["adopted"] = bool(
+                    current["adopted"] or value["adopted"])
+        return flags
+
+    def _performance_summary(self, results, execution_ms):
+        timings = self.record["timings_ms"]
+        accounted_ms = sum(
+            float(timings.get(name) or 0.0)
+            for name in self._top_level_stages)
+        residual_ms = execution_ms - accounted_ms
+        timings["execution"] = _round_float(execution_ms, 3)
+        timings["accounted"] = _round_float(accounted_ms, 3)
+        timings["residual"] = _round_float(residual_ms, 3)
+
+        def aggregate(items):
+            total = {
+                "count": 0, "total_ms": 0.0, "pixels_total": 0,
+                "pixels_max": 0, "errors": 0,
+            }
+            for stats in items:
+                total["count"] += stats["count"]
+                total["total_ms"] += stats["total_ms"]
+                total["pixels_total"] += stats["pixels_total"]
+                total["pixels_max"] = max(
+                    total["pixels_max"], stats["pixels_max"])
+                total["errors"] += stats["errors"]
+            total["total_ms"] = _round_float(total["total_ms"], 3)
+            return total
+
+        by_reader = {}
+        by_purpose = {}
+        for (reader, purpose), stats in sorted(
+                self._ocr_call_stats.items()):
+            by_reader.setdefault(reader, []).append(stats)
+            by_purpose.setdefault(purpose, []).append(stats)
+        ocr_calls = aggregate(self._ocr_call_stats.values())
+        ocr_calls["by_reader"] = {
+            key: aggregate(value)
+            for key, value in sorted(by_reader.items())}
+        ocr_calls["by_purpose"] = {
+            key: aggregate(value)
+            for key, value in sorted(by_purpose.items())}
+
+        layout = self._layout
+        if not layout:
+            screen_type = self.record.get("screen_type")
+            aspect = (self.record.get("image") or {}).get("aspect_ratio")
+            if screen_type == "versus":
+                layout = "versus"
+            elif screen_type == "multi":
+                layout = "multi"
+            elif screen_type == "unknown_no_label_regions":
+                layout = "no_result"
+            elif isinstance(aspect, (int, float)) and aspect < 1:
+                layout = "portrait"
+            elif screen_type:
+                layout = "normal"
+            else:
+                layout = "unknown"
+        player_count = self._player_count
+        if player_count is None:
+            player_count = len(results or [])
+        queue_wait_ms = self._request_timing.get("queue_wait_ms")
+        image_decode_ms = self._request_timing.get("image_decode_ms")
+        measured_parts = [
+            value for value in (
+                queue_wait_ms, image_decode_ms, execution_ms)
+            if value is not None]
+        return {
+            "queue_wait_ms": queue_wait_ms,
+            "image_decode_ms": image_decode_ms,
+            "execution_ms": _round_float(execution_ms, 3),
+            "request_measured_ms": _round_float(
+                sum(measured_parts), 3),
+            "accounted_ms": _round_float(accounted_ms, 3),
+            "residual_ms": _round_float(residual_ms, 3),
+            "layout": layout,
+            "player_count": player_count,
+            "top_level_stages": list(self._top_level_stages),
+            "stage_calls": dict(sorted(self._stage_calls.items())),
+            "ocr_calls": ocr_calls,
+            "fallbacks": self._derived_fallback_flags(results),
+        }
+
+    def finalize(self, results, *, screen_type=None, arbitration=None,
+                 layout=None, player_count=None):
         if screen_type:
             self.record["screen_type"] = screen_type
+        if layout or player_count is not None:
+            self.set_layout(layout, player_count)
         if arbitration:
             self.update("arbitration", arbitration)
         self.record["final"] = {
             "results": sanitize_final_results(results),
         }
+        execution_ms = (time.perf_counter() - self._started) * 1000
         self.record["timings_ms"]["total"] = _round_float(
-            (time.perf_counter() - self._started) * 1000, 3)
+            execution_ms, 3)
+        self.record["performance"] = self._performance_summary(
+            results, execution_ms)
         # JSONLへそのまま書けることをここで保証する。
         return json.loads(json.dumps(
             self.record, ensure_ascii=False, default=str))

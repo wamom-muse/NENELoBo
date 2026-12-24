@@ -629,6 +629,135 @@ class TraceAnalyzeTest(unittest.TestCase):
                 trace_analyze.load_manifest(path)
 
 
+
+class PerformanceDiagnosticsTest(unittest.TestCase):
+    def perf_trace(self, sha_char, *, execution, stages, layout="normal",
+                   player_count=1, fallbacks=None):
+        return make_trace(
+            sha_char,
+            timings_ms={"total": execution, **stages},
+            performance={
+                "queue_wait_ms": 10,
+                "image_decode_ms": 5,
+                "execution_ms": execution,
+                "residual_ms": 7,
+                "layout": layout,
+                "player_count": player_count,
+                "stage_calls": {name: 1 for name in stages},
+                "ocr_calls": {
+                    "count": 3,
+                    "by_reader": {
+                        "en": {"count": 2, "total_ms": 30,
+                               "pixels_total": 1000,
+                               "pixels_max": 600, "errors": 0},
+                        "jp_en": {"count": 1, "total_ms": 20,
+                                  "pixels_total": 500,
+                                  "pixels_max": 500, "errors": 0},
+                    },
+                    "by_purpose": {
+                        "counts_fixed": {
+                            "count": 2, "total_ms": 30,
+                            "pixels_total": 1000, "pixels_max": 600,
+                            "errors": 0},
+                    },
+                },
+                "fallbacks": fallbacks or {},
+            })
+
+    def analyze(self, records, manifest_records):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(json.dumps({
+                "dataset_version": "phase0-test",
+                "records": manifest_records,
+            }), encoding="utf-8")
+            manifest = trace_analyze.load_manifest(path)
+        return trace_analyze.analyze_records(records, manifest)
+
+    def test_stage_distribution_contribution_and_groups(self):
+        records = [
+            {"trace": self.perf_trace(
+                "a", execution=100,
+                stages={"counts": 60, "jacket": 10},
+                fallbacks={"title_wide_fallback": {
+                    "executed": True, "adopted": True}}),
+             "label": make_label(), "line": 1},
+            {"trace": self.perf_trace(
+                "b", execution=200,
+                stages={"counts": 120, "jacket": 10},
+                layout="multi", player_count=5),
+             "label": make_label(), "line": 2},
+            {"trace": self.perf_trace(
+                "c", execution=300,
+                stages={"counts": 180},
+                layout="portrait"),
+             "label": make_label(), "line": 3},
+            # 旧トレース: performance 無しでも落ちず absent として数える
+            {"trace": make_trace("d", timings_ms={"total": 50}),
+             "label": make_label(), "line": 4},
+            {"trace": self.perf_trace(
+                "e", execution=999, stages={"counts": 900}),
+             "label": make_label(), "line": 5},
+        ]
+        result = self.analyze(records, [
+            manifest_record("a", "dev"),
+            manifest_record("b", "dev"),
+            manifest_record("c", "validation"),
+            manifest_record("d", "validation"),
+            manifest_record("e", "test"),
+        ])
+        performance = result["performance"]
+        combined = performance["by_scope"]["dev_validation"]
+        self.assertEqual(combined["records"], 4)
+        self.assertEqual(combined["performance_present"], 3)
+        self.assertEqual(combined["performance_absent"], 1)
+        self.assertEqual(combined["execution_ms"]["median"], 150)
+        self.assertEqual(combined["execution_ms"]["p90"], 270)
+        self.assertEqual(combined["execution_ms"]["max"], 300)
+        stages = {stage["stage"]: stage for stage in combined["stages"]}
+        self.assertEqual(stages["counts"]["count"], 3)
+        self.assertEqual(stages["counts"]["absent"], 1)
+        self.assertEqual(stages["counts"]["median"], 120)
+        self.assertEqual(stages["counts"]["firing_rate"], 0.75)
+        self.assertEqual(
+            stages["counts"]["contribution_ms_per_record"], 90)
+        self.assertAlmostEqual(
+            stages["counts"]["share_of_execution"], 360 / 650, places=5)
+        self.assertEqual(combined["stages"][0]["stage"], "counts")
+        self.assertIn("queue_wait", stages)
+        self.assertIn("residual", stages)
+        self.assertEqual(
+            combined["ocr_calls"]["by_purpose"]["counts_fixed"]
+            ["calls_total"], 6)
+        self.assertEqual(
+            combined["fallbacks"]["title_wide_fallback"]["executed"], 1)
+        self.assertEqual(
+            combined["by_layout"]["multi"]["records"], 1)
+        self.assertEqual(
+            combined["by_layout"]["portrait"]["records"], 1)
+        self.assertEqual(
+            combined["by_player_count"]["5"]["records"], 1)
+        # test は詳細に入らず、件数と総時間だけ
+        self.assertEqual(performance["test_records_excluded"], 1)
+        self.assertEqual(performance["test_execution_total_ms"], 999)
+        rendered = trace_analyze.render_text(result)
+        self.assertIn("段階別処理時間", rendered)
+        self.assertIn("counts: fired=3/4", rendered)
+        self.assertNotIn("Song A", rendered)
+        self.assertNotIn("private-user", rendered)
+
+    def test_old_traces_only_do_not_crash(self):
+        records = [
+            {"trace": make_trace("a"), "label": make_label(), "line": 1},
+        ]
+        result = self.analyze(records, [manifest_record("a", "dev")])
+        combined = result["performance"]["by_scope"]["dev_validation"]
+        self.assertEqual(combined["performance_absent"], 1)
+        self.assertEqual(combined["stages"], [])
+        self.assertIsNone(combined["execution_ms"]["median"])
+        rendered = trace_analyze.render_text(result)
+        self.assertIn("段階別処理時間", rendered)
+
 if __name__ == "__main__":
     unittest.main()
 

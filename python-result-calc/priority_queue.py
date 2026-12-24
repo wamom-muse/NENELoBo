@@ -74,6 +74,8 @@ class _Slot:
 
     def __init__(self):
         self.work_units = 1.0
+        # 計測用。実行枠を待った秒数（即時開始なら0）。
+        self.wait_seconds = 0.0
 
     def report_work(self, units):
         try:
@@ -259,6 +261,7 @@ class PriorityGate:
             now = self._clock()
             if (self._running < self._effective_limit_locked(now)
                     and not self._waiting):
+                slot.wait_seconds = 0.0
                 self._start_locked(slot, now)
                 ticket = None
             else:
@@ -293,6 +296,8 @@ class PriorityGate:
                     self._cond.notify_all()
                     raise
                 self._waiting.remove(ticket)
+                slot.wait_seconds = max(
+                    0.0, now - ticket["enqueued_at"])
                 self._start_locked(slot, now)
         try:
             yield slot
