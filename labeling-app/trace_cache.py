@@ -480,6 +480,18 @@ def reconstruct_trace(trace, overrides=None):
     title_trace = trace.get("title") or {}
     ocr_title, ocr_reason = _select_title(
         title_trace.get("candidates"), th)
+    # portrait帯OCRの弱い単独採用（two_char_phrase /
+    # levenshtein_threshold）は本番で不採用になる。帯候補が
+    # title側へ残っているトレースでも同じ結果を再現する。
+    _portrait = (trace.get("title_fallback") or {}).get("portrait") or {}
+    _arbitration = _portrait.get("arbitration") or {}
+    if (_portrait.get("executed")
+            and _arbitration.get("reason") == "portrait_ocr_weak_reason"
+            and ocr_reason in ("two_char_phrase", "levenshtein_threshold")
+            and ocr_title is not None
+            and ocr_title == _arbitration.get("ocr_selected_title")):
+        ocr_title = None
+        ocr_reason = "portrait_ocr_weak_reason"
     if not jacket_title:
         portrait_title = _portrait_agreement_title(trace, overrides)
         if portrait_title:
