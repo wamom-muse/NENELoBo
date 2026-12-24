@@ -15,6 +15,9 @@ import {
   applyDrawResults,
   ensureSealEntry,
   settleEndedGachas,
+  exchangeBirthdaySeals,
+  pickRotationEntry,
+  rotationKeyOf,
   collectionStats,
   formatCardName,
   formatTopRate,
@@ -579,7 +582,9 @@ function formatSettlementLines(events) {
     }
     if (event.fragmentsGained > 0) parts.push(`${fragmentLabel()}+${event.fragmentsGained}`);
     if (parts.length > 0) {
-      lines.push(`🧾 精算「${event.gachaName}」: ${parts.join(' / ')}`);
+      lines.push(event.immediate
+        ? `🎂 「${event.gachaName}」: ${parts.join(' / ')}`
+        : `🧾 精算「${event.gachaName}」: ${parts.join(' / ')}`);
     }
   }
   return lines;
@@ -641,6 +646,11 @@ export async function runLinkedBumpGacha(mainChannel, {
   const settlementLines = formatSettlementLines(
     settleEndedGachas(state, nowMs, catalogUsable ? catalog : null),
   );
+  // バースデーはシール100枚到達時点で即時交換する。抽選前に交換して
+  // おくことで、最新メンバーを取った回からメモリーズへ切り替われる。
+  const birthdayExchangeLines = formatSettlementLines(
+    exchangeBirthdaySeals(state, catalogUsable ? catalog : null),
+  );
 
   const headerLines = [`Bumpガチャ${currentCount}回目`];
   if (isNewYearFile) {
@@ -649,8 +659,9 @@ export async function runLinkedBumpGacha(mainChannel, {
   }
 
   // 選択ガチャの分類行。未所持PU数は抽選前の所持状態で数える。
+  // 同レベルが複数ある場合は前回の次を引くローテーション。
   const ranked = catalogUsable ? rankActiveGachas(catalog, nowMs, state.ownedCardIds) : [];
-  const selected = ranked[0] ?? null;
+  const selected = pickRotationEntry(ranked, state.lastDrawnGachaKey);
   const gacha = selected?.gacha ?? null;
   if (selected) {
     headerLines.push(
@@ -659,7 +670,7 @@ export async function runLinkedBumpGacha(mainChannel, {
       + `・${formatTopRate(gacha)}・${formatEndAtJst(gacha.endAt)}まで）`,
     );
   }
-  headerLines.push(...settlementLines);
+  headerLines.push(...settlementLines, ...birthdayExchangeLines);
 
   const entry = gacha ? ensureSealEntry(state, gacha, catalog) : null;
   const draw = gacha
@@ -671,7 +682,13 @@ export async function runLinkedBumpGacha(mainChannel, {
   if (gacha && draw) {
     entry.bonusPoints = draw.bonusPoints;
     entry.seals += 10;
+    state.lastDrawnGachaKey = rotationKeyOf(selected);
     const { fragmentsGained, crystalsGained } = applyDrawResults(state, draw.results);
+    // 抽選でシール100枚に到達したバースデーはその場で天井交換する
+    // （最新版100連到達→最新メンバー交換→次回メモリーズ、の流れ）。
+    const postDrawExchangeLines = entry.kind === 'birthday'
+      ? formatSettlementLines(exchangeBirthdaySeals(state, catalog))
+      : [];
 
     emojis = draw.results.map((card) => emojiForRarity(card.rarity));
     for (const card of draw.results) {
@@ -686,6 +703,7 @@ export async function runLinkedBumpGacha(mainChannel, {
         ? '🎁 ガチャボーナス100P到達！ピックアップ確定'
         : '🎁 ガチャボーナス50P到達！星4確定');
     }
+    detailLines.push(...postDrawExchangeLines);
     // バースデーは天井100枚で券が使えないため、券表示は出さない。
     detailLines.push(entry.kind === 'birthday'
       ? `🎟 「${gacha.name}」シール ${entry.seals}/${BIRTHDAY_CEILING_SEALS}`
