@@ -763,22 +763,23 @@ export async function runLinkedBumpGacha(mainChannel, {
     `> -# 星3.................${state.star3Total}枚`,
     `> -# 星4.................${state.star4Total}枚（PU ${state.star4PickupTotal}枚）`,
   );
-  summaryLines.push(`> -# バースデー....${state.birthdayTotal}枚`);
+  summaryLines.push(`> -# バースデー...${state.birthdayTotal}枚`);
   if (catalogUsable) {
     const stats = collectionStats(state, catalog, nowMs);
     const fmt = (c) => `${c.owned}/${c.denominator}（${c.rate.toFixed(1)}%）`;
     summaryLines.push(
-      `> -# 収集率 全体......${fmt(stats.total)}`,
-      `> -# 収集率 星4.......${fmt(stats.star4)}`,
-      `> -# 収集率 恒常星4...${fmt(stats.normalStar4)}`,
-      `> -# 収集率 限定星4...${fmt(stats.limitedStar4)}`,
-      `> -# バースデー....${fmt(stats.birthday)}`,
+      `> -# 収集率 全体..............${fmt(stats.total)}`,
+      `> -# 収集率 星4................${fmt(stats.star4)}`,
+      `> -# 収集率 恒常星4........${fmt(stats.normalStar4)}`,
+      `> -# 収集率 限定星4........${fmt(stats.limitedStar4)}`,
+      `> -# 収集率 バースデー...${fmt(stats.birthday)}`,
     );
   }
   summaryLines.push(
-    `> -# ${fragmentLabel()}.....${state.fragments}個`,
-    `> -# ${crystalLabel()}...........${state.crystals}個`,
-    `> -# ガチャシール券...${ticketShortLabel('normal')}${state.tickets.normal}枚・${ticketShortLabel('limited')}${state.tickets.limited}枚`,
+    `> -# ${fragmentLabel()}...${state.fragments}個`,
+    `> -# ${crystalLabel()}...${state.crystals}個`,
+    `> -# ${ticketShortLabel('normal')}...${state.tickets.normal}枚`,
+    `> -# ${ticketShortLabel('limited')}...${state.tickets.limited}枚`,
   );
 
   const restLines = [...detailLines, ...summaryLines];
