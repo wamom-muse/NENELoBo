@@ -631,3 +631,92 @@ class TraceAnalyzeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DifficultyReverseDiagnosisTest(unittest.TestCase):
+    def analyze(self, records, manifest_records):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(json.dumps({"records": manifest_records}),
+                            encoding="utf-8")
+            manifest = trace_analyze.load_manifest(path)
+        return trace_analyze.analyze_records(records, manifest)
+
+    def reverse_trace(self, sha, *, label_candidates=None,
+                      counts=(85, 10, 0, 0, 0), candidates=None):
+        return make_trace(
+            sha,
+            difficulty={
+                "label_candidates": label_candidates or [],
+                "label_difficulty": None,
+                "is_multi": False,
+                "players": [{
+                    "player": 1,
+                    "total_notes": sum(counts),
+                    "reverse_lookup_candidates": [],
+                    "selected": None,
+                    "reason": "total_notes_not_in_chart",
+                }],
+            },
+            players=[{
+                "player": 1,
+                "counts_candidates": candidates or [candidate(counts)],
+                "selected_counts": list(counts),
+            }],
+            final={"results": [{
+                "player": 1,
+                "song_title": "Song A",
+                "song_difficulty": None,
+                "perfect": counts[0],
+                "great": counts[1],
+                "good": counts[2],
+                "bad": counts[3],
+                "miss": counts[4],
+            }]},
+        )
+
+    def test_classifies_label_custom_and_counts_candidate(self):
+        records = [
+            {"trace": self.reverse_trace(
+                "a", label_candidates=[{
+                    "difficulty": "MASTER", "confidence": 0.9}]),
+             "label": make_label(), "line": 1},
+            {"trace": self.reverse_trace(
+                "b", counts=(90, 10, 0, 0, 0)),
+             "label": make_label(players=[{
+                 "difficulty": "MASTER", "perfect": 90, "great": 10,
+                 "good": 0, "bad": 0, "miss": 0}]),
+             "line": 2},
+            {"trace": self.reverse_trace(
+                "c", candidates=[
+                    candidate([85, 10, 0, 0, 0]),
+                    candidate([90, 10, 0, 0, 0]),
+                ]),
+             "label": make_label(), "line": 3},
+            {"trace": self.reverse_trace("d"),
+             "label": make_label(), "line": 4},
+        ]
+        # bは真値合計100がchart MASTER=100と合うため公式譜面になる。
+        # カスタム想定にするためchart側だけ別合計へ差し替える。
+        records[1]["trace"]["master_charts"] = {
+            "Song A": {"MASTER": 110, "EXPERT": 80}}
+        result = self.analyze(records, [
+            manifest_record("a", "dev"),
+            manifest_record("b", "dev"),
+            manifest_record("c", "validation"),
+            manifest_record("d", "test"),
+        ])
+        diagnosis = result["difficulty_reverse_diagnosis"]
+        combined = diagnosis["by_scope"]["dev_validation"]
+        self.assertEqual(combined["total"], 3)
+        self.assertEqual(
+            combined["classification"]["label_candidate_truth_unused"], 1)
+        self.assertEqual(
+            combined["classification"]["custom_chart_likely"], 1)
+        self.assertEqual(
+            combined["classification"]
+            ["counts_candidate_truth_not_selected"], 1)
+        self.assertEqual(diagnosis["test_records_excluded"], 1)
+        rendered = trace_analyze.render_text(result)
+        self.assertIn("難易度逆引き失敗診断", rendered)
+        self.assertNotIn("Song A", rendered)
