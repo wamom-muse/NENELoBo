@@ -114,6 +114,102 @@ class ReconstructTraceTest(unittest.TestCase):
         self.assertEqual(prediction["results"][0]["song_title"], None)
         self.assertEqual(prediction["results"][0]["perfect"], 90)
 
+    def test_portrait_agreement_reproduces_final(self):
+        trace = make_trace(
+            jacket={
+                "selected": "Song A",
+                "reason": "accepted_portrait_ocr_agreement",
+                "candidates": [
+                    {"title": "Song A", "distance": 18,
+                     "margin_to_second": 4},
+                    {"title": "Song B", "distance": 22},
+                ],
+            },
+            title={
+                "ocr_selected": None,
+                "ocr_reason": "levenshtein_over_threshold",
+                "candidates": [
+                    {"title": "Song A", "method": "levenshtein",
+                     "distance": 2},
+                    {"title": "Song B", "method": "levenshtein",
+                     "distance": 6},
+                ],
+            },
+            title_fallback={
+                "executed": True,
+                "selected": "Song A",
+                "portrait": {
+                    "executed": True,
+                    "bands": [{
+                        "variant": "jacket_surround",
+                        "candidates": [
+                            {"title": "Song A", "method": "levenshtein",
+                             "distance": 2},
+                        ],
+                    }],
+                    "arbitration": {
+                        "decision": "accepted",
+                        "reason": "portrait_jacket_ocr_agreement",
+                        "jacket_title": "Song A",
+                        "ocr_agreement": True,
+                    },
+                },
+            },
+            difficulty={
+                "label_candidates": [],
+                "label_difficulty": "MASTER",
+                "is_multi": False,
+                "players": [],
+            },
+            final={"results": [{
+                "player": 1, "song_title": "Song A",
+                "song_difficulty": "MASTER",
+                "perfect": 90, "great": 10, "good": 0,
+                "bad": 0, "miss": 0, "score": 290,
+            }]},
+        )
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertFalse(info["changed"])
+        self.assertEqual(prediction["results"][0]["song_title"], "Song A")
+        self.assertEqual(
+            info["jacket_reason"], "accepted_portrait_ocr_agreement")
+
+    def test_portrait_agreement_without_ocr_evidence_not_reproduced(self):
+        trace = make_trace(
+            jacket={
+                "selected": "Song A",
+                "reason": "accepted_portrait_ocr_agreement",
+                "candidates": [
+                    {"title": "Song A", "distance": 18},
+                    {"title": "Song B", "distance": 22},
+                ],
+            },
+            title={
+                "ocr_selected": None,
+                "ocr_reason": "levenshtein_over_threshold",
+                "candidates": [
+                    {"title": "Song A", "method": "levenshtein",
+                     "distance": 9},
+                ],
+            },
+            title_fallback={
+                "executed": True,
+                "selected": "Song A",
+                "portrait": {
+                    "executed": True,
+                    "bands": [],
+                    "arbitration": {
+                        "decision": "accepted",
+                        "reason": "portrait_jacket_ocr_agreement",
+                        "jacket_title": "Song A",
+                        "ocr_agreement": True,
+                    },
+                },
+            },
+        )
+        prediction, _info = trace_cache.reconstruct_trace(trace)
+        self.assertIsNone(prediction["results"][0]["song_title"])
+
     def test_wide_fallback_effective_candidates_reproduce_final(self):
         trace = make_trace(
             jacket={
