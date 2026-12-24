@@ -13,6 +13,9 @@ import {
   applyDrawResults,
   ensureSealEntry,
   settleEndedGachas,
+  exchangeBirthdaySeals,
+  pickRotationEntry,
+  rotationKeyOf,
   collectionStats,
   duplicateReward,
 } from './bump-gacha.js';
@@ -426,9 +429,10 @@ test('シールエントリ作成でPUスナップショットを保持する', 
   assert.equal(events[0].ticketsGained, 1);
 });
 
-// バースデー検証用フィクスチャ。同じキャラ（10）の歴代2ガチャと、
-// フェス・新規限定を同時開催させる。
-function birthdayCatalog() {
+// バースデー検証用フィクスチャ。同じキャラ（10）の最新版＋メモリーズと、
+// フェス・新規限定を同時開催させる。オプションで2人目のバースデーや
+// 復刻限定2つも同時開催させられる。
+function birthdayCatalog({ secondBirthday = false, revivalPair = false } = {}) {
   const day = 24 * 60 * 60 * 1000;
   const startAt = NOW - day;
   const behaviors = [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }];
@@ -453,6 +457,8 @@ function birthdayCatalog() {
       { id: 33, rarity: 'rarity_birthday', prefix: 'バースデー2026', characterId: 11, supplyType: 'birthday', releaseAt: startAt },
       { id: 34, rarity: 'rarity_4', prefix: 'フェスPU', characterId: 11, supplyType: 'colorful_festival_limited', releaseAt: startAt },
       { id: 35, rarity: 'rarity_4', prefix: '新規限定PU', characterId: 11, supplyType: 'term_limited', releaseAt: startAt },
+      { id: 36, rarity: 'rarity_4', prefix: '復刻限定PU1', characterId: 10, supplyType: 'term_limited', releaseAt: NOW - 365 * day },
+      { id: 37, rarity: 'rarity_4', prefix: '復刻限定PU2', characterId: 11, supplyType: 'term_limited', releaseAt: NOW - 365 * day },
       { id: 4, rarity: 'rarity_3', prefix: '星3', characterId: 10, supplyType: 'normal', releaseAt: NOW - 365 * day },
       { id: 5, rarity: 'rarity_2', prefix: '星2', characterId: 10, supplyType: 'normal', releaseAt: NOW - 365 * day },
     ],
@@ -464,8 +470,18 @@ function birthdayCatalog() {
         details: [{ cardId: 34, weight: 1000 }, { cardId: 5, weight: 1000 }],
         behaviors,
       },
-      birthdayGacha(402, '星乃一歌 HAPPY BIRTHDAYガチャ 2025', 31),
+      birthdayGacha(402, '星乃一歌 HAPPY BIRTHDAYメモリーズガチャ', 31),
       birthdayGacha(403, '星乃一歌 HAPPY BIRTHDAYガチャ 2026', 32),
+      ...(secondBirthday
+        ? [birthdayGacha(405, '天馬咲希 HAPPY BIRTHDAYガチャ 2026', 33)]
+        : []),
+      ...(revivalPair ? [406, 407].map((id, i) => ({
+        id, name: `[復刻]限定ガチャ${i + 1}`, startAt, endAt: NOW + (8 + i) * day,
+        rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_4: 3 },
+        pickupCardIds: [36 + i],
+        details: [{ cardId: 36 + i, weight: 1000 }, { cardId: 5, weight: 1000 }],
+        behaviors,
+      })) : []),
       {
         id: 404, name: '新規限定ガチャ', startAt, endAt: NOW + 9 * day,
         rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_4: 3 },
@@ -474,7 +490,7 @@ function birthdayCatalog() {
         behaviors,
       },
     ],
-    everInGachaCardIds: [4, 5, 31, 32, 33, 34, 35],
+    everInGachaCardIds: [4, 5, 31, 32, 33, 34, 35, 36, 37],
   });
 }
 
@@ -498,7 +514,7 @@ test('バースデー優先順位: フェスの次、新規限定より優先、
   assert.equal(birthday.unownedPickupCount, 0);
 });
 
-test('バースデー: 歴代ガチャ同時開催では最新版だけが候補になりシールは共通', () => {
+test('バースデー: 最新未所持なら最新版、最新所持済みならメモリーズが候補でシールは共通', () => {
   const catalog = birthdayCatalog();
   const ranked = rankActiveGachas(catalog, NOW, []);
   const birthdays = ranked.filter((r) => r.isBirthday);
@@ -571,4 +587,98 @@ test('バースデー抽選: 星4は出ず、ボーナス対象外、behavior判
   assert.equal(isTargetGacha(oddBehavior, catalog), true);
   // ○回限定の除外はバースデーでも維持
   assert.equal(isTargetGacha({ ...gacha, name: '[10回限定]HAPPY BIRTHDAYガチャ' }, catalog), false);
+});
+
+test('バースデーフェーズ: 最新を取ったらメモリーズへ移り、全員所持で降格する', () => {
+  const catalog = birthdayCatalog();
+  // 最新（32）未所持なら最新版（403）
+  let ranked = rankActiveGachas(catalog, NOW, [34]);
+  let birthday = ranked.find((r) => r.isBirthday);
+  assert.equal(birthday.gacha.id, 403);
+  assert.equal(birthday.birthdayPhase, 'latest');
+  assert.equal(birthday.categoryLabel, 'バースデー');
+  // 最新所持済みで歴代（31）未所持ならメモリーズ（402）
+  ranked = rankActiveGachas(catalog, NOW, [34, 32]);
+  birthday = ranked.find((r) => r.isBirthday);
+  assert.equal(birthday.gacha.id, 402);
+  assert.equal(birthday.birthdayPhase, 'memories');
+  assert.equal(birthday.category, 'birthday');
+  assert.equal(birthday.categoryLabel, 'バースデーメモリーズ');
+  assert.equal(ranked[0].gacha.id, 402); // 新規限定より優先
+  // 全員所持ならその他へ降格
+  ranked = rankActiveGachas(catalog, NOW, [34, 32, 31]);
+  birthday = ranked.find((r) => r.isBirthday);
+  assert.equal(birthday.category, 'other');
+  assert.equal(ranked[0].gacha.id, 404);
+});
+
+test('バースデー即時交換: シール100枚到達で最新と交換し、次回メモリーズへ移る', () => {
+  const catalog = birthdayCatalog();
+  const state = createSeasonState();
+  state.ownedCardIds = [34]; // フェスPU所持済み
+  const latest = catalog.gachas.find((g) => g.id === 403);
+  const entry = ensureSealEntry(state, latest, catalog);
+  entry.seals = 100; // 100連到達
+  const events = exchangeBirthdaySeals(state, catalog);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].immediate, true);
+  assert.deepEqual(events[0].exchanged.map((c) => c.cardId), [32]); // 最新メンバー
+  assert.equal(entry.seals, 0);
+  assert.ok(state.ownedCardIds.includes(32));
+  // 二重交換しない
+  assert.deepEqual(exchangeBirthdaySeals(state, catalog), []);
+  // 次回選択はメモリーズ
+  const ranked = rankActiveGachas(catalog, NOW, state.ownedCardIds);
+  assert.equal(ranked[0].gacha.id, 402);
+  // メモリーズで貯めたシールでも歴代と即時交換できる（シール共通）
+  const memories = catalog.gachas.find((g) => g.id === 402);
+  const entry2 = ensureSealEntry(state, memories, catalog);
+  assert.equal(entry2, entry);
+  entry2.seals = 110;
+  const events2 = exchangeBirthdaySeals(state, catalog);
+  assert.deepEqual(events2[0].exchanged.map((c) => c.cardId), [31]);
+  assert.equal(entry2.seals, 10);
+  // 全員所持後は交換せず、精算でカケラ化される
+  entry2.seals = 100;
+  assert.deepEqual(exchangeBirthdaySeals(state, catalog), []);
+  entry2.endAt = NOW - 1;
+  const settled = settleEndedGachas(state, NOW, catalog);
+  assert.equal(settled[0].fragmentsGained, 500);
+  assert.deepEqual(settled[0].exchanged, []);
+});
+
+test('ローテーション: バースデー2キャラは交互に引く', () => {
+  const catalog = birthdayCatalog({ secondBirthday: true });
+  const owned = [34]; // フェスPU所持済みでバースデーが最上位
+  const first = selectActiveGacha(catalog, NOW, owned, null);
+  const ranked = rankActiveGachas(catalog, NOW, owned);
+  const firstEntry = ranked.find((r) => r.gacha.id === first.id);
+  const second = selectActiveGacha(catalog, NOW, owned, rotationKeyOf(firstEntry));
+  assert.notEqual(second.id, first.id);
+  assert.ok([403, 405].includes(first.id));
+  assert.ok([403, 405].includes(second.id));
+  // 次はまた最初に戻る
+  const secondEntry = ranked.find((r) => r.gacha.id === second.id);
+  assert.equal(selectActiveGacha(catalog, NOW, owned, rotationKeyOf(secondEntry)).id, first.id);
+  // 前回が最上位階層に無いキーなら先頭から
+  assert.equal(selectActiveGacha(catalog, NOW, owned, '401').id, first.id);
+});
+
+test('ローテーション: 復刻限定が複数あれば順繰りに引く', () => {
+  const catalog = birthdayCatalog({ revivalPair: true });
+  // フェス・バースデー・新規限定のPUを所持済みにして復刻限定を最上位にする
+  const owned = [34, 31, 32, 35];
+  const ranked = rankActiveGachas(catalog, NOW, owned);
+  assert.equal(ranked[0].category, 'revivalLimited');
+  const first = pickRotationEntry(ranked, null);
+  const second = pickRotationEntry(ranked, rotationKeyOf(first));
+  const third = pickRotationEntry(ranked, rotationKeyOf(second));
+  assert.deepEqual([first.gacha.id, second.gacha.id, third.gacha.id], [406, 407, 406]);
+});
+
+test('状態: lastDrawnGachaKey を保存・復元できる（旧状態でも壊れない）', () => {
+  const state = normalizeSeasonState({ version: 2, lastDrawnGachaKey: 'birthday:10' });
+  assert.equal(state.lastDrawnGachaKey, 'birthday:10');
+  assert.equal(normalizeSeasonState({ version: 2 }).lastDrawnGachaKey, null);
+  assert.equal(normalizeSeasonState(null).lastDrawnGachaKey, null);
 });
