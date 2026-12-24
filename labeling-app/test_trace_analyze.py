@@ -548,6 +548,79 @@ class TraceAnalyzeTest(unittest.TestCase):
         self.assertNotIn("123456789", encoded)
 
 
+
+    def test_primary_arbitration_diagnostics_and_holdout(self):
+        def trace_with_primary(sha, pred_title, primary, jacket_title,
+                               ocr_title, ocr_reason):
+            trace = make_trace(
+                sha,
+                jacket={"selected": jacket_title, "reason": "accepted",
+                        "candidates": []},
+                title={"ocr_selected": ocr_title,
+                       "ocr_reason": ocr_reason, "candidates": []},
+                arbitration={
+                    "jacket_title": jacket_title,
+                    "ocr_title": ocr_title,
+                    "ocr_reason": ocr_reason,
+                    "title_fallback_executed": False,
+                    "primary_arbitration": primary,
+                },
+            )
+            trace["final"]["results"][0]["song_title"] = pred_title
+            return trace
+
+        records = [
+            {"trace": trace_with_primary(
+                "a", "Song B",
+                {"conflict": True, "reason": "jacket_very_strong",
+                 "decision": "accepted", "source": "jacket",
+                 "jacket_distance": 4, "jacket_margin": 14,
+                 "jacket_rank": 1},
+                "Song B", "Song A", "levenshtein_close"),
+             "label": make_label(), "line": 1},
+            {"trace": trace_with_primary(
+                "b", None,
+                {"conflict": False, "reason": "single_source",
+                 "decision": "accepted", "source": "ocr",
+                 "jacket_distance": None, "jacket_margin": None,
+                 "jacket_rank": None},
+                None, "Song A", "levenshtein_close"),
+             "label": make_label(), "line": 2},
+            {"trace": trace_with_primary(
+                "c", "Song B",
+                {"conflict": True, "reason": "ocr_strong_jacket_weak",
+                 "decision": "accepted", "source": "ocr",
+                 "jacket_distance": 14, "jacket_margin": 7,
+                 "jacket_rank": 1},
+                "Song B", "Song A", "levenshtein_close"),
+             "label": make_label(), "line": 3},
+        ]
+        result = self.analyze(records, [
+            manifest_record("a", "dev"),
+            manifest_record("b", "validation"),
+            manifest_record("c", "test"),
+        ])
+        diag = result["layout_diagnostics"]["by_scope"][
+            "dev_validation"]["primary_arbitration"]["by_title_status"]
+        self.assertEqual(diag["wrong"]["firing"],
+                         {"fired_conflict": 1})
+        self.assertEqual(diag["wrong"]["reason"],
+                         {"jacket_very_strong": 1})
+        self.assertEqual(diag["wrong"]["jacket_strength"],
+                         {"strong": 1})
+        self.assertEqual(diag["wrong"]["ocr_strength"], {"strong": 1})
+        self.assertEqual(diag["wrong"]["jacket_selected_status"],
+                         {"wrong": 1})
+        self.assertEqual(diag["wrong"]["ocr_selected_status"],
+                         {"match": 1})
+        self.assertEqual(diag["null"]["firing"], {"ocr_only": 1})
+        rendered = trace_analyze.render_text(result)
+        encoded = json.dumps(result, ensure_ascii=False)
+        self.assertIn("通常neither仲裁診断", rendered)
+        self.assertIn("firing=fired_conflict=1", rendered)
+        self.assertNotIn("Song A", rendered)
+        self.assertNotIn("Song B", encoded)
+
     def test_bad_manifest_is_explicit_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
