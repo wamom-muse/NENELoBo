@@ -86,10 +86,12 @@ test('カタログ正規化と鮮度判定', () => {
   assert.equal(normalizeCatalog({ cards: [] }), null);
 });
 
-test('開催中ガチャ選択: 新規限定は新規恒常より優先し、バースデーは除外', () => {
+test('開催中ガチャ選択: バースデーは新規限定より優先する', () => {
   const catalog = fixtureCatalog();
   const gacha = selectActiveGacha(catalog, NOW);
-  assert.equal(gacha.id, 101);
+  assert.equal(gacha.id, 102);
+  // バースデーカードを所持済みなら新規限定が選ばれる
+  assert.equal(selectActiveGacha(catalog, NOW, [7]).id, 101);
 });
 
 // 同時開催の優先順位検証用フィクスチャ。
@@ -422,4 +424,151 @@ test('シールエントリ作成でPUスナップショットを保持する', 
   entry.endAt = NOW - 1;
   const events = settleEndedGachas(state, NOW, null);
   assert.equal(events[0].ticketsGained, 1);
+});
+
+// バースデー検証用フィクスチャ。同じキャラ（10）の歴代2ガチャと、
+// フェス・新規限定を同時開催させる。
+function birthdayCatalog() {
+  const day = 24 * 60 * 60 * 1000;
+  const startAt = NOW - day;
+  const behaviors = [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }];
+  const birthdayGacha = (id, name, pickupId) => ({
+    id, name, startAt, endAt: NOW + 6 * day,
+    rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_birthday: 3 },
+    pickupCardIds: [pickupId],
+    details: [
+      { cardId: pickupId, weight: 1000 },
+      { cardId: 4, weight: 1000 },
+      { cardId: 5, weight: 1000 },
+    ],
+    behaviors,
+  });
+  return normalizeCatalog({
+    version: 1,
+    generatedAt: NOW,
+    characters: { 10: '星乃一歌', 11: '天馬咲希' },
+    cards: [
+      { id: 31, rarity: 'rarity_birthday', prefix: 'バースデー2025', characterId: 10, supplyType: 'birthday', releaseAt: NOW - 365 * day },
+      { id: 32, rarity: 'rarity_birthday', prefix: 'バースデー2026', characterId: 10, supplyType: 'birthday', releaseAt: startAt },
+      { id: 33, rarity: 'rarity_birthday', prefix: 'バースデー2026', characterId: 11, supplyType: 'birthday', releaseAt: startAt },
+      { id: 34, rarity: 'rarity_4', prefix: 'フェスPU', characterId: 11, supplyType: 'colorful_festival_limited', releaseAt: startAt },
+      { id: 35, rarity: 'rarity_4', prefix: '新規限定PU', characterId: 11, supplyType: 'term_limited', releaseAt: startAt },
+      { id: 4, rarity: 'rarity_3', prefix: '星3', characterId: 10, supplyType: 'normal', releaseAt: NOW - 365 * day },
+      { id: 5, rarity: 'rarity_2', prefix: '星2', characterId: 10, supplyType: 'normal', releaseAt: NOW - 365 * day },
+    ],
+    gachas: [
+      {
+        id: 401, name: 'カラフルフェスティバルガチャ', startAt, endAt: NOW + 4 * day,
+        rates: { rarity_2: 85.5, rarity_3: 8.5, rarity_4: 6 },
+        pickupCardIds: [34],
+        details: [{ cardId: 34, weight: 1000 }, { cardId: 5, weight: 1000 }],
+        behaviors,
+      },
+      birthdayGacha(402, '星乃一歌 HAPPY BIRTHDAYガチャ 2025', 31),
+      birthdayGacha(403, '星乃一歌 HAPPY BIRTHDAYガチャ 2026', 32),
+      {
+        id: 404, name: '新規限定ガチャ', startAt, endAt: NOW + 9 * day,
+        rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_4: 3 },
+        pickupCardIds: [35],
+        details: [{ cardId: 35, weight: 1000 }, { cardId: 5, weight: 1000 }],
+        behaviors,
+      },
+    ],
+    everInGachaCardIds: [4, 5, 31, 32, 33, 34, 35],
+  });
+}
+
+test('バースデー優先順位: フェスの次、新規限定より優先、全所持ならその他へ降格', () => {
+  const catalog = birthdayCatalog();
+  // フェスと同時開催ならフェス
+  assert.equal(selectActiveGacha(catalog, NOW, []).id, 401);
+  // フェスPU所持済みならバースデー（新規限定より優先）
+  const ranked = rankActiveGachas(catalog, NOW, [34]);
+  assert.equal(ranked[0].gacha.id, 403);
+  assert.equal(ranked[0].category, 'birthday');
+  assert.equal(ranked[0].categoryLabel, 'バースデー');
+  // 未所持数は歴代カード全部で数える
+  assert.equal(ranked[0].unownedPickupCount, 2);
+  assert.equal(ranked[0].pickupCount, 2);
+  // バースデーカード全所持ならその他へ降格し、新規限定が選ばれる
+  const rankedOwned = rankActiveGachas(catalog, NOW, [34, 31, 32]);
+  assert.equal(rankedOwned[0].gacha.id, 404);
+  const birthday = rankedOwned.find((r) => r.isBirthday);
+  assert.equal(birthday.category, 'other');
+  assert.equal(birthday.unownedPickupCount, 0);
+});
+
+test('バースデー: 歴代ガチャ同時開催では最新版だけが候補になりシールは共通', () => {
+  const catalog = birthdayCatalog();
+  const ranked = rankActiveGachas(catalog, NOW, []);
+  const birthdays = ranked.filter((r) => r.isBirthday);
+  assert.equal(birthdays.length, 1);
+  assert.equal(birthdays[0].gacha.id, 403); // 最新版
+
+  const state = createSeasonState();
+  const oldGacha = catalog.gachas.find((g) => g.id === 402);
+  const newGacha = catalog.gachas.find((g) => g.id === 403);
+  const entryOld = ensureSealEntry(state, oldGacha, catalog);
+  entryOld.seals += 10;
+  const entryNew = ensureSealEntry(state, newGacha, catalog);
+  // 同じキャラ単位エントリを共有する
+  assert.equal(entryNew, entryOld);
+  assert.equal(entryNew.seals, 10);
+  assert.equal(entryNew.kind, 'birthday');
+  assert.deepEqual(Object.keys(state.gachaSeals), ['birthday:10']);
+  // 交換対象は歴代全部（最新優先）
+  assert.deepEqual(entryNew.pickupCards.map((c) => c.cardId), [32, 31]);
+});
+
+test('バースデー精算: シール100枚ごとに交換、券は消費せず余りはカケラ化', () => {
+  const catalog = birthdayCatalog();
+  const state = createSeasonState();
+  state.tickets = { normal: 10, limited: 10 };
+  const gacha = catalog.gachas.find((g) => g.id === 403);
+  const entry = ensureSealEntry(state, gacha, catalog);
+  entry.seals = 250;
+  entry.endAt = NOW - 1;
+  const events = settleEndedGachas(state, NOW, catalog);
+  assert.equal(events.length, 1);
+  // 250枚 → 歴代2枚と交換（最新優先）、残り50枚→カケラ250
+  assert.deepEqual(events[0].exchanged.map((c) => c.cardId), [32, 31]);
+  assert.equal(events[0].ticketsGained, 0);
+  assert.deepEqual(events[0].ticketsUsed, { normal: 0, limited: 0 });
+  assert.equal(events[0].fragmentsGained, 250);
+  assert.deepEqual(state.tickets, { normal: 10, limited: 10 }); // 券は減らない・増えない
+  assert.ok(state.ownedCardIds.includes(31));
+  assert.ok(state.ownedCardIds.includes(32));
+  assert.deepEqual(state.gachaSeals, {});
+});
+
+test('バースデー精算: 一部所持なら未所持分だけ交換する', () => {
+  const catalog = birthdayCatalog();
+  const state = createSeasonState();
+  state.ownedCardIds = [32];
+  const gacha = catalog.gachas.find((g) => g.id === 403);
+  const entry = ensureSealEntry(state, gacha, catalog);
+  entry.seals = 120;
+  entry.endAt = NOW - 1;
+  const events = settleEndedGachas(state, NOW, catalog);
+  assert.deepEqual(events[0].exchanged.map((c) => c.cardId), [31]);
+  assert.equal(events[0].fragmentsGained, 100); // 残り20枚×5
+});
+
+test('バースデー抽選: 星4は出ず、ボーナス対象外、behavior判定で弾かれない', () => {
+  const catalog = birthdayCatalog();
+  const gacha = catalog.gachas.find((g) => g.id === 403);
+  const draw = drawTen({ catalog, gacha, bonusPoints: 95, random: sequenceRandom([0]) });
+  assert.equal(draw.results.length, 10);
+  assert.ok(draw.results.every((c) => c.rarity !== 'rarity_4'));
+  assert.equal(draw.bonusEligible, false);
+  assert.deepEqual(draw.bonusEvents, []);
+  assert.equal(classifyGacha(gacha, catalog).ticketType, 'birthday');
+  // behavior が想定と違っても対象から外れない（実データ未検証への防御）
+  const oddBehavior = {
+    ...gacha,
+    behaviors: [{ type: 'unknown', costResourceType: 'paid_jewel', costResourceQuantity: 3000 }],
+  };
+  assert.equal(isTargetGacha(oddBehavior, catalog), true);
+  // ○回限定の除外はバースデーでも維持
+  assert.equal(isTargetGacha({ ...gacha, name: '[10回限定]HAPPY BIRTHDAYガチャ' }, catalog), false);
 });
