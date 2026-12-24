@@ -162,13 +162,81 @@ export function isTargetGacha(gacha, catalog) {
   return true;
 }
 
-// 開催中の対象ガチャを1つ選ぶ。複数なら終了が早い方を優先。
-export function selectActiveGacha(catalog, nowMs) {
-  if (!catalog) return null;
-  const active = catalog.gachas
+// 新規カードはガチャ開始とほぼ同時に実装される（releaseAt ≒ startAt）。
+// 復刻ガチャのPUは数か月前に実装済みなので、開始3日前以降に実装された
+// PUが1枚でもあれば「新規」とみなす。マスターデータの事前登録で
+// releaseAt が開始より少し前にずれる場合を吸収するための幅。
+const NEW_CARD_RELEASE_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+
+function isNewGacha(gacha, pickupCards) {
+  const releaseAts = pickupCards
+    .map((c) => c.releaseAt)
+    .filter((v) => typeof v === 'number' && Number.isFinite(v));
+  if (releaseAts.length === 0) {
+    // releaseAt が取れないカタログでは名前の「復刻」表記で補助判定する。
+    return !/復刻/.test(gacha.name);
+  }
+  return releaseAts.some((v) => v >= gacha.startAt - NEW_CARD_RELEASE_WINDOW_MS);
+}
+
+// 開催中ガチャの優先順位（オーナー決定 2026-12-24）。
+// フェスは限定より希少で期間も短いため最優先。恒常の新規カードは
+// 後からでもプールに残るので、期間を逃すと取れない限定系より後。
+// 未所持PUが無いガチャは順位1〜4に入らず「その他」扱い。
+const GACHA_PRIORITY = {
+  fes: { priority: 1, label: 'フェス限定' },
+  newLimited: { priority: 2, label: '新規限定' },
+  revivalLimited: { priority: 3, label: '復刻限定' },
+  newNormal: { priority: 4, label: '新規恒常' },
+  other: { priority: 5, label: 'その他' },
+};
+
+function categorizeGacha(gacha, catalog, ownedSet) {
+  const pickupCards = gacha.pickupCardIds
+    .map((id) => catalog.cardsById.get(id))
+    .filter(Boolean);
+  const unownedPickupCount = pickupCards.filter((c) => !ownedSet.has(c.id)).length;
+  const isFes = (gacha.rates.rarity_4 ?? 0) > 3.5;
+  const isLimited = pickupCards.some((c) => c.supplyType !== 'normal');
+  const isNew = isNewGacha(gacha, pickupCards);
+
+  let category = 'other';
+  if (unownedPickupCount > 0) {
+    if (isFes) category = 'fes';
+    else if (isLimited && isNew) category = 'newLimited';
+    else if (isLimited) category = 'revivalLimited';
+    else if (isNew) category = 'newNormal';
+  }
+  const { priority, label } = GACHA_PRIORITY[category];
+  return {
+    gacha,
+    category,
+    categoryLabel: label,
+    priority,
+    unownedPickupCount,
+    pickupCount: pickupCards.length,
+    isFes,
+    isLimited,
+    isNew,
+  };
+}
+
+// 開催中の対象ガチャを優先順位順に並べる。同順位内は終了が早い順。
+// ownedCardIds は所持カードIDの配列または Set（未指定なら未所持扱い）。
+export function rankActiveGachas(catalog, nowMs, ownedCardIds = []) {
+  if (!catalog) return [];
+  const ownedSet = ownedCardIds instanceof Set ? ownedCardIds : new Set(ownedCardIds);
+  return catalog.gachas
     .filter((g) => g.startAt <= nowMs && nowMs < g.endAt && isTargetGacha(g, catalog))
-    .sort((a, b) => a.endAt - b.endAt || b.startAt - a.startAt);
-  return active[0] ?? null;
+    .map((g) => categorizeGacha(g, catalog, ownedSet))
+    .sort((a, b) => a.priority - b.priority
+      || a.gacha.endAt - b.gacha.endAt
+      || b.gacha.startAt - a.gacha.startAt);
+}
+
+// 開催中の対象ガチャを1つ選ぶ。複数開催時は rankActiveGachas の順位で決める。
+export function selectActiveGacha(catalog, nowMs, ownedCardIds = []) {
+  return rankActiveGachas(catalog, nowMs, ownedCardIds)[0]?.gacha ?? null;
 }
 
 // ガチャの種別判定。
