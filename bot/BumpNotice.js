@@ -596,7 +596,8 @@ function formatSettlementLines(events) {
 async function sendWithReveal(mainChannel, { headerLines, emojis, restLines, revealIntervalMs, sleep }) {
   const maskedRows = (revealedCount) => {
     const cells = emojis.map((emoji, i) => (i < revealedCount ? emoji : '？'));
-    return [cells.slice(0, 5).join(' '), cells.slice(5).join(' ')];
+    // カード絵文字の行は見出し記法で大きく表示する。
+    return [`# ${cells.slice(0, 5).join(' ')}`, `# ${cells.slice(5).join(' ')}`];
   };
   const finalContent = [
     ...headerLines,
@@ -785,7 +786,7 @@ export async function runLinkedBumpGacha(mainChannel, {
   }
   // フォールバックは開示演出なしで1投稿にまとめる。
   if (mainChannel) {
-    const rows = [emojis.slice(0, 5).join(' '), emojis.slice(5).join(' ')];
+    const rows = [`# ${emojis.slice(0, 5).join(' ')}`, `# ${emojis.slice(5).join(' ')}`];
     return mainChannel.send([...headerLines, ...rows, ...restLines].join('\n'));
   }
   return null;
