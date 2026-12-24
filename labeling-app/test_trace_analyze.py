@@ -746,6 +746,80 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertNotIn("Song A", rendered)
         self.assertNotIn("private-user", rendered)
 
+    def test_label_retry_rescue_rate(self):
+        retry = "label_detection_preprocess_retry"
+        full = self.perf_trace(
+            "a", execution=11000, stages={retry: 10000})
+        full["final"]["results"][0]["song_title"] = "Song A"
+        full["final"]["results"][0]["song_difficulty"] = "MASTER"
+        partial = self.perf_trace(
+            "b", execution=21000, stages={retry: 20000})
+        unrescued = self.perf_trace(
+            "c", execution=31000, stages={retry: 30000},
+            layout="no_result", player_count=0)
+        unrescued["final"]["results"] = []
+        test_fired = self.perf_trace(
+            "e", execution=41000, stages={retry: 40000},
+            layout="no_result", player_count=0)
+        test_fired["final"]["results"] = []
+        records = [
+            {"trace": full, "label": make_label(), "line": 1},
+            {"trace": partial, "label": make_label(), "line": 2},
+            {"trace": unrescued, "label": make_label(), "line": 3},
+            # 旧トレースは absent として数え、発火には入れない
+            {"trace": make_trace("d", timings_ms={"total": 50}),
+             "label": make_label(), "line": 4},
+            {"trace": self.perf_trace(
+                "f", execution=100, stages={"counts": 60}),
+             "label": make_label(), "line": 5},
+            # test は holdout なので救済率集計に入れない
+            {"trace": test_fired, "label": make_label(), "line": 6},
+        ]
+        result = self.analyze(records, [
+            manifest_record("a", "dev"),
+            manifest_record("b", "dev"),
+            manifest_record("c", "validation"),
+            manifest_record("d", "validation"),
+            manifest_record("f", "dev"),
+            manifest_record("e", "test"),
+        ])
+        rescue = result["performance"]["label_retry_rescue"]
+        combined = rescue["by_scope"]["dev_validation"]
+        self.assertEqual(combined["records"], 5)
+        self.assertEqual(combined["performance_absent"], 1)
+        self.assertEqual(combined["fired"], 3)
+        self.assertEqual(combined["rescued"], 2)
+        self.assertAlmostEqual(combined["rescue_rate"], 2 / 3, places=5)
+        self.assertAlmostEqual(
+            combined["full_match_rate_of_fired"], 1 / 3, places=5)
+        outcomes = combined["outcomes"]
+        self.assertEqual(outcomes["rescued_full_match"]["count"], 1)
+        self.assertEqual(outcomes["rescued_partial_match"]["count"], 1)
+        self.assertEqual(outcomes["unrescued_no_result"]["count"], 1)
+        self.assertEqual(
+            outcomes["unrescued_no_result"]["retry_ms"]["total"], 30000)
+        self.assertEqual(combined["counts_complete"]["count"], 2)
+        self.assertEqual(combined["counts_complete"]["share_of_rescued"], 1)
+        self.assertEqual(combined["retry_ms"]["median"], 20000)
+        self.assertEqual(combined["retry_ms"]["p90"], 28000)
+        self.assertEqual(combined["retry_ms"]["max"], 30000)
+        self.assertEqual(combined["unrescued_retry_time_share"], 0.5)
+        self.assertEqual(
+            rescue["by_scope"]["dev"]["rescue_rate"], 1)
+        self.assertEqual(
+            rescue["by_scope"]["validation"]["rescue_rate"], 0)
+        self.assertEqual(
+            combined["by_layout"]["normal"]["fired"], 2)
+        self.assertEqual(
+            combined["by_layout"]["no_result"]["rescued"], 0)
+        self.assertIn("rescued / fired",
+                      rescue["definition"]["rescue_rate"])
+        rendered = trace_analyze.render_text(result)
+        self.assertIn("ラベル検出前処理再試行の救済率", rendered)
+        self.assertIn("rescue_rate=66.7%", rendered)
+        self.assertNotIn("Song A", rendered)
+        self.assertNotIn("Song A", json.dumps(result, ensure_ascii=False))
+
     def test_old_traces_only_do_not_crash(self):
         records = [
             {"trace": make_trace("a"), "label": make_label(), "line": 1},
@@ -755,6 +829,11 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertEqual(combined["performance_absent"], 1)
         self.assertEqual(combined["stages"], [])
         self.assertIsNone(combined["execution_ms"]["median"])
+        rescue = result["performance"]["label_retry_rescue"][
+            "by_scope"]["dev_validation"]
+        self.assertEqual(rescue["fired"], 0)
+        self.assertEqual(rescue["performance_absent"], 1)
+        self.assertIsNone(rescue["rescue_rate"])
         rendered = trace_analyze.render_text(result)
         self.assertIn("段階別処理時間", rendered)
 
