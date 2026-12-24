@@ -447,6 +447,107 @@ class TraceAnalyzeTest(unittest.TestCase):
         self.assertIn("layout_diagnostics", result)
 
 
+
+    def test_portrait_fallback_route_diagnostics_and_holdout(self):
+        def portrait_trace(sha, pred_title, fallback):
+            trace = make_trace(
+                sha,
+                image={"width": 1080, "height": 1920,
+                       "aspect_ratio": 1080 / 1920},
+                screen_type="single",
+            )
+            trace["final"]["results"][0]["song_title"] = pred_title
+            if fallback is not None:
+                trace["title_fallback"] = fallback
+            return trace
+
+        def fallback(source, agreement, distance, margin, rank):
+            return {
+                "executed": True,
+                "title_source": source,
+                "selected": "Private Song Title",
+                "arbitration": {"reason": "wide_fallback_jacket_single"},
+                "portrait": {
+                    "executed": True,
+                    "reason": "portrait_title_null",
+                    "bands": [{
+                        "variant": "jacket_right",
+                        "reason": "levenshtein_threshold",
+                        "selected": "Private Song Title",
+                        "candidates": [{"title": "Private Song Title"}],
+                    }],
+                    "arbitration": {
+                        "decision": "accepted",
+                        "reason": "portrait_jacket_ocr_agreement",
+                        "jacket_title": "Private Song Title",
+                        "jacket_distance": distance,
+                        "jacket_margin": margin,
+                        "jacket_rank": rank,
+                        "agreement_source": agreement,
+                    },
+                },
+            }
+
+        records = [
+            {"trace": portrait_trace(
+                "a", "Song A",
+                fallback("ocr_portrait", "portrait_ocr_selected",
+                         18, 4, 2)),
+             "label": make_label(), "line": 1},
+            {"trace": portrait_trace(
+                "b", "Song B",
+                fallback("jacket_portrait_ocr_agreement", "phrase",
+                         19, 3, 1)),
+             "label": make_label(), "line": 2},
+            {"trace": portrait_trace(
+                "c", "Song B",
+                fallback("jacket_wide", None, None, None, None)),
+             "label": make_label(), "line": 3},
+            {"trace": portrait_trace("d", None, None),
+             "label": make_label(), "line": 4},
+            {"trace": portrait_trace(
+                "e", "Song B",
+                fallback("jacket_portrait_ocr_agreement",
+                         "levenshtein", 20, 3, 3)),
+             "label": make_label(), "line": 5},
+        ]
+        result = self.analyze(records, [
+            manifest_record("a", "dev", aspect_bucket="portrait"),
+            manifest_record("b", "dev", aspect_bucket="portrait"),
+            manifest_record("c", "validation",
+                            aspect_bucket="portrait"),
+            manifest_record("d", "validation",
+                            aspect_bucket="portrait"),
+            manifest_record("e", "test", aspect_bucket="portrait"),
+        ])
+        layout = result["layout_diagnostics"]
+        self.assertEqual(layout["test_records_excluded"], 1)
+        diag = layout["by_scope"]["dev_validation"][
+            "portrait_fallback"]["by_title_status"]
+        self.assertEqual(diag["match"]["route"], {"ocr_standalone": 1})
+        self.assertEqual(
+            diag["wrong"]["route"],
+            {"jacket_ocr_joint": 1, "wide_fallback_jacket": 1})
+        self.assertEqual(diag["wrong"]["agreement_source"],
+                         {"absent": 1, "phrase": 1})
+        self.assertEqual(diag["wrong"]["jacket_distance_band"],
+                         {"18-20": 1, "absent": 1})
+        self.assertEqual(diag["wrong"]["jacket_margin_band"],
+                         {"3-5": 1, "absent": 1})
+        self.assertEqual(diag["wrong"]["jacket_rank_band"],
+                         {"1": 1, "absent": 1})
+        self.assertEqual(diag["null"]["executed"], {"absent": 1})
+        self.assertEqual(diag["null"]["route"], {"absent": 1})
+        rendered = trace_analyze.render_text(result)
+        encoded = json.dumps(result, ensure_ascii=False)
+        self.assertIn("portrait追加フォールバック経路診断", rendered)
+        self.assertIn("route=jacket_ocr_joint=1", rendered)
+        self.assertNotIn("Private Song Title", rendered)
+        self.assertNotIn("Private Song Title", encoded)
+        self.assertNotIn("private-file-name", rendered)
+        self.assertNotIn("123456789", encoded)
+
+
     def test_bad_manifest_is_explicit_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
