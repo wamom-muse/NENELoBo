@@ -522,7 +522,8 @@ function emojiForRarity(rarity) {
     case 'rarity_1': return process.env.EMOJI_STAR1 || '☆';
     case 'rarity_2': return process.env.EMOJI_STAR2 || '★2';
     case 'rarity_3': return process.env.EMOJI_STAR3 || '★3';
-    case 'rarity_birthday': return process.env.EMOJI_BIRTHDAY || '🎂';
+    // バースデーは星4絵文字が登録されていればそちらで出す。
+    case 'rarity_birthday': return process.env.EMOJI_STAR4 || process.env.EMOJI_BIRTHDAY || '🎂';
     default: return process.env.EMOJI_STAR4 || '★4';
   }
 }
@@ -595,7 +596,8 @@ function formatSettlementLines(events) {
 // 編集に失敗しても最終形が必ず届くよう、失敗時は最終内容を送り直す。
 async function sendWithReveal(mainChannel, { headerLines, emojis, restLines, revealIntervalMs, sleep }) {
   const maskedRows = (revealedCount) => {
-    const cells = emojis.map((emoji, i) => (i < revealedCount ? emoji : '？'));
+    const masked = process.env.EMOJI_MASKED || '❓';
+    const cells = emojis.map((emoji, i) => (i < revealedCount ? emoji : masked));
     // カード絵文字の行は見出し記法で大きく表示する。
     return [`# ${cells.slice(0, 5).join(' ')}`, `# ${cells.slice(5).join(' ')}`];
   };
@@ -761,6 +763,9 @@ export async function runLinkedBumpGacha(mainChannel, {
     `> -# 星3..............${state.star3Total}枚`,
     `> -# 星4..............${state.star4Total}枚（PU ${state.star4PickupTotal}枚）`,
   );
+  if (state.birthdayTotal > 0) {
+    summaryLines.push(`> -# バースデー.......${state.birthdayTotal}枚`);
+  }
   if (catalogUsable) {
     const stats = collectionStats(state, catalog, nowMs);
     const fmt = (c) => `${c.owned}/${c.denominator}（${c.rate.toFixed(1)}%）`;

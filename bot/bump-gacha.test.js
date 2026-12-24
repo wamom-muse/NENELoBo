@@ -555,6 +555,9 @@ test('バースデー精算: シール100枚ごとに交換、券は消費せず
   assert.ok(state.ownedCardIds.includes(31));
   assert.ok(state.ownedCardIds.includes(32));
   assert.deepEqual(state.gachaSeals, {});
+  // 累計はバースデー枠で数え、星4累計には混ぜない
+  assert.equal(state.birthdayTotal, 2);
+  assert.equal(state.star4Total, 0);
 });
 
 test('バースデー精算: 一部所持なら未所持分だけ交換する', () => {

@@ -532,6 +532,7 @@ export function createSeasonState() {
     star4Total: 0,
     star4ConstantTotal: 0,
     star4PickupTotal: 0,
+    birthdayTotal: 0,
     ownedCardIds: [],
     fragments: 0,
     crystals: 0,
@@ -554,7 +555,7 @@ export function normalizeSeasonState(raw) {
   if (!raw || typeof raw !== 'object') return state;
   for (const key of [
     'count', 'star1Total', 'star2Total', 'star3Total',
-    'star4Total', 'star4ConstantTotal', 'star4PickupTotal',
+    'star4Total', 'star4ConstantTotal', 'star4PickupTotal', 'birthdayTotal',
     'fragments', 'crystals',
   ]) {
     const n = asNumber(raw[key]);
@@ -609,8 +610,11 @@ function addToTotals(state, card) {
       if (card.isPickup) state.star4PickupTotal++;
       else state.star4ConstantTotal++;
       break;
+    case 'rarity_birthday':
+      state.birthdayTotal++;
+      break;
     default:
-      // バースデー等は星4枠として数える。
+      // 未知のレアリティは星4枠として数える。
       state.star4Total++;
       if (card.isPickup) state.star4PickupTotal++;
       else state.star4ConstantTotal++;
@@ -701,8 +705,7 @@ function exchangeBirthdayEntry(state, entry, owned, catalog) {
       isPickup: true,
       isNew: true,
     });
-    state.star4Total++;
-    state.star4PickupTotal++;
+    state.birthdayTotal++;
   }
   if (exchanged.length > 0) {
     state.ownedCardIds = [...owned];
