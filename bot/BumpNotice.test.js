@@ -350,6 +350,8 @@ test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通�
   assert.match(final, /> -# 星2\.+\d+枚/);
   assert.doesNotMatch(final, /星1\./);
   assert.doesNotMatch(final, /？/); // 最終形に伏せ字は残らない
+  // カード絵文字の2行は見出し記法で大きく表示する
+  assert.equal(final.match(/^# /gm).length, 2);
 
   const saved = JSON.parse(fs.readFileSync(gachaStateFile, 'utf-8'));
   assert.equal(saved.count, 31);
