@@ -210,6 +210,47 @@ class ReconstructTraceTest(unittest.TestCase):
         prediction, _info = trace_cache.reconstruct_trace(trace)
         self.assertIsNone(prediction["results"][0]["song_title"])
 
+    def test_portrait_weak_ocr_reason_reproduces_null(self):
+        trace = make_trace(
+            title={
+                "ocr_selected": "Song A",
+                "ocr_reason": "levenshtein_threshold",
+                "candidates": [
+                    {"title": "Song A", "method": "levenshtein",
+                     "distance": 2},
+                    {"title": "Song B", "method": "levenshtein",
+                     "distance": 6},
+                ],
+            },
+            title_fallback={
+                "executed": True,
+                "selected": None,
+                "portrait": {
+                    "executed": True,
+                    "bands": [{
+                        "variant": "right_band",
+                        "selected": "Song A",
+                        "reason": "levenshtein_threshold",
+                        "candidates": [
+                            {"title": "Song A", "method": "levenshtein",
+                             "distance": 2},
+                        ],
+                    }],
+                    "arbitration": {
+                        "decision": "withheld",
+                        "reason": "portrait_ocr_weak_reason",
+                        "ocr_agreement": False,
+                        "ocr_selected_title": "Song A",
+                        "ocr_reason": "levenshtein_threshold",
+                    },
+                },
+            },
+        )
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertFalse(info["changed"])
+        self.assertIsNone(prediction["results"][0]["song_title"])
+        self.assertEqual(info["ocr_reason"], "portrait_ocr_weak_reason")
+
     def test_wide_fallback_effective_candidates_reproduce_final(self):
         trace = make_trace(
             jacket={
