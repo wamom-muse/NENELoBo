@@ -1144,6 +1144,160 @@ def _layout_group(views):
     }
 
 
+
+
+def _distance_band(value):
+    if not _is_number(value):
+        return "absent"
+    if value <= 10:
+        return "<=10"
+    if value <= 14:
+        return "11-14"
+    if value <= 17:
+        return "15-17"
+    if value <= 20:
+        return "18-20"
+    return "21+"
+
+
+def _margin_band(value):
+    if not _is_number(value):
+        return "absent"
+    if value < 3:
+        return "<3"
+    if value <= 5:
+        return "3-5"
+    if value <= 9:
+        return "6-9"
+    return "10+"
+
+
+def _rank_band(value):
+    if not _is_number(value):
+        return "absent"
+    if value <= 1:
+        return "1"
+    if value == 2:
+        return "2"
+    if value == 3:
+        return "3"
+    return "4+"
+
+
+def _portrait_fallback_route(view, fallback, portrait):
+    if not isinstance(fallback, dict) or not fallback:
+        return "absent"
+    source = fallback.get("title_source")
+    routes = {
+        "ocr_portrait": "ocr_standalone",
+        "jacket_portrait_ocr_agreement": "jacket_ocr_joint",
+        "jacket_wide": "wide_fallback_jacket",
+        "ocr_wide": "wide_fallback_ocr",
+    }
+    if source in routes:
+        return routes[source]
+    if source:
+        return _safe_token(source)
+    if view["pred_title"]:
+        # フォールバック未実行で曲名がある場合は通常経路。
+        return "normal" if not fallback.get("executed") else "unknown"
+    return "none"
+
+
+def _portrait_fallback_diagnostics(views):
+    """portrait追加フォールバックの経路を曲名結果別に集計する。
+
+    曲名・候補曲名・OCR token本文・識別子は出さず、経路、理由、
+    距離/margin/順位の帯と件数だけを返す。記録が無い項目は
+    absentとして数え、推測で埋めない。
+    """
+    dimensions = (
+        "executed", "route", "portrait_reason",
+        "arbitration_decision", "arbitration_reason",
+        "agreement_source", "wide_guard_reason",
+        "jacket_distance_band", "jacket_margin_band",
+        "jacket_rank_band", "band_count", "band_variant",
+        "band_reason",
+    )
+    by_status = {
+        status: {name: Counter() for name in dimensions}
+        for status in ("match", "null", "wrong", "unlabeled")
+    }
+    records = Counter()
+    for view in views:
+        status = view["title_status"]
+        records[status] += 1
+        counters = by_status[status]
+        fallback = view["trace"].get("title_fallback")
+        if not isinstance(fallback, dict):
+            fallback = {}
+        portrait = fallback.get("portrait")
+        if not isinstance(portrait, dict):
+            portrait = {}
+        arbitration = portrait.get("arbitration")
+        if not isinstance(arbitration, dict):
+            arbitration = {}
+        wide_arbitration = fallback.get("arbitration")
+        if not isinstance(wide_arbitration, dict):
+            wide_arbitration = {}
+
+        executed = portrait.get("executed")
+        counters["executed"][
+            "true" if executed is True
+            else "false" if executed is False else "absent"] += 1
+        counters["route"][
+            _portrait_fallback_route(view, fallback, portrait)] += 1
+        counters["portrait_reason"][
+            _safe_token(portrait.get("reason"), default="absent")] += 1
+        counters["arbitration_decision"][
+            _safe_token(arbitration.get("decision"),
+                        default="absent")] += 1
+        counters["arbitration_reason"][
+            _safe_token(arbitration.get("reason"),
+                        default="absent")] += 1
+        counters["agreement_source"][
+            _safe_token(arbitration.get("agreement_source"),
+                        default="absent")] += 1
+        counters["wide_guard_reason"][
+            _safe_token(wide_arbitration.get("reason"),
+                        default="absent")] += 1
+        counters["jacket_distance_band"][
+            _distance_band(arbitration.get("jacket_distance"))] += 1
+        counters["jacket_margin_band"][
+            _margin_band(arbitration.get("jacket_margin"))] += 1
+        counters["jacket_rank_band"][
+            _rank_band(arbitration.get("jacket_rank"))] += 1
+        bands = portrait.get("bands")
+        if isinstance(bands, list):
+            counters["band_count"][str(len(bands))] += 1
+            for band in bands:
+                if not isinstance(band, dict):
+                    continue
+                counters["band_variant"][
+                    _safe_token(band.get("variant"),
+                                default="absent")] += 1
+                counters["band_reason"][
+                    _safe_token(band.get("reason"),
+                                default="absent")] += 1
+        else:
+            counters["band_count"]["absent"] += 1
+            counters["band_variant"]["absent"] += 1
+            counters["band_reason"]["absent"] += 1
+    return {
+        "records": len(views),
+        "by_title_status": {
+            status: {
+                "records": records[status],
+                **{
+                    name: _counter_dict(by_status[status][name])
+                    for name in dimensions
+                },
+            }
+            for status in ("match", "null", "wrong", "unlabeled")
+        },
+    }
+
+
 def _layout_scope(views):
     portrait = [view for view in views if _is_portrait(view)]
     multi = [view for view in views if _is_multi(view)]
@@ -1169,6 +1323,7 @@ def _layout_scope(views):
             "screen_x_title_ocr_reason": _cross_counter(
                 views, "screen_type", _title_ocr_reason),
         },
+        "portrait_fallback": _portrait_fallback_diagnostics(portrait),
         "groups": {
             "portrait": _layout_group(portrait),
             "multi": _layout_group(multi),
@@ -1551,6 +1706,24 @@ def render_text(result):
         groups = layout["by_scope"][scope]["groups"]
         for name in ("portrait", "multi", "portrait_multi", "neither"):
             lines.extend(_layout_group_lines(scope, name, groups[name]))
+    lines.append("portrait追加フォールバック経路診断:")
+    for scope in ("dev", "validation", "dev_validation"):
+        diag = layout["by_scope"][scope]["portrait_fallback"]
+        for status in ("match", "null", "wrong"):
+            data = diag["by_title_status"][status]
+            if not data["records"]:
+                continue
+            lines.append(
+                f"  {scope}/portrait/{status}: records={data['records']} "
+                f"executed={_format_counter(data['executed'])} "
+                f"route={_format_counter(data['route'])} "
+                f"reason={_format_counter(data['arbitration_reason'])} "
+                f"agreement={_format_counter(data['agreement_source'])} "
+                f"distance={_format_counter(data['jacket_distance_band'])} "
+                f"margin={_format_counter(data['jacket_margin_band'])} "
+                f"rank={_format_counter(data['jacket_rank_band'])} "
+                f"bands={_format_counter(data['band_count'])} "
+                f"band_reason={_format_counter(data['band_reason'])}")
     return "\n".join(lines)
 
 
