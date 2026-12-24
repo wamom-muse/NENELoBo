@@ -39,7 +39,7 @@ Bumpガチャの実プロセカ連動（開催中ガチャ選択・シール天�
 `.env.gacha-debug` に `GACHA_DEBUG_CHANNEL_ID` を書くと、そのチャンネル以外では反応しない。
 
 絵文字は `.env.gacha-debug` で任意に設定できる（未設定ならテキスト表示）。
-星レアリティ用の `EMOJI_STAR1`〜`EMOJI_STAR4`・`EMOJI_BIRTHDAY` のほか、
+星レアリティ用の `EMOJI_STAR1`〜`EMOJI_STAR4`・`EMOJI_BIRTHDAY`（バースデーは `EMOJI_STAR4` が設定されていればそちらで表示）のほか、
 想いのカケラ `EMOJI_FRAGMENT`、純結晶 `EMOJI_CRYSTAL`、
 ガチャシール券（緑）`EMOJI_TICKET_NORMAL`、ガチャシール券（ピンク）`EMOJI_TICKET_LIMITED` がある。
 カスタム絵文字は `<:名前:ID>` 形式で書く。本番Botの `.env` にも同じ変数名で設定できる。
