@@ -31,6 +31,7 @@ import trace_cache  # noqa: E402
 
 COUNT_KEYS = trace_cache.COUNT_KEYS
 SPLITS = ("dev", "validation", "test", "unknown")
+_LABEL_RETRY_STAGE = "label_detection_preprocess_retry"
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _YEAR_RE = re.compile(r"^(20\d{2})")
@@ -1949,6 +1950,125 @@ def _performance_scope(views, *, include_groups=True):
     return result
 
 
+def _label_retry_outcome(view):
+    """再試行発火1件の結果区分。救済は結果行が得られたこと。"""
+    if not view["pred_rows"]:
+        return "unrescued_no_result"
+    if view["full_match"]:
+        return "rescued_full_match"
+    return "rescued_partial_match"
+
+
+def _counts_complete(view):
+    """真値の全プレイヤー分の判定数が揃って一致したか。"""
+    return bool(
+        view["truth_rows"]
+        and len(view["pred_rows"]) == len(view["truth_rows"])
+        and all(row["match"] for row in view["counts_rows"]))
+
+
+def _label_retry_rescue_scope(views, *, include_layout=True):
+    """ラベル検出前処理再試行の救済率集計（1スコープ分）。
+
+    発火は performance 記録があり、再試行段階の時間が記録された件。
+    performance の無い旧トレースは absent として数え、発火には入れない。
+    救済率の分母は再試行発火件数、救済は結果行が得られた件数。
+    """
+    perf_views = [_performance_view(view) for view in views]
+    fired = [
+        (view, perf, perf["stages"][_LABEL_RETRY_STAGE])
+        for view, perf in zip(views, perf_views)
+        if perf["present"] and _LABEL_RETRY_STAGE in perf["stages"]
+    ]
+    fired_count = len(fired)
+    outcomes = {}
+    for name in ("rescued_full_match", "rescued_partial_match",
+                 "unrescued_no_result"):
+        values = [
+            retry_ms for view, _perf, retry_ms in fired
+            if _label_retry_outcome(view) == name]
+        outcomes[name] = {
+            "count": len(values),
+            "share_of_fired": (
+                round(len(values) / fired_count, 6)
+                if fired_count else None),
+            "retry_ms": _timing_distribution(values, len(values)),
+        }
+    rescued = (
+        outcomes["rescued_full_match"]["count"]
+        + outcomes["rescued_partial_match"]["count"])
+    counts_complete = sum(
+        1 for view, _perf, _ms in fired if _counts_complete(view))
+    retry_total = sum(retry_ms for _view, _perf, retry_ms in fired)
+    unrescued_total = outcomes["unrescued_no_result"]["retry_ms"]["total"]
+    result = {
+        "records": len(views),
+        "performance_present": sum(
+            1 for perf in perf_views if perf["present"]),
+        "performance_absent": sum(
+            1 for perf in perf_views if not perf["present"]),
+        "fired": fired_count,
+        "firing_rate": (
+            round(fired_count / len(views), 6) if views else None),
+        "rescued": rescued,
+        "rescue_rate": (
+            round(rescued / fired_count, 6) if fired_count else None),
+        "full_match_rate_of_fired": (
+            round(outcomes["rescued_full_match"]["count"] / fired_count, 6)
+            if fired_count else None),
+        "counts_complete": {
+            "count": counts_complete,
+            "share_of_fired": (
+                round(counts_complete / fired_count, 6)
+                if fired_count else None),
+            "share_of_rescued": (
+                round(counts_complete / rescued, 6) if rescued else None),
+        },
+        "outcomes": outcomes,
+        "retry_ms": _timing_distribution(
+            [retry_ms for _view, _perf, retry_ms in fired], fired_count),
+        # 再試行を打ち切った場合に節約できる時間の上限の目安。
+        # 救済分も失われるため、未救済分の割合だけを上限として出す。
+        "unrescued_retry_time_share": (
+            round(unrescued_total / retry_total, 6)
+            if retry_total else None),
+    }
+    if include_layout:
+        by_layout = {}
+        for layout in sorted({perf["layout"] for _v, perf, _m in fired}):
+            group = [
+                view for view, perf in zip(views, perf_views)
+                if perf["layout"] == layout]
+            by_layout[layout] = _label_retry_rescue_scope(
+                group, include_layout=False)
+        result["by_layout"] = by_layout
+    return result
+
+
+def _label_retry_rescue_diagnostics(by_split_views):
+    dev = by_split_views["dev"]
+    validation = by_split_views["validation"]
+    return {
+        "definition": {
+            "stage": _LABEL_RETRY_STAGE,
+            "fired": "performance記録があり再試行段階の時間が記録された件",
+            "rescued": "結果行が得られた件（完全一致＋部分一致）",
+            "rescue_rate": "rescued / fired",
+            "counts_complete": "真値の全プレイヤー分の判定数が一致した件",
+            "unrescued_retry_time_share": (
+                "未救済分の再試行時間 / 再試行総時間"
+                "（打ち切りで節約できる上限の目安）"),
+            "performance_absent": "旧トレースはabsentとして数え発火に入れない",
+            "test": "holdoutのため集計に入れない",
+        },
+        "by_scope": {
+            "dev": _label_retry_rescue_scope(dev),
+            "validation": _label_retry_rescue_scope(validation),
+            "dev_validation": _label_retry_rescue_scope(dev + validation),
+        },
+    }
+
+
 def _performance_diagnostics(by_split_views):
     dev = by_split_views["dev"]
     validation = by_split_views["validation"]
@@ -1972,6 +2092,8 @@ def _performance_diagnostics(by_split_views):
             "validation": _performance_scope(validation),
             "dev_validation": _performance_scope(dev + validation),
         },
+        "label_retry_rescue": _label_retry_rescue_diagnostics(
+            by_split_views),
     }
 
 
@@ -2463,6 +2585,52 @@ def render_text(result):
             lines.append(
                 f"  fallback/{name}: executed={stats['executed']} "
                 f"adopted={stats['adopted']}")
+        rescue = performance.get("label_retry_rescue") or {}
+        if rescue:
+            def _pct(value):
+                return f"{value * 100:.1f}%" if value is not None else "n/a"
+
+            def _rescue_line(label, data):
+                outcomes = data["outcomes"]
+                return (
+                    f"  {label}: fired={data['fired']}/{data['records']} "
+                    f"({_pct(data['firing_rate'])}) "
+                    f"rescued={data['rescued']} "
+                    f"rescue_rate={_pct(data['rescue_rate'])} "
+                    f"full={outcomes['rescued_full_match']['count']} "
+                    f"partial={outcomes['rescued_partial_match']['count']} "
+                    f"unrescued={outcomes['unrescued_no_result']['count']} "
+                    f"counts_complete={data['counts_complete']['count']} "
+                    f"retry median/p90/max/total="
+                    f"{data['retry_ms']['median']}/"
+                    f"{data['retry_ms']['p90']}/"
+                    f"{data['retry_ms']['max']}/"
+                    f"{data['retry_ms']['total']}ms "
+                    f"unrescued_time_share="
+                    f"{_pct(data['unrescued_retry_time_share'])} "
+                    f"absent={data['performance_absent']}")
+
+            lines.append(
+                "ラベル検出前処理再試行の救済率"
+                "（救済=結果行が得られた件、分母=再試行発火件数、"
+                "testはholdoutで除外）:")
+            combined_rescue = rescue["by_scope"]["dev_validation"]
+            lines.append(_rescue_line("dev+validation", combined_rescue))
+            for name in ("rescued_full_match", "rescued_partial_match",
+                         "unrescued_no_result"):
+                outcome = combined_rescue["outcomes"][name]
+                dist = outcome["retry_ms"]
+                lines.append(
+                    f"    {name}: count={outcome['count']} "
+                    f"({_pct(outcome['share_of_fired'])}) "
+                    f"retry median/p90/max/total="
+                    f"{dist['median']}/{dist['p90']}/{dist['max']}/"
+                    f"{dist['total']}ms")
+            for scope in ("dev", "validation"):
+                lines.append(_rescue_line(
+                    scope, rescue["by_scope"][scope]))
+            for layout, data in combined_rescue["by_layout"].items():
+                lines.append(_rescue_line(f"layout/{layout}", data))
         for scope in ("dev", "validation"):
             data = performance["by_scope"][scope]
             top = ", ".join(
