@@ -69,6 +69,9 @@ from trace_logic import (
     normalized_xywh,
     select_jacket_candidate,
     select_title_candidate,
+    timing_collector_context,
+    timing_ocr_call,
+    timing_stage,
     validate_ocr_title_total_notes,
 )
 
@@ -598,7 +601,10 @@ def preprocess_image_for_ocr_simple(image):
 
 def extract_perfect_miss_positions(image):
     def detect_positions(img):
-        details = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+        with timing_ocr_call(
+                "tesseract", "label_detection", shape=img.shape):
+            details = pytesseract.image_to_data(
+                img, output_type=pytesseract.Output.DICT)
         perfect_positions = []
         miss_positions = []
         perfect_text_positions = []
@@ -619,9 +625,12 @@ def extract_perfect_miss_positions(image):
         for x, y, w, h in perfect_text_positions:
             cv2.rectangle(blackout_img, (x, y), (x + w, y + h), (0, 0, 0), -1)
 
-        details2 = pytesseract.image_to_data(
-            blackout_img, output_type=pytesseract.Output.DICT
-        )
+        with timing_ocr_call(
+                "tesseract", "label_detection",
+                shape=blackout_img.shape):
+            details2 = pytesseract.image_to_data(
+                blackout_img, output_type=pytesseract.Output.DICT
+            )
         for i, word in enumerate(details2["text"]):
             if "PERFECT" in word.upper():
                 (x, y, w, h) = (
@@ -642,15 +651,21 @@ def extract_perfect_miss_positions(image):
         return perfect_positions, miss_positions
 
     # 1回目（簡易前処理）
-    if len(image.shape) == 2:
-        preprocessed_img = image.copy()
-    else:
-        preprocessed_img = preprocess_image_for_ocr_simple(image)
-    perfects, misses = detect_positions(preprocessed_img)
+    with timing_stage("label_detection_initial"):
+        if len(image.shape) == 2:
+            preprocessed_img = image.copy()
+        else:
+            preprocessed_img = preprocess_image_for_ocr_simple(image)
+        perfects, misses = detect_positions(preprocessed_img)
     if perfects or misses:
         return perfects, misses
 
     # 2回目（固定パラメータで再前処理）
+    with timing_stage("label_detection_preprocess_retry"):
+        return _extract_positions_retry(image, detect_positions)
+
+
+def _extract_positions_retry(image, detect_positions):
     for params in FIXED_PREPROCESS_PARAMS:
         try:
             processed = preprocess_image_for_ocr(
@@ -691,7 +706,11 @@ def detect_label_positions_easyocr(image):
     # ラベル帯だけ切り出して読む（全画面 OCR は重いため）
     y0 = int(image.shape[0] * 0.45)
     y1 = int(image.shape[0] * 0.85)
-    for bbox, text, _conf in reader.readtext(image[y0:y1]):
+    label_band = image[y0:y1]
+    with timing_ocr_call(
+            "en", "label_supplement", shape=label_band.shape):
+        label_results = reader.readtext(label_band)
+    for bbox, text, _conf in label_results:
         up = text.upper().strip()
         xs = [p[0] for p in bbox]
         ys = [p[1] + y0 for p in bbox]
@@ -705,7 +724,8 @@ def detect_label_positions_easyocr(image):
 
 
 def extract_score_with_easyocr(image):
-    results = reader.readtext(image, detail=0)
+    with timing_ocr_call("en", "counts_fixed", shape=image.shape):
+        results = reader.readtext(image, detail=0)
     numbers = [re.sub(r"\D", "", text) for text in results]
     numbers = [num for num in numbers if num]
     return numbers
@@ -730,7 +750,7 @@ def _wiener_deblur(gray, sigma=1.5, K=0.001):
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def _read_counts_candidate(gray, median_ksize):
+def _read_counts_candidate(gray, median_ksize, ocr_purpose="counts_lenient_candidate"):
     """グレースケール画像から数字allowlistで判定カウント候補を読む。
 
     受理条件は通常経路と同じ（5つ以上の数字・PERFECT が 0 でない・
@@ -739,9 +759,10 @@ def _read_counts_candidate(gray, median_ksize):
     denoised = cv2.medianBlur(gray, median_ksize)
     numbers = []
     confidences = []
-    for _, text, conf in reader.readtext(
-        denoised, detail=1, allowlist="0123456789"
-    ):
+    with timing_ocr_call("en", ocr_purpose, shape=denoised.shape):
+        count_results = reader.readtext(
+            denoised, detail=1, allowlist="0123456789")
+    for _, text, conf in count_results:
         digits = re.sub(r"\D", "", text)
         if digits:
             numbers.append(int(digits))
@@ -754,7 +775,8 @@ def _read_counts_candidate(gray, median_ksize):
     return values, sum(confidences[:5]) / 5
 
 
-def extract_counts_candidates_detailed(right_half):
+def extract_counts_candidates_detailed(
+        right_half, ocr_purpose="counts_lenient_candidate"):
     """判定カウント候補をレシピ名付きで返す（トレース用）。
 
     戻り値: [{values, confidence, source, recipe, raw_texts}]
@@ -779,7 +801,8 @@ def extract_counts_candidates_detailed(right_half):
     candidates = {}
     for recipe, image, median_ksize in recipes:
         try:
-            result = _read_counts_candidate(image, median_ksize)
+            result = _read_counts_candidate(
+                image, median_ksize, ocr_purpose=ocr_purpose)
         except Exception as e:
             logging.warning(f"[lenient] 候補読み取りで例外: {e}")
             continue
@@ -838,14 +861,16 @@ def select_counts(candidates, title):
     return values, confidence, False
 
 
-def extract_counts_lenient(right_half, title=None, trace_out=None):
+def extract_counts_lenient(right_half, title=None, trace_out=None,
+                           ocr_purpose="counts_lenient_fallback"):
     """低画質・ぼけ画像向けの最終フォールバック読み取り。
 
     複数の前処理で候補を作り、曲名が分かれば総ノーツ数との一致で
     選別する。読めなければ None を返す。
     """
     try:
-        detailed = extract_counts_candidates_detailed(right_half)
+        detailed = extract_counts_candidates_detailed(
+            right_half, ocr_purpose=ocr_purpose)
         candidates = [(c["values"], c["confidence"]) for c in detailed]
         if trace_out is not None:
             trace_out.extend(detailed)
@@ -871,7 +896,9 @@ def is_versus_screen(img):
     """対戦リザルト画面かどうかを上部帯の WIN/LOSE（または DRAW×2）で判定する。"""
     try:
         strip = img[: int(img.shape[0] * 0.16)]
-        tokens = [t.upper() for t in reader.readtext(strip, detail=0)]
+        with timing_ocr_call("en", "versus_check", shape=strip.shape):
+            versus_tokens = reader.readtext(strip, detail=0)
+        tokens = [t.upper() for t in versus_tokens]
     except Exception as e:
         logging.warning(f"対戦画面判定で例外: {e}")
         return False
@@ -894,7 +921,9 @@ def handle_versus_screen(img, trace=None):
     cy0, cy1 = int(h * 0.25), int(h * 0.80)
     center = img[cy0:cy1, cx0:cx1]
     perfect_box = miss_box = None
-    for bbox, text, conf in reader.readtext(center, detail=1):
+    with timing_ocr_call("en", "versus_labels", shape=center.shape):
+        versus_results = reader.readtext(center, detail=1)
+    for bbox, text, conf in versus_results:
         up = text.upper()
         xs = [p[0] + cx0 for p in bbox]
         ys = [p[1] + cy0 for p in bbox]
@@ -922,14 +951,16 @@ def handle_versus_screen(img, trace=None):
     song_title = None
     jacket_analysis = None
     try:
-        crop, crop_info = detect_jacket_crop_with_info(
-            img,
-            x_range=(0.35, 0.65),
-            y_range=(0.0, 0.20),
-            mask_fn=lambda r, g, b: (r > 170) & (g < 110) & (b > 200),
-        )
-        jacket_analysis = analyze_song_by_jacket(
-            img, crop=crop, crop_info=crop_info)
+        with timing_stage("jacket_versus"):
+            crop, crop_info = detect_jacket_crop_with_info(
+                img,
+                x_range=(0.35, 0.65),
+                y_range=(0.0, 0.20),
+                mask_fn=lambda r, g, b: (
+                    (r > 170) & (g < 110) & (b > 200)),
+            )
+            jacket_analysis = analyze_song_by_jacket(
+                img, crop=crop, crop_info=crop_info)
         song_title = jacket_analysis["selected"]
     except Exception as e:
         logging.warning(f"対戦画面のジャケット照合で例外: {e}")
@@ -947,13 +978,15 @@ def handle_versus_screen(img, trace=None):
     col_y1 = min(h, int(miss_box[3] + row_span * 0.08))
     left_col = img[col_y0:col_y1, col_x0:col_x1]
     counts_candidates = []
-    values = (
-        extract_counts_lenient(
-            left_col, title=song_title,
-            trace_out=counts_candidates if trace is not None else None)
-        if left_col.size
-        else None
-    )
+    if left_col.size:
+        with timing_stage("counts_versus_lenient"):
+            values = extract_counts_lenient(
+                left_col, title=song_title,
+                trace_out=(
+                    counts_candidates if trace is not None else None),
+                ocr_purpose="counts_versus_lenient")
+    else:
+        values = None
     if trace is not None:
         trace.update("regions", {
             "versus_counts_column": normalized_box(
@@ -976,7 +1009,9 @@ def handle_versus_screen(img, trace=None):
 
     # 難易度も表示されないため、総ノーツ数から逆引きする
     # （レベルは認識・保存せず、表示・送信時にマスターデータから引く）
-    song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
+    with timing_stage("difficulty_resolve"):
+        song_difficulty = derive_difficulty_by_total_notes(
+            song_title, sum(values))
     if trace is not None:
         trace.set("difficulty", _difficulty_trace(
             label_candidates=[],
@@ -1043,7 +1078,10 @@ def find_label_boxes_fuzzy(img):
     perfect_candidates = []
     miss_candidates = []
     for image in (left, _unsharp(left)):
-        for bbox, text, conf in reader.readtext(image, detail=1):
+        with timing_ocr_call(
+                "en", "blur_label_search", shape=image.shape):
+            blur_results = reader.readtext(image, detail=1)
+        for bbox, text, conf in blur_results:
             letters = re.sub(r"[^A-Z]", "", text.upper())
             if len(letters) < 4:
                 continue
@@ -1101,10 +1139,13 @@ def handle_blur_fallback(img, song_title, trace=None):
     if crop.size == 0:
         return None
     right_half = crop[:, crop.shape[1] // 2 :]
-    detailed_candidates = extract_counts_candidates_detailed(right_half)
-    selected = select_counts(
-        [(c["values"], c["confidence"]) for c in detailed_candidates],
-        song_title)
+    with timing_stage("counts_blur_fallback"):
+        detailed_candidates = extract_counts_candidates_detailed(
+            right_half, ocr_purpose="counts_blur_fallback")
+        selected = select_counts(
+            [(c["values"], c["confidence"])
+             for c in detailed_candidates],
+            song_title)
     if trace is not None:
         trace.set("players", [{
             "player": 1,
@@ -1130,7 +1171,9 @@ def handle_blur_fallback(img, song_title, trace=None):
     perfect_val, great_val, good_val, bad_val, miss_val = values
     score = math.floor(perfect_val * 3 + great_val * 2 + good_val * 1)
     # 難易度は総ノーツ数から逆引きする（レベルは出さない）
-    song_difficulty = derive_difficulty_by_total_notes(song_title, sum(values))
+    with timing_stage("difficulty_resolve"):
+        song_difficulty = derive_difficulty_by_total_notes(
+            song_title, sum(values))
     if trace is not None:
         trace.set("difficulty", _difficulty_trace(
             label_candidates=[],
@@ -1362,13 +1405,14 @@ def _trace_counts_candidates(candidates):
 
 
 def _attach_trace(response, trace, results, *, screen_type=None,
-                  arbitration=None):
+                  arbitration=None, layout=None, player_count=None):
     """応答 dict へトレースを付ける。失敗しても最終結果は落とさない。"""
     if trace is None:
         return response
     try:
         response["trace"] = trace.finalize(
-            results, screen_type=screen_type, arbitration=arbitration)
+            results, screen_type=screen_type, arbitration=arbitration,
+            layout=layout, player_count=player_count)
     except Exception as e:
         logging.warning(f"トレース生成に失敗: {e}")
         response["trace_error"] = {
@@ -1425,6 +1469,7 @@ def ocr_endpoint():
     # 最大ファイルサイズのチェック。content_length は欠けることが
     # あるため、実バイト数を上限+1まで読んで判定する。
     limit = max_upload_bytes()
+    decode_started = time.perf_counter()
     raw = file.stream.read(limit + 1)
     if len(raw) > limit:
         logging.error("File too large")
@@ -1448,6 +1493,7 @@ def ocr_endpoint():
                           413, "image_too_large")
 
         logging.info(f"Image loaded successfully: img.shape={img.shape}")
+        image_decode_ms = (time.perf_counter() - decode_started) * 1000
     except Exception as e:
         logging.error(f"Error processing image: {str(e)}")
         return _error("An error occurred while processing the image.",
@@ -1479,7 +1525,10 @@ def ocr_endpoint():
     try:
         with OCR_GATE.acquire(
                 priority_for(auth, request.headers)) as slot:
-            resp = _ocr_process(img, debug, trace=trace, image_sha256=image_sha256)
+            resp = _ocr_process(
+                img, debug, trace=trace, image_sha256=image_sha256,
+                queue_wait_ms=slot.wait_seconds * 1000,
+                image_decode_ms=image_decode_ms)
             # 自動調整の正規化用に人数を伝える（ソロ1・マルチ最大5）。
             # 認識失敗で results が空なら1人分として扱う。
             try:
@@ -1519,14 +1568,16 @@ def ocr_endpoint():
             reservation.release()
 
 
-def _ocr_process(img, debug, trace=False, image_sha256=None):
+def _ocr_process(img, debug, trace=False, image_sha256=None,
+                 queue_wait_ms=None, image_decode_ms=None):
     """OCR 本体。優先キューの実行枠の中で呼ばれる。
 
     trace=True は運用者キー＋OCR_ALLOW_TRACE=1 のときだけ endpoint が
     渡す。トレース生成は最終結果を変えず、失敗しても通常応答を返す。
+    計測 collector は trace 有効時だけ作り、contextvar 経由で下位の
+    OCR 呼び出しにも紐付ける（公開経路では計測自体を行わない）。
     """
     original_h, original_w = img.shape[:2]
-    original_img = img
     collector = None
     trace_init_error = None
     if trace:
@@ -1541,6 +1592,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
                 assets_dir=os.environ.get(
                     "RESULT_CALC_ASSETS_DIR", "/app/assets"),
             )
+            collector.set_request_timing(
+                queue_wait_ms=queue_wait_ms,
+                image_decode_ms=image_decode_ms)
         except Exception as e:
             logging.warning(f"トレース初期化に失敗: {e}")
             trace_init_error = {
@@ -1548,6 +1602,14 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
                 "type": type(e).__name__,
             }
             collector = None
+    with timing_collector_context(collector):
+        return _ocr_process_inner(
+            img, debug, collector, trace_init_error)
+
+
+def _ocr_process_inner(img, debug, collector, trace_init_error):
+    original_h, original_w = img.shape[:2]
+    original_img = img
     # 対戦リザルト画面（WIN/LOSE ヘッダー）は専用経路で処理する。
     # 標準経路に流すと相手側の数値を投稿者のものとして返してしまう。
     versus = False
@@ -1574,7 +1636,8 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             _attach_trace(
                 versus_result, collector,
                 versus_result.get("results") or [],
-                screen_type="versus")
+                screen_type="versus", layout="versus",
+                player_count=len(versus_result.get("results") or []))
             if trace_init_error:
                 versus_result["trace_error"] = trace_init_error
             return jsonify(versus_result)
@@ -1611,7 +1674,10 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
 
     if collector is not None:
         with collector.stage("song_block_label_ocr"):
-            results = reader.readtext(song_5top_under_block)
+            with timing_ocr_call(
+                    "en", "song_block_label",
+                    shape=song_5top_under_block.shape):
+                results = reader.readtext(song_5top_under_block)
     else:
         results = reader.readtext(song_5top_under_block)
 
@@ -1657,7 +1723,10 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     reader_jp_en = get_jp_en_reader()
     if collector is not None:
         with collector.stage("song_block_ocr"):
-            results_full = reader_jp_en.readtext(song_3top_block)
+            with timing_ocr_call(
+                    "jp_en", "song_block_title",
+                    shape=song_3top_block.shape):
+                results_full = reader_jp_en.readtext(song_3top_block)
     else:
         results_full = reader_jp_en.readtext(song_3top_block)
 
@@ -1747,6 +1816,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     # medleyはcalc側でsingleと区別できないため同じ扱い。
     primary_arbitration = None
     if not is_portrait_image(original_img):
+        _arb_started = (
+            collector.begin_stage("title_arbitration")
+            if collector is not None else None)
         primary_arbitration = arbitrate_title_candidates(
             jacket_title=jacket_title,
             jacket_candidates=(
@@ -1758,6 +1830,8 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
                 title_analysis["candidates"] if title_analysis else []),
         )
         song_title = primary_arbitration["selected"]
+        if collector is not None:
+            collector.end_stage("title_arbitration", _arb_started)
     elif jacket_title:
         song_title = jacket_title
 
@@ -1867,6 +1941,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             "song_block_tokens", song_block_tokens, MAX_OCR_TOKENS)
 
     # 画像のアスペクト比を調整して中央切り抜き
+    _resize_started = (
+        collector.begin_stage("image_normalize_resize")
+        if collector is not None else None)
     h, w = img.shape[:2]
     center_crop_box = [0, 0, w, h]
     target_w = int(5 / 3 * h)
@@ -1894,11 +1971,14 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     # 1800x1080にリサイズ
     img = cv2.resize(img, (1800, 1080), interpolation=cv2.INTER_AREA)
     processed_img = img.copy()
+    if collector is not None:
+        collector.end_stage("image_normalize_resize", _resize_started)
     all_perfect_positions, all_miss_positions = [], []
     label_regions = []
     logging.info("perfect/miss 抽出処理開始")
     label_detection_started = (
-        time.perf_counter() if collector is not None else None)
+        collector.begin_stage("label_detection")
+        if collector is not None else None)
     for _ in range(5):
         perfect_positions, miss_positions = extract_perfect_miss_positions(
             processed_img
@@ -1916,13 +1996,27 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         all_perfect_positions, all_miss_positions)
     if 2 <= len(label_pairs) < 5:
         try:
-            extra_perfect, extra_miss = detect_label_positions_easyocr(img)
+            if collector is not None:
+                with collector.stage("label_detection_easyocr_supplement"):
+                    extra_perfect, extra_miss = (
+                        detect_label_positions_easyocr(img))
+            else:
+                extra_perfect, extra_miss = (
+                    detect_label_positions_easyocr(img))
+            if collector is not None:
+                collector.flag(
+                    "label_easyocr_supplement", executed=True,
+                    adopted=False)
             merged_perfect = merge_label_positions(
                 all_perfect_positions, extra_perfect)
             merged_miss = merge_label_positions(
                 all_miss_positions, extra_miss)
             supplemented = pair_label_positions(merged_perfect, merged_miss)
             if len(supplemented) > len(label_pairs):
+                if collector is not None:
+                    collector.flag(
+                        "label_easyocr_supplement", executed=True,
+                        adopted=True)
                 logging.info(
                     f"ラベル領域を EasyOCR で補完: "
                     f"{len(label_pairs)} -> {len(supplemented)}")
@@ -1947,8 +2041,7 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     region_entries.sort(key=lambda e: e[0][0])
     label_regions = [e[0] for e in region_entries]
     if collector is not None:
-        collector.record["timings_ms"]["label_detection"] = round(
-            (time.perf_counter() - label_detection_started) * 1000, 3)
+        collector.end_stage("label_detection", label_detection_started)
         collector.update("regions", {
             "perfect_labels": [
                 normalized_xywh(pos, 1800, 1080)
@@ -1975,7 +2068,6 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     player_number = 1
     summary_lines = []
     trace_players = []
-    counts_started = time.perf_counter() if collector is not None else None
 
     # 前処理パラメータは固定リストを使う（旧 warmup 学習DBは廃止）
     saved_params = FIXED_PREPROCESS_PARAMS
@@ -2121,14 +2213,22 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             "title_fallback_ocr_agreement": fallback_arbitration.get(
                 "ocr_agreement"),
         })
+    counts_started = (
+        collector.begin_stage("counts")
+        if collector is not None else None)
     for region, perfect_pos, miss_pos in region_entries:
         logging.info(f"Player_{player_number} の領域開始: {region}")
         x_label, y_label, square_width, square_height = region
         # マルチのみ名前（OCR＋切り抜き）を取得する。失敗しても判定認識は続ける
         player_name, name_image_b64 = (None, None)
         if is_multi:
-            player_name, name_image_b64 = extract_player_name(
-                img, perfect_pos, miss_pos, get_jp_en_reader)
+            if collector is not None:
+                with collector.stage("player_name_ocr"):
+                    player_name, name_image_b64 = extract_player_name(
+                        img, perfect_pos, miss_pos, get_jp_en_reader)
+            else:
+                player_name, name_image_b64 = extract_player_name(
+                    img, perfect_pos, miss_pos, get_jp_en_reader)
         name_fields = {}
         if player_name:
             name_fields["name"] = player_name
@@ -2188,6 +2288,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         zero_token_count = 0
         nonzero_token_seen = False
 
+        _fixed_started = (
+            collector.begin_stage("counts_fixed_attempts")
+            if collector is not None else None)
         for attempt, chosen in enumerate(saved_params):
             threshold = chosen["threshold"]
             blur_ksize = chosen["blur_ksize"]
@@ -2290,6 +2393,8 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             elif attempt_trace is not None:
                 attempt_trace["rejection_reason"] = "fewer_than_5_tokens"
 
+        if collector is not None:
+            collector.end_stage("counts_fixed_attempts", _fixed_started)
         chosen_values = None
         chosen_description = None
         counts_corrected = False
@@ -2297,8 +2402,14 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             # 合計が総ノーツ数に合わない: 候補読み取り（lenient）も
             # 集めて、一致候補・残差補正で選別する
             try:
+                if collector is not None:
+                    collector.flag(
+                        "counts_lenient_selection", executed=True)
+                    _lenient_started = collector.begin_stage(
+                        "counts_lenient_selection")
                 for detailed in extract_counts_candidates_detailed(
-                        right_half):
+                        right_half,
+                        ocr_purpose="counts_lenient_selection"):
                     candidates.append((
                         detailed["values"], detailed["confidence"],
                         "lenient", None))
@@ -2311,6 +2422,10 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
                     f"[Player_{player_number}] 候補読み取りで例外: {e}")
                 if collector is not None:
                     collector.error("counts_lenient_selection", e)
+            finally:
+                if collector is not None:
+                    collector.end_stage(
+                        "counts_lenient_selection", _lenient_started)
             chosen = choose_counts(candidates, totals)
             if chosen is not None:
                 chosen_values, chosen_description = chosen
@@ -2355,10 +2470,17 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         if not ocr_success:
             # 最終フォールバック（低画質・ぼけ向け: 候補読み取り＋総ノーツ数選別）
             fallback_candidates = []
-            fallback_values = extract_counts_lenient(
-                right_half, title=song_title,
-                trace_out=(
-                    fallback_candidates if collector is not None else None))
+            if collector is not None:
+                with collector.stage("counts_lenient_fallback"):
+                    fallback_values = extract_counts_lenient(
+                        right_half, title=song_title,
+                        trace_out=fallback_candidates)
+                collector.flag(
+                    "counts_lenient_fallback", executed=True,
+                    adopted=fallback_values is not None)
+            else:
+                fallback_values = extract_counts_lenient(
+                    right_half, title=song_title, trace_out=None)
             if collector is not None:
                 for detailed in fallback_candidates:
                     trace_candidates.append({
@@ -2474,8 +2596,7 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
 
     # ラベル領域が検出できなかった場合の最終フォールバック（ぼけ画像向け）
     if collector is not None:
-        collector.record["timings_ms"]["counts"] = round(
-            (time.perf_counter() - counts_started) * 1000, 3)
+        collector.end_stage("counts", counts_started)
         collector.set("players", trace_players)
     if not label_regions:
         try:
@@ -2495,7 +2616,11 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             _attach_trace(
                 blur_result, collector,
                 blur_result.get("results") or [],
-                screen_type="single_blur_fallback")
+                screen_type="single_blur_fallback",
+                layout=(
+                    "portrait" if is_portrait_image(original_img)
+                    else "normal"),
+                player_count=len(blur_result.get("results") or []))
             if trace_init_error:
                 blur_result["trace_error"] = trace_init_error
             return jsonify(blur_result)
@@ -2524,6 +2649,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             or any(
                 sum(c[0]) == total and (c[1] or 0) >= 0.75
                 for c in single_counts_pool))
+        _validation_started = (
+            collector.begin_stage("title_total_notes_validation")
+            if collector is not None else None)
         ocr_validation = validate_ocr_title_total_notes(
             selected_title=song_title,
             candidates=(
@@ -2534,6 +2662,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             counts_reliable=counts_reliable,
             counts_corrected=single_counts_corrected,
         )
+        if collector is not None:
+            collector.end_stage(
+                "title_total_notes_validation", _validation_started)
         if ocr_validation["decision"] == "mismatch_next_candidate":
             song_title = ocr_validation["selected"]
             all_player_scores[0]["song_title"] = song_title
@@ -2568,6 +2699,9 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         else None
         for ps in all_player_scores
     ]
+    _difficulty_started = (
+        collector.begin_stage("difficulty_resolve")
+        if collector is not None else None)
     difficulties = resolve_difficulties(
         song_title,
         player_totals,
@@ -2582,6 +2716,8 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             if custom_chart_suspected(
                     song_title, difficulty, total, load_total_notes_map()):
                 ps["custom_chart_suspected"] = True
+    if collector is not None:
+        collector.end_stage("difficulty_resolve", _difficulty_started)
     if all_player_scores:
         logging.info(
             f"難易度確定: 曲名={song_title} ラベル={label_difficulty} "
@@ -2589,7 +2725,7 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         )
 
     if collector is not None:
-        with collector.stage("difficulty_resolve"):
+        with collector.stage("difficulty_trace_build"):
             collector.set("difficulty", _difficulty_trace(
                 label_candidates=difficulty_label_candidates,
                 label_difficulty=label_difficulty,
@@ -2603,7 +2739,12 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         response, collector, all_player_scores,
         screen_type=(
             "multi" if is_multi else
-            "single" if label_regions else "unknown_no_label_regions"))
+            "single" if label_regions else "unknown_no_label_regions"),
+        layout=(
+            "multi" if is_multi else
+            "no_result" if not label_regions else
+            "portrait" if is_portrait_image(original_img) else "normal"),
+        player_count=len(label_regions) or len(all_player_scores))
     if trace_init_error:
         response["trace_error"] = trace_init_error
     if debug and label_regions:
