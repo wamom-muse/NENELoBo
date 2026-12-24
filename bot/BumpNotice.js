@@ -522,7 +522,8 @@ function emojiForRarity(rarity) {
     case 'rarity_1': return process.env.EMOJI_STAR1 || '☆';
     case 'rarity_2': return process.env.EMOJI_STAR2 || '★2';
     case 'rarity_3': return process.env.EMOJI_STAR3 || '★3';
-    case 'rarity_birthday': return process.env.EMOJI_BIRTHDAY || '🎂';
+    // バースデーは星4絵文字が登録されていればそちらで出す。
+    case 'rarity_birthday': return process.env.EMOJI_STAR4 || process.env.EMOJI_BIRTHDAY || '🎂';
     default: return process.env.EMOJI_STAR4 || '★4';
   }
 }
@@ -761,6 +762,9 @@ export async function runLinkedBumpGacha(mainChannel, {
     `> -# 星3..............${state.star3Total}枚`,
     `> -# 星4..............${state.star4Total}枚（PU ${state.star4PickupTotal}枚）`,
   );
+  if (state.birthdayTotal > 0) {
+    summaryLines.push(`> -# バースデー.......${state.birthdayTotal}枚`);
+  }
   if (catalogUsable) {
     const stats = collectionStats(state, catalog, nowMs);
     const fmt = (c) => `${c.owned}/${c.denominator}（${c.rate.toFixed(1)}%）`;
