@@ -345,6 +345,8 @@ test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通�
   assert.match(final, /-# \[新規恒常\] 恒常ガチャ（未所持PU 1\/1・星4率3%・1\/1 12:01まで）/);
   assert.match(final, /精算「終わった限定ガチャ」: 天井交換 \[★4\] 限定PU 星乃一歌/);
   assert.match(final, /シール 10\/300/);
+  // 券はこのガチャ（恒常）に対応する緑だけ出す
+  assert.match(final, /シール 10\/300（券 緑0）/);
   // 累計は > -# で小さく、星1は0枚なので行が出ない
   assert.match(final, /> -# 収集率 全体/);
   assert.match(final, /> -# 星2\.+\d+枚/);
@@ -377,7 +379,8 @@ test('連動Bumpガチャ: 絵文字環境変数がシール行・累計行に�
     await runLinkedBumpGacha(channel, {
       nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 0,
     });
-    assert.match(final, /券 <:ticketN:3>\d+・<:ticketL:4>\d+/);
+    // シール行の券は対応する色（恒常ガチャなので緑）だけ。累計行は両色出す。
+    assert.match(final, /シール \d+\/300（券 <:ticketN:3>\d+）/);
     assert.match(final, /> -# <:fragment:1>想いのカケラ/);
     assert.match(final, /> -# <:crystal:2>純結晶/);
     assert.match(final, /> -# ガチャシール券\.+<:ticketN:3>\d+枚・<:ticketL:4>\d+枚/);
