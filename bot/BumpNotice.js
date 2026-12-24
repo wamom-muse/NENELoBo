@@ -684,9 +684,10 @@ export async function runLinkedBumpGacha(mainChannel, {
         ? '🎁 ガチャボーナス100P到達！ピックアップ確定'
         : '🎁 ガチャボーナス50P到達！星4確定');
     }
+    // 券はこのガチャに対応する色だけ出す（限定ガチャならピンク、恒常なら緑）。
     detailLines.push(
       `🎟 「${gacha.name}」シール ${entry.seals}/300`
-      + `（券 ${ticketShortLabel('normal')}${state.tickets.normal}・${ticketShortLabel('limited')}${state.tickets.limited}）`,
+      + `（券 ${ticketShortLabel(entry.ticketType)}${state.tickets[entry.ticketType]}）`,
     );
     if (draw.bonusEligible) {
       detailLines.push(`ガチャボーナス ${entry.bonusPoints}/100P`);
