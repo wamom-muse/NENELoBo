@@ -277,6 +277,17 @@ def arbitrate_title_candidates(*, jacket_title, jacket_candidates,
         "jacket_rank": jacket_rank,
         "ocr_distance": ocr_distance,
         "ocr_phrase_length": ocr_phrase_length,
+        "ocr_reason": ocr_reason,
+        "jacket_strength": (
+            "strong" if jacket_distance is not None
+            and jacket_distance <= 8 and (jacket_margin or 0) >= 10
+            else "weak" if jacket_distance is None
+            or jacket_distance >= 12 or (jacket_margin or 0) <= 8
+            else "middle"),
+        "ocr_strength": (
+            "strong" if ocr_reason in OCR_STRONG_REASONS
+            else "weak" if ocr_reason in OCR_WEAK_REASONS
+            else "none"),
     }
     if not result["conflict"]:
         return result

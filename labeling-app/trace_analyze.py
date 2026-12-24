@@ -1304,6 +1304,126 @@ def _portrait_fallback_diagnostics(views):
     }
 
 
+
+def _primary_arbitration_diagnostics(views):
+    """通常neitherの仲裁発火・不発火理由を曲名結果別に集計する。
+
+    v6以前のトレースでも、primary_arbitration記録とarbitrationの
+    選択曲名から理由を導ける範囲だけを数える。曲名・token本文・
+    識別子は出さず、記録が無い項目はabsentとして数える。
+    """
+    dimensions = (
+        "record", "conflict", "firing", "reason", "decision",
+        "source", "jacket_strength", "ocr_strength", "ocr_reason",
+        "jacket_distance_band", "jacket_margin_band",
+        "jacket_rank_band", "fallback_executed",
+        "jacket_selected_status", "ocr_selected_status",
+    )
+    by_status = {
+        status: {name: Counter() for name in dimensions}
+        for status in ("match", "null", "wrong", "unlabeled")
+    }
+    records = Counter()
+    for view in views:
+        status = view["title_status"]
+        records[status] += 1
+        counters = by_status[status]
+        trace = view["trace"]
+        arbitration = trace.get("arbitration") or {}
+        primary = arbitration.get("primary_arbitration")
+        if not isinstance(primary, dict):
+            primary = {}
+        counters["record"]["present" if primary else "absent"] += 1
+        conflict = primary.get("conflict")
+        counters["conflict"][
+            "true" if conflict is True
+            else "false" if conflict is False else "absent"] += 1
+        jacket_selected, ocr_selected = _selected_titles(trace)
+        if not primary:
+            firing = "record_absent"
+        elif conflict:
+            firing = "fired_conflict"
+        elif jacket_selected and ocr_selected:
+            firing = "no_conflict_agreement"
+        elif jacket_selected:
+            firing = "jacket_only"
+        elif ocr_selected:
+            firing = "ocr_only"
+        else:
+            firing = "neither_selected"
+        counters["firing"][firing] += 1
+        counters["reason"][
+            _safe_token(primary.get("reason"), default="absent")] += 1
+        counters["decision"][
+            _safe_token(primary.get("decision"), default="absent")] += 1
+        counters["source"][
+            _safe_token(primary.get("source"), default="absent")] += 1
+        distance = primary.get("jacket_distance")
+        margin = primary.get("jacket_margin")
+        jacket_strength = primary.get("jacket_strength")
+        if jacket_strength not in ("strong", "weak", "middle"):
+            if not primary:
+                jacket_strength = "absent"
+            elif (_is_number(distance) and distance <= 8
+                    and _is_number(margin) and margin >= 10):
+                jacket_strength = "strong"
+            elif (not _is_number(distance) or distance >= 12
+                    or not _is_number(margin) or margin <= 8):
+                jacket_strength = "weak"
+            else:
+                jacket_strength = "middle"
+        counters["jacket_strength"][jacket_strength] += 1
+        ocr_reason = primary.get("ocr_reason") or arbitration.get(
+            "ocr_reason")
+        ocr_strength = primary.get("ocr_strength")
+        if ocr_strength not in ("strong", "weak", "none"):
+            if not primary:
+                ocr_strength = "absent"
+            elif ocr_reason in (
+                    "levenshtein_close", "unique_phrase",
+                    "reading_full"):
+                ocr_strength = "strong"
+            elif ocr_reason in (
+                    "two_char_phrase", "levenshtein_threshold"):
+                ocr_strength = "weak"
+            else:
+                ocr_strength = "none"
+        counters["ocr_strength"][ocr_strength] += 1
+        counters["ocr_reason"][
+            _safe_token(ocr_reason, default="absent")] += 1
+        counters["jacket_distance_band"][_distance_band(distance)] += 1
+        counters["jacket_margin_band"][_margin_band(margin)] += 1
+        counters["jacket_rank_band"][
+            _rank_band(primary.get("jacket_rank"))] += 1
+        fallback = trace.get("title_fallback") or {}
+        executed = arbitration.get("title_fallback_executed")
+        if not isinstance(executed, bool):
+            executed = fallback.get("executed")
+        counters["fallback_executed"][
+            "true" if executed is True
+            else "false" if executed is False else "absent"] += 1
+        truth = view["truth_title"]
+        for name, selected in (
+                ("jacket_selected_status", jacket_selected),
+                ("ocr_selected_status", ocr_selected)):
+            counters[name][
+                "none" if selected is None
+                else "match" if selected == truth else "wrong"] += 1
+    return {
+        "records": len(views),
+        "by_title_status": {
+            status: {
+                "records": records[status],
+                **{
+                    name: _counter_dict(by_status[status][name])
+                    for name in dimensions
+                },
+            }
+            for status in ("match", "null", "wrong", "unlabeled")
+        },
+    }
+
+
 def _layout_scope(views):
     portrait = [view for view in views if _is_portrait(view)]
     multi = [view for view in views if _is_multi(view)]
@@ -1330,6 +1450,7 @@ def _layout_scope(views):
                 views, "screen_type", _title_ocr_reason),
         },
         "portrait_fallback": _portrait_fallback_diagnostics(portrait),
+        "primary_arbitration": _primary_arbitration_diagnostics(neither),
         "groups": {
             "portrait": _layout_group(portrait),
             "multi": _layout_group(multi),
@@ -1731,6 +1852,27 @@ def render_text(result):
                 f"rank={_format_counter(data['jacket_rank_band'])} "
                 f"bands={_format_counter(data['band_count'])} "
                 f"band_reason={_format_counter(data['band_reason'])}")
+    lines.append("通常neither仲裁診断:")
+    for scope in ("dev", "validation", "dev_validation"):
+        diag = layout["by_scope"][scope]["primary_arbitration"]
+        for status in ("match", "null", "wrong"):
+            data = diag["by_title_status"][status]
+            if not data["records"]:
+                continue
+            lines.append(
+                f"  {scope}/neither/{status}: records={data['records']} "
+                f"record={_format_counter(data['record'])} "
+                f"firing={_format_counter(data['firing'])} "
+                f"reason={_format_counter(data['reason'])} "
+                f"source={_format_counter(data['source'])} "
+                f"jacket_strength={_format_counter(data['jacket_strength'])} "
+                f"ocr_strength={_format_counter(data['ocr_strength'])} "
+                f"ocr_reason={_format_counter(data['ocr_reason'])} "
+                f"distance={_format_counter(data['jacket_distance_band'])} "
+                f"margin={_format_counter(data['jacket_margin_band'])} "
+                f"fallback={_format_counter(data['fallback_executed'])} "
+                f"jacket_selected={_format_counter(data['jacket_selected_status'])} "
+                f"ocr_selected={_format_counter(data['ocr_selected_status'])}")
     return "\n".join(lines)
 
 
