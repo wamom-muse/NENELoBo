@@ -560,6 +560,7 @@ def _title_failure_analysis(views):
         "ocr_truth_phrase_length_band": Counter(),
         "ocr_reason": Counter(),
         "arbitration": Counter(),
+        "primary_arbitration": Counter(),
         "truncated_among_neither": Counter(),
     }
     for view in failures:
@@ -631,6 +632,11 @@ def _title_failure_analysis(views):
             result["ocr_truth_phrase_length_band"]["absent"] += 1
         result["ocr_reason"][_safe_token(title.get("ocr_reason"))] += 1
 
+        primary = (trace.get("arbitration") or {}).get(
+            "primary_arbitration") or {}
+        if primary.get("conflict"):
+            result["primary_arbitration"][
+                _safe_token(primary.get("reason"))] += 1
         jacket_selected, ocr_selected = _selected_titles(trace)
         jacket_wrong = (
             jacket_selected is not None and jacket_selected != truth)
@@ -1618,6 +1624,7 @@ def render_text(result):
             f"reason={_format_counter(data['ocr_reason'])}")
         lines.append(
             f"  仲裁={_format_counter(data['arbitration'])} "
+            f"通常仲裁={_format_counter(data.get('primary_arbitration'))} "
             "候補なし側の切り捨て="
             f"{_format_counter(data['truncated_among_neither'])}")
 
