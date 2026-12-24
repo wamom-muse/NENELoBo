@@ -114,6 +114,43 @@ class ReconstructTraceTest(unittest.TestCase):
         self.assertEqual(prediction["results"][0]["song_title"], None)
         self.assertEqual(prediction["results"][0]["perfect"], 90)
 
+
+    def test_primary_arbitration_ocr_wins_reproduces_final(self):
+        trace = make_trace(
+            jacket={"selected": "Song A", "reason": "accepted",
+                    "candidates": [
+                        {"title": "Song A", "distance": 14},
+                        {"title": "Song C", "distance": 21}]},
+            title={"ocr_selected": "Song B",
+                   "ocr_reason": "levenshtein_close",
+                   "candidates": [{"title": "Song B",
+                                   "method": "levenshtein",
+                                   "distance": 1}]},
+        )
+        trace["master_charts"]["Song B"] = {"MASTER": 100}
+        trace["final"]["results"][0].update(
+            song_title="Song B", song_difficulty="MASTER")
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertFalse(info["changed"])
+        self.assertEqual(prediction["results"][0]["song_title"], "Song B")
+        self.assertEqual(info["title_source"], "ocr")
+
+    def test_primary_arbitration_not_applied_to_multi(self):
+        trace = make_trace(
+            screen_type="multi",
+            jacket={"selected": "Song A", "reason": "accepted",
+                    "candidates": [
+                        {"title": "Song A", "distance": 14},
+                        {"title": "Song C", "distance": 21}]},
+            title={"ocr_selected": "Song B",
+                   "ocr_reason": "levenshtein_close",
+                   "candidates": [{"title": "Song B",
+                                   "method": "levenshtein",
+                                   "distance": 1}]},
+        )
+        prediction, info = trace_cache.reconstruct_trace(trace)
+        self.assertEqual(prediction["results"][0]["song_title"], "Song A")
+
     def test_portrait_agreement_reproduces_final(self):
         trace = make_trace(
             jacket={
