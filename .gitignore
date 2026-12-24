@@ -21,7 +21,3 @@ bot/level/data/
 # 一時チャンネル（temp-channels）のローカル実行時データ（本番はデータボリューム内）
 bot/temp-channels/data/
 
-# ガチャデバッグ用（docs/gacha-debug.md）
-.env.gacha-debug
-gacha-debug-data/
-gacha-debug-assets/
