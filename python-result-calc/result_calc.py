@@ -49,7 +49,9 @@ from jacket_crop import detect_jacket_crop, detect_jacket_crop_with_info
 from name_extract import extract_player_name
 from title_fallback import (
     apply_wide_fallback_screen_guard,
+    is_portrait_image,
     maybe_run_title_fallback,
+    run_portrait_title_fallback,
     run_title_wide_fallback,
 )
 from priority_queue import PriorityGate, QueueFull, QueueTimeout
@@ -1259,6 +1261,18 @@ def _trace_title_fallback(fallback_trace, width, height):
             ocr["search_box"] = normalized_box(
                 ocr["search_box"], width, height)
         traced["ocr"] = ocr
+    portrait = traced.get("portrait")
+    if isinstance(portrait, dict):
+        portrait = dict(portrait)
+        bands = []
+        for band in portrait.get("bands") or []:
+            item = dict(band)
+            if item.get("search_box"):
+                item["search_box"] = normalized_box(
+                    item["search_box"], width, height)
+            bands.append(item)
+        portrait["bands"] = bands
+        traced["portrait"] = portrait
     return traced
 
 
@@ -1509,6 +1523,7 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
     渡す。トレース生成は最終結果を変えず、失敗しても通常応答を返す。
     """
     original_h, original_w = img.shape[:2]
+    original_img = img
     collector = None
     trace_init_error = None
     if trace:
@@ -1934,6 +1949,57 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         if title_fallback.get("jacket_analysis") is not None:
             jacket_analysis = title_fallback["jacket_analysis"]
             jacket_title = title_fallback.get("jacket_title")
+        song_title = jacket_title or ocr_title
+    # portrait 追加フォールバックは multi でないことが確定してから。
+    # 通常・広域で曲名が取れている画像と landscape には触らない。
+    if (not is_multi and not song_title
+            and is_portrait_image(original_img)
+            and title_fallback.get("executed")):
+        try:
+            if collector is not None:
+                with collector.stage("title_portrait_fallback"):
+                    title_fallback = run_portrait_title_fallback(
+                        original_img,
+                        title_fallback,
+                        analyze_title=analyze_song_title,
+                        reader_factory=get_jp_en_reader,
+                        existing_title_analysis=primary_title_analysis,
+                    )
+            else:
+                title_fallback = run_portrait_title_fallback(
+                    original_img,
+                    title_fallback,
+                    analyze_title=analyze_song_title,
+                    reader_factory=get_jp_en_reader,
+                    existing_title_analysis=primary_title_analysis,
+                )
+        except Exception as e:
+            logging.warning(f"portrait曲名フォールバックで例外: {e}")
+            if collector is not None:
+                collector.error("title_portrait_fallback", e)
+        if title_fallback.get("jacket_analysis") is not None:
+            jacket_analysis = title_fallback["jacket_analysis"]
+            jacket_title = title_fallback.get("jacket_title")
+        if title_fallback.get("title_analysis") is not None:
+            title_analysis = title_fallback["title_analysis"]
+            ocr_title = title_fallback.get("ocr_title")
+        if not label_difficulty:
+            label_difficulty = title_fallback.get("label_difficulty")
+        known_candidates = {
+            (c.get("difficulty"), c.get("source"))
+            for c in difficulty_label_candidates
+        }
+        for candidate in title_fallback.get(
+                "difficulty_label_candidates") or []:
+            key = (candidate.get("difficulty"), candidate.get("source"))
+            if key in known_candidates:
+                continue
+            item = dict(candidate)
+            if item.get("box"):
+                item["box"] = normalized_box(
+                    item["box"], original_w, original_h)
+            difficulty_label_candidates.append(item)
+            known_candidates.add(key)
         song_title = jacket_title or ocr_title
     if collector is not None:
         # 有効候補を通常の jacket/title へ反映し、保存済みトレースの

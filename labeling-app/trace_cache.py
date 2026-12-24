@@ -203,6 +203,77 @@ def _select_jacket(candidates, th):
     return best.get("title"), "accepted"
 
 
+def _portrait_agreement_title(trace, overrides):
+    """portrait共同仲裁で採用されたジャケット曲名を再現する。
+
+    本番では portrait かつ曲名nullの場合だけ、距離20以内・
+    margin3以上・上位3位以内のジャケット候補を、OCR候補の
+    裏付け（動的Levenshtein上限以内の最良級、または3文字以上の
+    フレーズ／読み一致）がある場合に採用する。記録された仲裁を
+    そのまま信じず、保存候補で条件を再確認する。ジャケット閾値の
+    上書き時は通常選別を優先し、この特例は使わない。
+    """
+    overrides = overrides or {}
+    if "jacket_max_distance" in overrides or "jacket_min_margin" in overrides:
+        return None
+    fallback = trace.get("title_fallback") or {}
+    portrait = fallback.get("portrait") or {}
+    arbitration = portrait.get("arbitration") or {}
+    if not portrait.get("executed"):
+        return None
+    if arbitration.get("decision") != "accepted":
+        return None
+    if arbitration.get("reason") != "portrait_jacket_ocr_agreement":
+        return None
+    title = arbitration.get("jacket_title")
+    if not title:
+        return None
+    jacket = trace.get("jacket") or {}
+    if jacket.get("reason") != "accepted_portrait_ocr_agreement":
+        return None
+    candidates = sorted(
+        [c for c in jacket.get("candidates") or [] if c.get("title")],
+        key=lambda c: (c.get("distance", 10 ** 9), c.get("title") or ""))
+    own = None
+    rank = None
+    for index, candidate in enumerate(candidates, start=1):
+        if candidate.get("title") == title:
+            own = candidate
+            rank = index
+            break
+    if own is None or rank > 3:
+        return None
+    distance = own.get("distance", 10 ** 9)
+    if distance > 20:
+        return None
+    second = next(
+        (c.get("distance", 10 ** 9) for c in candidates
+         if c.get("title") != title),
+        None)
+    if second is not None and second - distance < 3:
+        return None
+    ocr_candidates = list(
+        (trace.get("title") or {}).get("candidates") or [])
+    for band in portrait.get("bands") or []:
+        ocr_candidates.extend(band.get("candidates") or [])
+    lev = [c for c in ocr_candidates if c.get("method") == "levenshtein"]
+    phrase = any(
+        c.get("title") == title
+        and c.get("method") in ("unique_phrase", "reading")
+        and (c.get("phrase_length") or 0) >= 3
+        for c in ocr_candidates)
+    if phrase:
+        return title
+    own_lev = [c for c in lev if c.get("title") == title]
+    if not own_lev or not lev:
+        return None
+    own_best = min(c.get("distance", 10 ** 9) for c in own_lev)
+    overall_best = min(c.get("distance", 10 ** 9) for c in lev)
+    if own_best <= max(2, len(title) // 3) and own_best <= overall_best + 1:
+        return title
+    return None
+
+
 def _select_title(candidates, th):
     candidates = [c for c in candidates or [] if c.get("title")]
     lev = [c for c in candidates if c.get("method") == "levenshtein"]
@@ -409,6 +480,11 @@ def reconstruct_trace(trace, overrides=None):
     title_trace = trace.get("title") or {}
     ocr_title, ocr_reason = _select_title(
         title_trace.get("candidates"), th)
+    if not jacket_title:
+        portrait_title = _portrait_agreement_title(trace, overrides)
+        if portrait_title:
+            jacket_title = portrait_title
+            jacket_reason = "accepted_portrait_ocr_agreement"
 
     # multi の広域ジャケットは、広域OCR採用候補か通常OCR候補と
     # 一致した場合だけ採用する本番ガードを再構成でも守る。閾値
