@@ -441,6 +441,77 @@ class TitleFallbackTest(unittest.TestCase):
         self.assertEqual(result["trace"]["portrait"]["bands"][0]["variant"],
                          "right_band")
 
+    def _portrait_ocr_only(self, reason, *, jacket_analysis=None):
+        img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
+        fallback = {
+            "executed": True, "selected": None, "jacket_title": None,
+            "ocr_title": None, "jacket_analysis": jacket_analysis,
+            "title_analysis": None, "label_difficulty": None,
+            "difficulty_label_candidates": [],
+            "trace": {"executed": True, "selected": None},
+        }
+
+        class Reader:
+            def readtext(self, _img):
+                return [([[100, 100], [700, 100], [700, 160], [100, 160]],
+                         "Portrait Song", 0.95)]
+
+        return title_fallback.run_portrait_title_fallback(
+            img, fallback,
+            analyze_title=lambda *_args: {
+                "selected": "Portrait Song",
+                "reason": reason,
+                "candidates": [
+                    {"title": "Portrait Song", "method": "levenshtein",
+                     "distance": 2},
+                    {"title": "Other Song", "method": "levenshtein",
+                     "distance": 6},
+                ],
+                "candidate_total": 2, "truncated": False,
+            },
+            reader_factory=lambda: Reader())
+
+    def test_portrait_weak_ocr_reasons_stay_null(self):
+        for reason in ("two_char_phrase", "levenshtein_threshold"):
+            with self.subTest(reason=reason):
+                result = self._portrait_ocr_only(reason)
+                self.assertIsNone(result["selected"])
+                arbitration = result["trace"]["portrait"]["arbitration"]
+                self.assertEqual(arbitration["decision"], "withheld")
+                self.assertEqual(
+                    arbitration["reason"], "portrait_ocr_weak_reason")
+                self.assertEqual(arbitration["ocr_reason"], reason)
+
+    def test_portrait_strong_ocr_reasons_are_accepted(self):
+        for reason in ("unique_phrase", "reading_full",
+                       "levenshtein_close"):
+            with self.subTest(reason=reason):
+                result = self._portrait_ocr_only(reason)
+                self.assertEqual(result["selected"], "Portrait Song")
+                self.assertEqual(
+                    result["trace"]["title_source"], "ocr_portrait")
+
+    def test_portrait_weak_ocr_with_jacket_agreement_is_accepted(self):
+        jacket_analysis = {
+            "selected": None,
+            "reason": "distance_over_threshold",
+            "candidates": [
+                {"title": "Portrait Song", "distance": 18,
+                 "margin_to_second": 4},
+                {"title": "Other Song", "distance": 22},
+            ],
+            "candidate_total": 2, "reference_count": 2,
+            "truncated": False,
+            "thresholds": {"max_distance": 16, "min_margin": 6},
+            "crop": {"frame_bbox": (1100, 760, 1500, 940)},
+        }
+        result = self._portrait_ocr_only(
+            "levenshtein_threshold", jacket_analysis=jacket_analysis)
+        self.assertEqual(result["selected"], "Portrait Song")
+        self.assertEqual(
+            result["trace"]["portrait"]["arbitration"]["reason"],
+            "portrait_jacket_ocr_agreement")
+
     def test_landscape_does_not_run_portrait_fallback(self):
         img = np.full((1080, 1920, 3), (80, 80, 80), dtype=np.uint8)
         fallback = {
