@@ -48,6 +48,17 @@ PORTRAIT_CONTENT_Y_RANGE = (0.22, 0.48)
 PORTRAIT_JACKET_MAX_DISTANCE_WITH_OCR = 20
 PORTRAIT_JACKET_MIN_MARGIN_WITH_OCR = 3
 PORTRAIT_JACKET_MAX_RANK_WITH_OCR = 3
+# 帯OCR単独採用を許す強い読み取り理由。v4診断では誤判定2件が
+# two_char_phrase / levenshtein_threshold の単独採用だったため、
+# 短い断片と動的上限ぎりぎりの近似は共同仲裁の証拠にだけ使う。
+# levenshtein_close は距離1以内、unique_phrase / reading_full は
+# 3文字以上のユニーク断片・読み全文一致が根拠になる。
+PORTRAIT_OCR_STRONG_REASONS = frozenset({
+    "levenshtein_close", "unique_phrase", "reading_full",
+})
+PORTRAIT_OCR_WEAK_REASONS = frozenset({
+    "two_char_phrase", "levenshtein_threshold",
+})
 
 _UI_TOKENS = {
     "RESULT", "SCORE", "COMBO", "FULLCOMBO", "FULL", "CLEAR",
@@ -908,6 +919,7 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
         ) if a
     ]
     portrait_analysis = None
+    weak_portrait_analysis = None
     difficulty_label_candidates = list(
         result.get("difficulty_label_candidates") or [])
     label_difficulty = result.get("label_difficulty")
@@ -953,8 +965,14 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
                 analysis = analyze_title(
                     selected["target"], selected["fragments"])
                 ocr_analyses.append(analysis)
-                if analysis.get("selected"):
+                if analysis.get("selected") and analysis.get(
+                        "reason") in PORTRAIT_OCR_STRONG_REASONS:
                     portrait_analysis = analysis
+                elif analysis.get("selected") and (
+                        weak_portrait_analysis is None):
+                    # 弱い単独採用は確定せず、次帯の強い読み取りと
+                    # ジャケット共同仲裁の証拠としてだけ残す。
+                    weak_portrait_analysis = analysis
             portrait_trace["bands"].append({
                 "variant": band["variant"],
                 "search_box": band["box"],
@@ -1027,6 +1045,17 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
             }
         trace["selected"] = title
         trace["title_source"] = "jacket_portrait_ocr_agreement"
+    elif weak_portrait_analysis is not None:
+        arbitration = {
+            **arbitration,
+            "decision": "withheld",
+            "reason": "portrait_ocr_weak_reason",
+            "ocr_agreement": False,
+            "agreement_source": None,
+            "ocr_selected_title": weak_portrait_analysis.get("selected"),
+            "ocr_reason": weak_portrait_analysis.get("reason"),
+        }
+        portrait_trace["arbitration"] = arbitration
 
     result["label_difficulty"] = label_difficulty
     result["difficulty_label_candidates"] = difficulty_label_candidates
