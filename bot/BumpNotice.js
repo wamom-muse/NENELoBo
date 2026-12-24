@@ -9,7 +9,7 @@ import { calculateCombinationProbability } from './gacha.js';
 import {
   normalizeCatalog,
   isCatalogFresh,
-  selectActiveGacha,
+  rankActiveGachas,
   drawTen,
   normalizeSeasonState,
   applyDrawResults,
@@ -522,6 +522,45 @@ function emojiForRarity(rarity) {
   }
 }
 
+// 想いのカケラ・純結晶・ガチャシール券の絵文字（任意設定）。
+// 未設定なら従来のテキスト表記にフォールバックする。
+function fragmentLabel() {
+  return process.env.EMOJI_FRAGMENT ? `${process.env.EMOJI_FRAGMENT}想いのカケラ` : '想いのカケラ';
+}
+
+function crystalLabel() {
+  return process.env.EMOJI_CRYSTAL ? `${process.env.EMOJI_CRYSTAL}純結晶` : '純結晶';
+}
+
+// 券の短い表記（シール残高行・累計行用）。絵文字があれば絵文字、無ければ色名。
+function ticketShortLabel(ticketType) {
+  if (ticketType === 'limited') return process.env.EMOJI_TICKET_LIMITED || 'ピンク';
+  return process.env.EMOJI_TICKET_NORMAL || '緑';
+}
+
+// 券の長い表記（精算行用）。絵文字があれば絵文字＋名前、無ければ名前のみ。
+function ticketLongLabel(ticketType) {
+  const name = ticketType === 'limited' ? '限定ガチャシール券' : 'ガチャシール券';
+  const emoji = ticketType === 'limited'
+    ? process.env.EMOJI_TICKET_LIMITED
+    : process.env.EMOJI_TICKET_NORMAL;
+  return emoji ? `${emoji}${name}` : name;
+}
+
+// 終了日時を JST の M/D HH:mm 形式にする（ヘッダーの分類行用）。
+function formatEndAtJst(endAtMs) {
+  const parts = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(endAtMs));
+  const get = (type) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${get('month')}/${get('day')} ${get('hour')}:${get('minute')}`;
+}
+
 function formatSettlementLines(events) {
   const lines = [];
   for (const event of events) {
@@ -529,12 +568,14 @@ function formatSettlementLines(events) {
     for (const card of event.exchanged) {
       parts.push(`天井交換 ${formatCardName(card)}`);
     }
-    const ticketsUsed = event.ticketsUsed.normal + event.ticketsUsed.limited;
-    if (ticketsUsed > 0) parts.push(`券${ticketsUsed}枚使用`);
-    if (event.ticketsGained > 0) {
-      parts.push(`${event.ticketType === 'limited' ? '限定' : ''}ガチャシール券+${event.ticketsGained}枚`);
+    for (const ticketType of ['normal', 'limited']) {
+      const used = event.ticketsUsed[ticketType];
+      if (used > 0) parts.push(`${ticketLongLabel(ticketType)}${used}枚使用`);
     }
-    if (event.fragmentsGained > 0) parts.push(`想いのカケラ+${event.fragmentsGained}`);
+    if (event.ticketsGained > 0) {
+      parts.push(`${ticketLongLabel(event.ticketType)}+${event.ticketsGained}枚`);
+    }
+    if (event.fragmentsGained > 0) parts.push(`${fragmentLabel()}+${event.fragmentsGained}`);
     if (parts.length > 0) {
       lines.push(`🧾 精算「${event.gachaName}」: ${parts.join(' / ')}`);
     }
@@ -542,7 +583,48 @@ function formatSettlementLines(events) {
   return lines;
 }
 
-export async function runLinkedBumpGacha(mainChannel, { nowMs = Date.now(), random = Math.random } = {}) {
+// 1投稿にまとめて送り、カード絵文字を左上から1枚ずつ編集で開示する。
+// 編集間隔はDiscordのレートリミットに配慮して既定950ms/枚。
+// 編集に失敗しても最終形が必ず届くよう、失敗時は最終内容を送り直す。
+async function sendWithReveal(mainChannel, { headerLines, emojis, restLines, revealIntervalMs, sleep }) {
+  const maskedRows = (revealedCount) => {
+    const cells = emojis.map((emoji, i) => (i < revealedCount ? emoji : '？'));
+    return [cells.slice(0, 5).join(' '), cells.slice(5).join(' ')];
+  };
+  const finalContent = [
+    ...headerLines,
+    ...maskedRows(emojis.length),
+    ...restLines,
+  ].join('\n');
+
+  if (!mainChannel) return null;
+  if (!(revealIntervalMs > 0) || emojis.length === 0) {
+    return mainChannel.send(finalContent);
+  }
+
+  let message;
+  try {
+    message = await mainChannel.send([...headerLines, ...maskedRows(0)].join('\n'));
+    for (let revealed = 1; revealed <= emojis.length; revealed++) {
+      await sleep(revealIntervalMs);
+      const content = revealed === emojis.length
+        ? finalContent
+        : [...headerLines, ...maskedRows(revealed)].join('\n');
+      await message.edit(content);
+    }
+    return message;
+  } catch (err) {
+    console.error('❌ ガチャ結果の開示編集に失敗したため、最終形を送り直します:', err);
+    return mainChannel.send(finalContent);
+  }
+}
+
+export async function runLinkedBumpGacha(mainChannel, {
+  nowMs = Date.now(),
+  random = Math.random,
+  revealIntervalMs = 950,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
   const filePath = bumpGachaCountFile();
   const isNewYearFile = !fs.existsSync(filePath);
   const state = normalizeSeasonState(readJsonFile(filePath));
@@ -563,22 +645,33 @@ export async function runLinkedBumpGacha(mainChannel, { nowMs = Date.now(), rand
     headerLines.push('あけましておめでとうございます！年が変わったのでBumpガチャのカウントをリセットしました。');
     headerLines.push('今年から実際のプロセカのガチャと連動します。');
   }
+
+  // 選択ガチャの分類行。未所持PU数は抽選前の所持状態で数える。
+  const ranked = catalogUsable ? rankActiveGachas(catalog, nowMs, state.ownedCardIds) : [];
+  const selected = ranked[0] ?? null;
+  const gacha = selected?.gacha ?? null;
+  if (selected) {
+    headerLines.push(
+      `-# [${selected.categoryLabel}] ${gacha.name}`
+      + `（未所持PU ${selected.unownedPickupCount}/${selected.pickupCount}`
+      + `・星4率${gacha.rates.rarity_4 ?? '?'}%・${formatEndAtJst(gacha.endAt)}まで）`,
+    );
+  }
   headerLines.push(...settlementLines);
 
-  const gacha = catalogUsable ? selectActiveGacha(catalog, nowMs, state.ownedCardIds) : null;
   const entry = gacha ? ensureSealEntry(state, gacha, catalog) : null;
   const draw = gacha
     ? drawTen({ catalog, gacha, bonusPoints: entry.bonusPoints, random })
     : null;
 
   const detailLines = [];
+  let emojis = [];
   if (gacha && draw) {
     entry.bonusPoints = draw.bonusPoints;
     entry.seals += 10;
     const { fragmentsGained, crystalsGained } = applyDrawResults(state, draw.results);
 
-    const emojis = draw.results.map((card) => emojiForRarity(card.rarity));
-    detailLines.push(emojis.slice(0, 5).join(' '), emojis.slice(5).join(' '));
+    emojis = draw.results.map((card) => emojiForRarity(card.rarity));
     for (const card of draw.results) {
       if (card.rarity === 'rarity_4' || card.rarity === 'rarity_birthday' || card.isNew) {
         const marks = [card.isPickup ? 'PU' : null, card.isNew ? 'NEW' : null]
@@ -591,13 +684,16 @@ export async function runLinkedBumpGacha(mainChannel, { nowMs = Date.now(), rand
         ? '🎁 ガチャボーナス100P到達！ピックアップ確定'
         : '🎁 ガチャボーナス50P到達！星4確定');
     }
-    detailLines.push(`🎟 「${gacha.name}」シール ${entry.seals}/300（券 緑${state.tickets.normal}・ピンク${state.tickets.limited}）`);
+    detailLines.push(
+      `🎟 「${gacha.name}」シール ${entry.seals}/300`
+      + `（券 ${ticketShortLabel('normal')}${state.tickets.normal}・${ticketShortLabel('limited')}${state.tickets.limited}）`,
+    );
     if (draw.bonusEligible) {
       detailLines.push(`ガチャボーナス ${entry.bonusPoints}/100P`);
     }
     const gains = [];
-    if (fragmentsGained > 0) gains.push(`想いのカケラ+${fragmentsGained}`);
-    if (crystalsGained > 0) gains.push(`純結晶+${crystalsGained}`);
+    if (fragmentsGained > 0) gains.push(`${fragmentLabel()}+${fragmentsGained}`);
+    if (crystalsGained > 0) gains.push(`${crystalLabel()}+${crystalsGained}`);
     if (gains.length > 0) detailLines.push(`被り変換: ${gains.join(' / ')}`);
   } else {
     // フォールバック: 現行の絵文字抽選（シール付与なし）。
@@ -622,45 +718,56 @@ export async function runLinkedBumpGacha(mainChannel, { nowMs = Date.now(), rand
     state.star3Total += star3Count;
     state.star4Total += star4Count;
     state.star4ConstantTotal += star4Count;
-    const emojis = [
+    emojis = [
       ...Array(star2Count).fill(emojiForRarity('rarity_2')),
       ...Array(star3Count).fill(emojiForRarity('rarity_3')),
       ...Array(star4Count).fill(emojiForRarity('rarity_4')),
     ];
-    detailLines.push(emojis.slice(0, 5).join(' '), emojis.slice(5).join(' '));
     detailLines.push('（カタログ取得できないため簡易抽選。シールは付きません）');
   }
 
   writeJsonFile(filePath, state);
 
-  const summaryLines = [
-    'Bumpガチャ累計',
-    `> 星1..............${state.star1Total}枚`,
-    `> 星2..............${state.star2Total}枚`,
-    `> 星3..............${state.star3Total}枚`,
-    `> 星4..............${state.star4Total}枚（PU ${state.star4PickupTotal}枚）`,
-  ];
+  // 累計は小さく表示する（> -# ）。星1は0枚なら行を出さない
+  // （これまでガチャに星1は登場していないが、今後あり得るため）。
+  const summaryLines = ['Bumpガチャ累計'];
+  if (state.star1Total > 0) {
+    summaryLines.push(`> -# 星1..............${state.star1Total}枚`);
+  }
+  summaryLines.push(
+    `> -# 星2..............${state.star2Total}枚`,
+    `> -# 星3..............${state.star3Total}枚`,
+    `> -# 星4..............${state.star4Total}枚（PU ${state.star4PickupTotal}枚）`,
+  );
   if (catalogUsable) {
     const stats = collectionStats(state, catalog, nowMs);
     const fmt = (c) => `${c.owned}/${c.denominator}（${c.rate.toFixed(1)}%）`;
     summaryLines.push(
-      `> 収集率 全体......${fmt(stats.total)}`,
-      `> 収集率 星4.......${fmt(stats.star4)}`,
-      `> 収集率 恒常星4...${fmt(stats.normalStar4)}`,
-      `> 収集率 限定星4...${fmt(stats.limitedStar4)}`,
+      `> -# 収集率 全体......${fmt(stats.total)}`,
+      `> -# 収集率 星4.......${fmt(stats.star4)}`,
+      `> -# 収集率 恒常星4...${fmt(stats.normalStar4)}`,
+      `> -# 収集率 限定星4...${fmt(stats.limitedStar4)}`,
     );
   }
   summaryLines.push(
-    `> 想いのカケラ.....${state.fragments}個`,
-    `> 純結晶...........${state.crystals}個`,
-    `> ガチャシール券...緑${state.tickets.normal}枚・ピンク${state.tickets.limited}枚`,
+    `> -# ${fragmentLabel()}.....${state.fragments}個`,
+    `> -# ${crystalLabel()}...........${state.crystals}個`,
+    `> -# ガチャシール券...${ticketShortLabel('normal')}${state.tickets.normal}枚・${ticketShortLabel('limited')}${state.tickets.limited}枚`,
   );
 
-  if (mainChannel) {
-    await mainChannel.send(headerLines.join('\n'));
-    await mainChannel.send(detailLines.join('\n'));
-    await mainChannel.send(summaryLines.join('\n'));
+  const restLines = [...detailLines, ...summaryLines];
+  if (gacha && draw) {
+    // 連動時は1投稿＋編集で1枚ずつ開示する。
+    return sendWithReveal(mainChannel, {
+      headerLines, emojis, restLines, revealIntervalMs, sleep,
+    });
   }
+  // フォールバックは開示演出なしで1投稿にまとめる。
+  if (mainChannel) {
+    const rows = [emojis.slice(0, 5).join(' '), emojis.slice(5).join(' ')];
+    return mainChannel.send([...headerLines, ...rows, ...restLines].join('\n'));
+  }
+  return null;
 }
 
 let bumpHandlerRegistered = false;
