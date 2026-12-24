@@ -6,6 +6,18 @@ import path from 'path';
 import fetch from 'node-fetch';
 import { EmbedBuilder, Events } from 'discord.js';
 import { calculateCombinationProbability } from './gacha.js';
+import {
+  normalizeCatalog,
+  isCatalogFresh,
+  selectActiveGacha,
+  drawTen,
+  normalizeSeasonState,
+  applyDrawResults,
+  ensureSealEntry,
+  settleEndedGachas,
+  collectionStats,
+  formatCardName,
+} from './bump-gacha.js';
 
 // 状態は共有データボリューム（/app/data）に置く。コンテナを再作成しても
 // ここが残るので、再起動時はこの状態から監視・通知を復元する。
@@ -317,6 +329,17 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
     console.error('❗ MAIN_BUMP_CHANNEL_ID が見つかりません。');
   }
 
+  // ④ ガチャ。2027年シーズンからは実プロセカ連動、2026年以前は現行方式。
+  const jstYear = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' })).getFullYear();
+  if (jstYear >= 2027) {
+    await runLinkedBumpGacha(mainChannel);
+  } else {
+    await runLegacyBumpGacha(mainChannel);
+  }
+}
+
+// 2026年以前の現行方式（絵文字抽選＋Bump回数による特別枠）。
+async function runLegacyBumpGacha(mainChannel) {
   // ④ ガチャ結果を確認
   let specialMessage = '';
   if (!fs.existsSync(bumpGachaCountFile())) {
@@ -463,6 +486,180 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
 
   if (mainChannel) {
     await mainChannel.send(summaryText);
+  }
+}
+
+// --- 2027年シーズン: 実プロセカ連動Bumpガチャ ---
+
+const GACHA_CATALOG_PATH = process.env.BUMP_GACHA_CATALOG_PATH || '/app/assets/gacha-catalog.json';
+let catalogCache = { mtimeMs: null, catalog: null };
+
+// カタログは mtime が変わったときだけ読み直す。読めなければ null
+// （呼び出し側は絵文字抽選へフォールバックし、Bump通知は止めない）。
+function loadGachaCatalog() {
+  try {
+    const stat = fs.statSync(GACHA_CATALOG_PATH);
+    if (catalogCache.mtimeMs === stat.mtimeMs) return catalogCache.catalog;
+    const raw = JSON.parse(fs.readFileSync(GACHA_CATALOG_PATH, 'utf-8'));
+    catalogCache = { mtimeMs: stat.mtimeMs, catalog: normalizeCatalog(raw) };
+    return catalogCache.catalog;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      console.error('❌ ガチャカタログの読み込みに失敗しました:', err);
+    }
+    catalogCache = { mtimeMs: null, catalog: null };
+    return null;
+  }
+}
+
+function emojiForRarity(rarity) {
+  switch (rarity) {
+    case 'rarity_1': return process.env.EMOJI_STAR1 || '☆';
+    case 'rarity_2': return process.env.EMOJI_STAR2 || '★2';
+    case 'rarity_3': return process.env.EMOJI_STAR3 || '★3';
+    case 'rarity_birthday': return process.env.EMOJI_BIRTHDAY || '🎂';
+    default: return process.env.EMOJI_STAR4 || '★4';
+  }
+}
+
+function formatSettlementLines(events) {
+  const lines = [];
+  for (const event of events) {
+    const parts = [];
+    for (const card of event.exchanged) {
+      parts.push(`天井交換 ${formatCardName(card)}`);
+    }
+    const ticketsUsed = event.ticketsUsed.normal + event.ticketsUsed.limited;
+    if (ticketsUsed > 0) parts.push(`券${ticketsUsed}枚使用`);
+    if (event.ticketsGained > 0) {
+      parts.push(`${event.ticketType === 'limited' ? '限定' : ''}ガチャシール券+${event.ticketsGained}枚`);
+    }
+    if (event.fragmentsGained > 0) parts.push(`想いのカケラ+${event.fragmentsGained}`);
+    if (parts.length > 0) {
+      lines.push(`🧾 精算「${event.gachaName}」: ${parts.join(' / ')}`);
+    }
+  }
+  return lines;
+}
+
+export async function runLinkedBumpGacha(mainChannel, { nowMs = Date.now(), random = Math.random } = {}) {
+  const filePath = bumpGachaCountFile();
+  const isNewYearFile = !fs.existsSync(filePath);
+  const state = normalizeSeasonState(readJsonFile(filePath));
+  state.count += 1;
+  const currentCount = state.count;
+
+  const catalog = loadGachaCatalog();
+  const catalogUsable = catalog && isCatalogFresh(catalog, nowMs);
+
+  // 終了したガチャのシール精算を先に行う（カタログが無くても
+  // 状態のスナップショットだけで精算できる）。
+  const settlementLines = formatSettlementLines(
+    settleEndedGachas(state, nowMs, catalogUsable ? catalog : null),
+  );
+
+  const headerLines = [`Bumpガチャ${currentCount}回目`];
+  if (isNewYearFile) {
+    headerLines.push('あけましておめでとうございます！年が変わったのでBumpガチャのカウントをリセットしました。');
+    headerLines.push('今年から実際のプロセカのガチャと連動します。');
+  }
+  headerLines.push(...settlementLines);
+
+  const gacha = catalogUsable ? selectActiveGacha(catalog, nowMs, state.ownedCardIds) : null;
+  const entry = gacha ? ensureSealEntry(state, gacha, catalog) : null;
+  const draw = gacha
+    ? drawTen({ catalog, gacha, bonusPoints: entry.bonusPoints, random })
+    : null;
+
+  const detailLines = [];
+  if (gacha && draw) {
+    entry.bonusPoints = draw.bonusPoints;
+    entry.seals += 10;
+    const { fragmentsGained, crystalsGained } = applyDrawResults(state, draw.results);
+
+    const emojis = draw.results.map((card) => emojiForRarity(card.rarity));
+    detailLines.push(emojis.slice(0, 5).join(' '), emojis.slice(5).join(' '));
+    for (const card of draw.results) {
+      if (card.rarity === 'rarity_4' || card.rarity === 'rarity_birthday' || card.isNew) {
+        const marks = [card.isPickup ? 'PU' : null, card.isNew ? 'NEW' : null]
+          .filter(Boolean).join('・');
+        detailLines.push(`${formatCardName(card)}${marks ? `（${marks}）` : ''}`);
+      }
+    }
+    for (const event of draw.bonusEvents) {
+      detailLines.push(event.kind === 'pickup'
+        ? '🎁 ガチャボーナス100P到達！ピックアップ確定'
+        : '🎁 ガチャボーナス50P到達！星4確定');
+    }
+    detailLines.push(`🎟 「${gacha.name}」シール ${entry.seals}/300（券 緑${state.tickets.normal}・ピンク${state.tickets.limited}）`);
+    if (draw.bonusEligible) {
+      detailLines.push(`ガチャボーナス ${entry.bonusPoints}/100P`);
+    }
+    const gains = [];
+    if (fragmentsGained > 0) gains.push(`想いのカケラ+${fragmentsGained}`);
+    if (crystalsGained > 0) gains.push(`純結晶+${crystalsGained}`);
+    if (gains.length > 0) detailLines.push(`被り変換: ${gains.join(' / ')}`);
+  } else {
+    // フォールバック: 現行の絵文字抽選（シール付与なし）。
+    console.warn('⚠️ ガチャカタログが使えないため簡易抽選にフォールバックします');
+    let star2Count = 0;
+    let star3Count = 0;
+    let star4Count = 0;
+    for (let i = 0; i < 9; i++) {
+      const rand = random() * 100;
+      if (rand < 88.5) star2Count++;
+      else if (rand < 97) star3Count++;
+      else star4Count++;
+    }
+    const rand = random() * 100;
+    if (star2Count === 9) {
+      if (rand < 97) star3Count++;
+      else star4Count++;
+    } else if (rand < 88.5) star2Count++;
+    else if (rand < 97) star3Count++;
+    else star4Count++;
+    state.star2Total += star2Count;
+    state.star3Total += star3Count;
+    state.star4Total += star4Count;
+    state.star4ConstantTotal += star4Count;
+    const emojis = [
+      ...Array(star2Count).fill(emojiForRarity('rarity_2')),
+      ...Array(star3Count).fill(emojiForRarity('rarity_3')),
+      ...Array(star4Count).fill(emojiForRarity('rarity_4')),
+    ];
+    detailLines.push(emojis.slice(0, 5).join(' '), emojis.slice(5).join(' '));
+    detailLines.push('（カタログ取得できないため簡易抽選。シールは付きません）');
+  }
+
+  writeJsonFile(filePath, state);
+
+  const summaryLines = [
+    'Bumpガチャ累計',
+    `> 星1..............${state.star1Total}枚`,
+    `> 星2..............${state.star2Total}枚`,
+    `> 星3..............${state.star3Total}枚`,
+    `> 星4..............${state.star4Total}枚（PU ${state.star4PickupTotal}枚）`,
+  ];
+  if (catalogUsable) {
+    const stats = collectionStats(state, catalog, nowMs);
+    const fmt = (c) => `${c.owned}/${c.denominator}（${c.rate.toFixed(1)}%）`;
+    summaryLines.push(
+      `> 収集率 全体......${fmt(stats.total)}`,
+      `> 収集率 星4.......${fmt(stats.star4)}`,
+      `> 収集率 恒常星4...${fmt(stats.normalStar4)}`,
+      `> 収集率 限定星4...${fmt(stats.limitedStar4)}`,
+    );
+  }
+  summaryLines.push(
+    `> 想いのカケラ.....${state.fragments}個`,
+    `> 純結晶...........${state.crystals}個`,
+    `> ガチャシール券...緑${state.tickets.normal}枚・ピンク${state.tickets.limited}枚`,
+  );
+
+  if (mainChannel) {
+    await mainChannel.send(headerLines.join('\n'));
+    await mainChannel.send(detailLines.join('\n'));
+    await mainChannel.send(summaryLines.join('\n'));
   }
 }
 

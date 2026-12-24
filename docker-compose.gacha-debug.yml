@@ -1,0 +1,33 @@
+# ガチャ機能だけのデバッグ用構成（docs/gacha-debug.md 参照）。
+# 本番の docker-compose.prod.yml とは完全に分離し、状態・カタログとも
+# デバッグ専用ディレクトリを使う。本番データには触らない。
+#
+#   cp .env.gacha-debug.example .env.gacha-debug  # トークンを入れる
+#   docker compose -f docker-compose.gacha-debug.yml up -d --build
+services:
+  # マージ前は本番イメージにカタログ生成が入っていないため、ソースからbuildする。
+  # 書き込み先は本番assetsと分けた ./gacha-debug-assets。
+  assetdata-downloader:
+    build:
+      context: ./assetdata-downloader
+    volumes:
+      - ./gacha-debug-assets:/app/assets
+    restart: unless-stopped
+
+  gacha-debug-bot:
+    build:
+      context: ./bot
+      dockerfile: Dockerfile.gacha-debug
+    env_file:
+      - .env.gacha-debug
+    environment:
+      # 安全装置（gacha-debug-bot.js がこの2つの明示設定を要求する）
+      GACHA_DEBUG: "1"
+      BUMP_DATA_DIR: /app/data
+      BUMP_GACHA_CATALOG_PATH: /app/assets/gacha-catalog.json
+    volumes:
+      - ./gacha-debug-data:/app/data
+      - ./gacha-debug-assets:/app/assets:ro
+    depends_on:
+      - assetdata-downloader
+    restart: unless-stopped

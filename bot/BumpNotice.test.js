@@ -14,6 +14,33 @@ for (const slot of ['0', '3', '6', '9', '12', '15', '18', '22']) {
   process.env[`THREAD_WEEKDAY_${slot}`] = 'thread-channel';
   process.env[`THREAD_HOLIDAY_${slot}`] = 'thread-channel';
 }
+// 連動ガチャのカタログ（2027-01-01 12:00 JST 時点のフィクスチャ）
+const LINKED_NOW = Date.UTC(2027, 0, 1, 3, 0, 0);
+const catalogPath = path.join(dataDir, 'gacha-catalog.json');
+fs.writeFileSync(catalogPath, JSON.stringify({
+  version: 1,
+  generatedAt: LINKED_NOW,
+  characters: { 10: '星乃一歌' },
+  cards: [
+    { id: 1, rarity: 'rarity_4', prefix: '恒常PU', characterId: 10, supplyType: 'normal', releaseAt: LINKED_NOW - 1000 },
+    { id: 2, rarity: 'rarity_4', prefix: '限定PU', characterId: 10, supplyType: 'term_limited', releaseAt: LINKED_NOW - 1000 },
+    { id: 4, rarity: 'rarity_3', prefix: '星3', characterId: 10, supplyType: 'normal', releaseAt: LINKED_NOW - 1000 },
+    { id: 5, rarity: 'rarity_2', prefix: '星2', characterId: 10, supplyType: 'normal', releaseAt: LINKED_NOW - 1000 },
+  ],
+  gachas: [{
+    id: 100, name: '恒常ガチャ', startAt: LINKED_NOW - 1000, endAt: LINKED_NOW + 100000,
+    rates: { rarity_2: 88.5, rarity_3: 8.5, rarity_4: 3 },
+    pickupCardIds: [1],
+    details: [
+      { cardId: 1, weight: 400000 },
+      { cardId: 4, weight: 1000 },
+      { cardId: 5, weight: 1000 },
+    ],
+    behaviors: [{ type: 'normal', costResourceType: 'jewel', costResourceQuantity: 3000 }],
+  }],
+  everInGachaCardIds: [1, 2, 4, 5],
+}));
+process.env.BUMP_GACHA_CATALOG_PATH = catalogPath;
 delete process.env.TO_TTS_BOT_IP;
 delete process.env.TTS_BUMP_SERVER_SECRET;
 
@@ -22,7 +49,8 @@ const {
   decideBumpRestore,
   notifyTtsBump,
   setupNextBumpOnStartup,
-  stopBumpCountdown
+  stopBumpCountdown,
+  runLinkedBumpGacha
 } = await import('./BumpNotice.js');
 
 const stateFile = path.join(dataDir, 'Nextbump.json');
@@ -271,4 +299,44 @@ test('notifyTtsBump: 宛先未設定なら送信しない', async () => {
   );
   assert.equal(ok, false);
   assert.equal(called, false);
+});
+
+test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通る', async () => {
+  const jstYear = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' })).getFullYear();
+  const gachaStateFile = path.join(dataDir, `bumpGachaCount${jstYear}.json`);
+  // 終了済み限定ガチャのシール300枚（天井交換待ち）を仕込む
+  fs.writeFileSync(gachaStateFile, JSON.stringify({
+    version: 2,
+    count: 30,
+    ownedCardIds: [],
+    tickets: { normal: 0, limited: 0 },
+    gachaSeals: {
+      101: {
+        name: '終わった限定ガチャ',
+        endAt: LINKED_NOW - 1,
+        ticketType: 'limited',
+        seals: 300,
+        bonusPoints: 0,
+        convertedTickets: 0,
+        pickupCards: [{ cardId: 2, supplyType: 'term_limited' }],
+      },
+    },
+  }));
+
+  const sent = [];
+  const channel = { async send(text) { sent.push(text); } };
+  await runLinkedBumpGacha(channel, { nowMs: LINKED_NOW, random: () => 0 });
+
+  const all = sent.join('\n');
+  assert.match(all, /Bumpガチャ31回目/);
+  assert.match(all, /精算「終わった限定ガチャ」: 天井交換 \[★4\] 限定PU 星乃一歌/);
+  assert.match(all, /シール 10\/300/);
+  assert.match(all, /収集率 全体/);
+
+  const saved = JSON.parse(fs.readFileSync(gachaStateFile, 'utf-8'));
+  assert.equal(saved.count, 31);
+  assert.ok(saved.ownedCardIds.includes(2)); // 天井交換で入手
+  assert.equal(saved.gachaSeals['100'].seals, 10);
+  assert.equal(saved.gachaSeals['100'].bonusPoints, 5); // 10回×0.5P
+  assert.equal(saved.gachaSeals['101'], undefined); // 精算済みは消える
 });
