@@ -202,6 +202,125 @@ def _select_jacket(candidates, th):
             return None, "margin_too_small"
     return best.get("title"), "accepted"
 
+OCR_STRONG_REASONS = frozenset({
+    "levenshtein_close", "unique_phrase", "reading_full",
+})
+OCR_WEAK_REASONS = frozenset({
+    "two_char_phrase", "levenshtein_threshold",
+})
+
+
+def arbitrate_title_candidates(*, jacket_title, jacket_candidates,
+                               ocr_title, ocr_reason, ocr_candidates):
+    """通常singleのジャケット/OCR競合を共同仲裁する。
+
+    競合が無い場合（一致・片方だけ）は従来通り。競合時は
+    ジャケット距離/marginとOCR採用理由から強弱を見て、明確な
+    場合だけ勝者を決め、拮抗・両弱は誤判定よりnullを優先する。
+    medleyはcalc側でsingleと区別できないため同じ扱いになる。
+    """
+    ordered = sorted(
+        [c for c in jacket_candidates or [] if c.get("title")],
+        key=lambda c: (c.get("distance", 10 ** 9), c.get("title") or ""))
+    jacket_distance = jacket_margin = jacket_rank = None
+    for index, candidate in enumerate(ordered, start=1):
+        if candidate.get("title") == jacket_title:
+            jacket_distance = candidate.get("distance")
+            jacket_rank = index
+            others = [c.get("distance", 10 ** 9) for c in ordered
+                      if c.get("title") != jacket_title]
+            if others and jacket_distance is not None:
+                jacket_margin = min(others) - jacket_distance
+            break
+    ocr_distance = ocr_phrase_length = None
+    for candidate in ocr_candidates or []:
+        if candidate.get("title") != ocr_title:
+            continue
+        if candidate.get("method") == "levenshtein":
+            distance = candidate.get("distance")
+            if distance is not None and (
+                    ocr_distance is None or distance < ocr_distance):
+                ocr_distance = distance
+        length = candidate.get("phrase_length")
+        if length is not None and (
+                ocr_phrase_length is None or length > ocr_phrase_length):
+            ocr_phrase_length = length
+    jacket_score = None
+    if jacket_distance is not None:
+        jacket_score = round(
+            max(0, 16 - jacket_distance)
+            + min(jacket_margin or 0, 16) * 0.5, 3)
+    ocr_score = None
+    if ocr_reason == "levenshtein_close":
+        ocr_score = 16 - (ocr_distance or 0)
+    elif ocr_reason == "unique_phrase":
+        ocr_score = 14 + min(ocr_phrase_length or 3, 6) * 0.5
+    elif ocr_reason == "reading_full":
+        ocr_score = 15 + min(ocr_phrase_length or 3, 6) * 0.5
+    elif ocr_reason == "levenshtein_threshold":
+        ocr_score = 8 - (ocr_distance or 0) * 0.5
+    elif ocr_reason == "two_char_phrase":
+        ocr_score = 6
+    result = {
+        "selected": jacket_title or ocr_title,
+        "source": "jacket" if jacket_title else "ocr" if ocr_title else None,
+        "decision": "accepted" if (jacket_title or ocr_title) else "none",
+        "reason": "agreement" if jacket_title and jacket_title == ocr_title
+                  else "single_source" if (jacket_title or ocr_title)
+                  else "neither_selected",
+        "conflict": bool(jacket_title and ocr_title
+                         and jacket_title != ocr_title),
+        "jacket_score": jacket_score,
+        "ocr_score": ocr_score,
+        "jacket_distance": jacket_distance,
+        "jacket_margin": jacket_margin,
+        "jacket_rank": jacket_rank,
+        "ocr_distance": ocr_distance,
+        "ocr_phrase_length": ocr_phrase_length,
+    }
+    if not result["conflict"]:
+        return result
+    ocr_strong = ocr_reason in OCR_STRONG_REASONS
+    ocr_weak = ocr_reason in OCR_WEAK_REASONS
+    jacket_strong = (
+        jacket_distance is not None and jacket_distance <= 8
+        and (jacket_margin or 0) >= 10)
+    jacket_weak = (
+        jacket_distance is None or jacket_distance >= 12
+        or (jacket_margin or 0) <= 8)
+    if ocr_strong and jacket_weak:
+        selected, source, reason = ocr_title, "ocr", "ocr_strong_jacket_weak"
+    elif jacket_strong and not ocr_strong:
+        selected, source, reason = (
+            jacket_title, "jacket", "jacket_strong_ocr_weak")
+    elif ocr_strong and jacket_strong:
+        if jacket_distance <= 6 and (jacket_margin or 0) >= 12:
+            selected, source, reason = (
+                jacket_title, "jacket", "jacket_very_strong")
+        elif (ocr_distance == 0 or ocr_reason == "reading_full") \
+                and jacket_distance >= 10:
+            selected, source, reason = ocr_title, "ocr", "ocr_exact"
+        else:
+            selected, source, reason = None, None, "conflict_both_strong"
+    elif ocr_weak and jacket_weak:
+        selected, source, reason = None, None, "conflict_both_weak"
+    elif jacket_score is not None and ocr_score is not None \
+            and abs(jacket_score - ocr_score) >= 5:
+        if jacket_score > ocr_score:
+            selected, source, reason = jacket_title, "jacket", "score_jacket"
+        else:
+            selected, source, reason = ocr_title, "ocr", "score_ocr"
+    else:
+        selected, source, reason = None, None, "conflict_close_scores"
+    result.update({
+        "selected": selected,
+        "source": source,
+        "decision": "accepted" if selected else "withheld",
+        "reason": reason,
+    })
+    return result
+
+
 
 def _portrait_agreement_title(trace, overrides):
     """portrait共同仲裁で採用されたジャケット曲名を再現する。
@@ -523,9 +642,26 @@ def reconstruct_trace(trace, overrides=None):
             jacket_reason = (
                 "wide_fallback_jacket_requires_ocr_agreement")
 
+    # 通常singleの競合仲裁を再現する。portrait（aspect<1）・multi・
+    # 広域フォールバック実行時は本番でも適用しない。
+    aspect = (trace.get("image") or {}).get("aspect_ratio")
+    primary_arbitration = None
+    if (screen_type not in ("versus", "multi")
+            and not fallback_trace.get("executed")
+            and not (aspect is not None and aspect < 1)):
+        primary_arbitration = arbitrate_title_candidates(
+            jacket_title=jacket_title,
+            jacket_candidates=jacket.get("candidates"),
+            ocr_title=ocr_title,
+            ocr_reason=ocr_reason,
+            ocr_candidates=title_trace.get("candidates"),
+        )
     if screen_type == "versus":
         title = jacket_title
         title_source = "jacket" if title else None
+    elif primary_arbitration and primary_arbitration.get("conflict"):
+        title = primary_arbitration["selected"]
+        title_source = primary_arbitration["source"]
     else:
         title = jacket_title or ocr_title
         title_source = (
@@ -552,6 +688,7 @@ def reconstruct_trace(trace, overrides=None):
             "warnings": warnings + [
                 "プレイヤー候補が無いため元の最終結果を保持しました"],
             "title_source": title_source,
+            "primary_arbitration": primary_arbitration,
             "jacket_reason": jacket_reason,
             "ocr_reason": ocr_reason,
             "path": screen_type or "unknown",
@@ -629,6 +766,7 @@ def reconstruct_trace(trace, overrides=None):
         "changed": changed,
         "warnings": warnings,
         "title_source": title_source,
+        "primary_arbitration": primary_arbitration,
         "jacket_reason": jacket_reason,
         "ocr_reason": ocr_reason,
         "path": screen_type or "standard",

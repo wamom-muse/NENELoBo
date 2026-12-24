@@ -78,6 +78,48 @@ class CandidateSelectionTest(unittest.TestCase):
         self.assertIsNone(selected)
 
 
+class TitleArbitrationTest(unittest.TestCase):
+    def arbitrate(self, jacket_distance, jacket_margin, ocr_reason,
+                  ocr_distance=1):
+        return trace_logic.arbitrate_title_candidates(
+            jacket_title="Song A",
+            jacket_candidates=[
+                {"title": "Song A", "distance": jacket_distance},
+                {"title": "Song B",
+                 "distance": jacket_distance + jacket_margin},
+            ],
+            ocr_title="Song B",
+            ocr_reason=ocr_reason,
+            ocr_candidates=[{
+                "title": "Song B", "method": "levenshtein",
+                "distance": ocr_distance,
+            }],
+        )
+
+    def test_weak_jacket_strong_ocr_selects_ocr(self):
+        result = self.arbitrate(14, 7, "levenshtein_close")
+        self.assertEqual(result["selected"], "Song B")
+        self.assertEqual(result["reason"], "ocr_strong_jacket_weak")
+
+    def test_strong_jacket_weak_ocr_selects_jacket(self):
+        result = self.arbitrate(4, 14, "two_char_phrase")
+        self.assertEqual(result["selected"], "Song A")
+
+    def test_both_strong_conflict_is_null(self):
+        result = self.arbitrate(8, 10, "levenshtein_close")
+        self.assertIsNone(result["selected"])
+        self.assertEqual(result["reason"], "conflict_both_strong")
+
+    def test_agreement_unchanged(self):
+        result = trace_logic.arbitrate_title_candidates(
+            jacket_title="Song A",
+            jacket_candidates=[{"title": "Song A", "distance": 14}],
+            ocr_title="Song A", ocr_reason="two_char_phrase",
+            ocr_candidates=[])
+        self.assertEqual(result["selected"], "Song A")
+        self.assertFalse(result["conflict"])
+
+
 class TraceCollectorTest(unittest.TestCase):
     def test_finalize_strips_private_fields_and_caps(self):
         collector = trace_logic.TraceCollector(

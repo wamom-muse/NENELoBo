@@ -63,6 +63,7 @@ from trace_logic import (
     MAX_TITLE_CANDIDATES,
     MAX_TOKEN_TEXT_LENGTH,
     TraceCollector,
+    arbitrate_title_candidates,
     normalized_box,
     normalized_xywh,
     select_jacket_candidate,
@@ -1734,8 +1735,23 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
         song_title = title_analysis["selected"]
     ocr_title = song_title
 
-    # ジャケット照合が成功していれば、そちらを正とする
-    if jacket_title:
+    # 通常singleの競合だけ共同仲裁する。portrait追加フォールバックと
+    # multi広域条件は変えない（multi確定時は従来優先へ戻す）。
+    # medleyはcalc側でsingleと区別できないため同じ扱い。
+    primary_arbitration = None
+    if not is_portrait_image(original_img):
+        primary_arbitration = arbitrate_title_candidates(
+            jacket_title=jacket_title,
+            jacket_candidates=(
+                jacket_analysis["candidates"] if jacket_analysis else []),
+            ocr_title=ocr_title,
+            ocr_reason=(
+                title_analysis["reason"] if title_analysis else None),
+            ocr_candidates=(
+                title_analysis["candidates"] if title_analysis else []),
+        )
+        song_title = primary_arbitration["selected"]
+    elif jacket_title:
         song_title = jacket_title
 
     # Phase 3: 通常経路で曲名が取れなかった場合だけ、上部帯を
@@ -1754,8 +1770,25 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
             existing_title_analysis=primary_title_analysis,
         )
 
+    arbitration_conflict = bool(
+        primary_arbitration and primary_arbitration.get("conflict"))
     try:
-        if collector is not None and not song_title:
+        if arbitration_conflict:
+            # 競合でnullに倒した場合は広域探索で蒸し返さない。
+            title_fallback = {
+                "executed": False,
+                "reason": "arbitration_conflict",
+                "selected": song_title,
+                "jacket_title": jacket_title,
+                "ocr_title": ocr_title,
+                "jacket_analysis": None,
+                "title_analysis": None,
+                "label_difficulty": label_difficulty,
+                "difficulty_label_candidates": [],
+                "trace": {"executed": False,
+                          "reason": "arbitration_conflict"},
+            }
+        elif collector is not None and not song_title:
             with collector.stage("title_wide_fallback"):
                 title_fallback = maybe_run_title_fallback(
                     song_title, _run_title_fallback)
@@ -1940,6 +1973,15 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
 
     # パラメータがある場合はそれらを順に使う（最大10件）
     is_multi = len(label_regions) > 1
+    if is_multi and arbitration_conflict:
+        song_title = jacket_title or ocr_title
+        primary_arbitration = {
+            **primary_arbitration,
+            "selected": song_title,
+            "source": "jacket" if jacket_title else "ocr",
+            "decision": "accepted",
+            "reason": "multi_legacy_priority",
+        }
     if title_fallback.get("executed"):
         title_fallback = apply_wide_fallback_screen_guard(
             title_fallback,
@@ -2050,12 +2092,17 @@ def _ocr_process(img, debug, trace=False, image_sha256=None):
                 else "no_ocr_text"),
             "final_title": song_title,
             "title_source": (
-                "jacket" if jacket_title else
-                "ocr" if ocr_title else None),
+                (primary_arbitration or {}).get("source")
+                if arbitration_conflict and not is_multi else
+                "jacket" if song_title and song_title == jacket_title else
+                "ocr" if song_title and song_title == ocr_title else None),
             "title_null_reason": (
                 None if song_title else
-                fallback_arbitration.get("reason")
+                ((primary_arbitration or {}).get("reason")
+                 if arbitration_conflict and not is_multi else None)
+                or fallback_arbitration.get("reason")
                 or "jacket_and_ocr_rejected"),
+            "primary_arbitration": primary_arbitration,
             "title_fallback_executed": bool(
                 title_fallback.get("executed")),
             "title_fallback_source": (
