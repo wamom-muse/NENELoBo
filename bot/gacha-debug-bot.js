@@ -15,6 +15,7 @@ import {
   isCatalogFresh,
   rankActiveGachas,
   normalizeSeasonState,
+  formatTopRate,
 } from './bump-gacha.js';
 
 const MAX_RUNS = 30;
@@ -85,7 +86,7 @@ async function handleList(channel) {
   }
   const ranked = rankActiveGachas(catalog, nowMs, loadOwnedCardIds());
   if (ranked.length === 0) {
-    await channel.send('開催中の対象ガチャがありません（バースデー・セレクト・有償確定は対象外）。');
+    await channel.send('開催中の対象ガチャがありません（セレクト・有償確定・○回限定は対象外）。');
     return;
   }
   const fmtDate = (ms) => new Date(ms).toLocaleString('ja-JP', {
@@ -96,7 +97,7 @@ async function handleList(channel) {
     const selected = i === 0 ? ' ← 選択中' : '';
     lines.push(
       `${i + 1}. [${r.categoryLabel}] ${r.gacha.name}`
-      + `（未所持PU ${r.unownedPickupCount}/${r.pickupCount}・星4率${r.gacha.rates.rarity_4 ?? '?'}%・${fmtDate(r.gacha.endAt)}まで）${selected}`,
+      + `（未所持PU ${r.unownedPickupCount}/${r.pickupCount}・${formatTopRate(r.gacha)}・${fmtDate(r.gacha.endAt)}まで）${selected}`,
     );
   });
   await channel.send(lines.join('\n'));
