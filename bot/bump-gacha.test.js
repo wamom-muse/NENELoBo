@@ -401,6 +401,8 @@ test('収集率: 分母は実装済みかつ排出実績のあるカード', () 
   assert.equal(stats.normalStar4.owned, 1);
   assert.equal(stats.limitedStar4.denominator, 1);
   assert.equal(stats.limitedStar4.owned, 1);
+  assert.equal(stats.birthday.denominator, 1);
+  assert.equal(stats.birthday.owned, 0);
 });
 
 test('状態の正規化: 旧スキーマから累計を引き継ぐ', () => {

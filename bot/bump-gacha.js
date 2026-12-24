@@ -852,6 +852,7 @@ export function collectionStats(state, catalog, nowMs) {
     star4: { owned: 0, denominator: 0 },
     normalStar4: { owned: 0, denominator: 0 },
     limitedStar4: { owned: 0, denominator: 0 },
+    birthday: { owned: 0, denominator: 0 },
   };
   for (const card of catalog.cardsById.values()) {
     if (!catalog.everInGachaCardIds.has(card.id)) continue;
@@ -865,6 +866,10 @@ export function collectionStats(state, catalog, nowMs) {
       const key = card.supplyType === 'normal' ? 'normalStar4' : 'limitedStar4';
       categories[key].denominator++;
       if (isOwned) categories[key].owned++;
+    }
+    if (card.rarity === 'rarity_birthday') {
+      categories.birthday.denominator++;
+      if (isOwned) categories.birthday.owned++;
     }
   }
   for (const category of Object.values(categories)) {
