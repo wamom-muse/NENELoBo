@@ -146,6 +146,42 @@ def derive_difficulty_by_total_notes(title, total_notes, total_notes_map):
     return matched[0] if len(matched) == 1 else None
 
 
+DIFFICULTY_LABELS = {
+    "EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND",
+}
+
+
+def select_label_difficulty(primary, candidates):
+    """画面難易度ラベルを選ぶ。
+
+    全文OCRで読めた primary を優先する。読めていない場合は、曲情報
+    ブロック下半分などで見つけた候補のうち最も確度の高いものを使う。
+    異なる難易度候補が拮抗する場合は誤判定より None を優先する。
+    """
+    if primary and str(primary).upper() in DIFFICULTY_LABELS:
+        return str(primary).upper()
+    best_by_difficulty = {}
+    for candidate in candidates or []:
+        if not isinstance(candidate, dict):
+            continue
+        difficulty = str(candidate.get("difficulty") or "").upper()
+        if difficulty not in DIFFICULTY_LABELS:
+            continue
+        confidence = candidate.get("confidence")
+        if not isinstance(confidence, (int, float)) or isinstance(
+                confidence, bool):
+            confidence = 0.0
+        best_by_difficulty[difficulty] = max(
+            float(confidence), best_by_difficulty.get(difficulty, -1.0))
+    if not best_by_difficulty:
+        return None
+    ranked = sorted(
+        best_by_difficulty.items(), key=lambda item: item[1], reverse=True)
+    if len(ranked) > 1 and ranked[0][1] - ranked[1][1] <= 0.05:
+        return None
+    return ranked[0][0]
+
+
 def resolve_difficulties(title, player_totals, total_notes_map, *,
                          is_multi, label_difficulty=None):
     """プレイヤーごとの難易度を確定して player_totals と同じ長さで返す。

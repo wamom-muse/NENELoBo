@@ -187,3 +187,27 @@ class CustomChartSuspectedTest(unittest.TestCase):
         self.assertFalse(dr.custom_chart_suspected(None, "APPEND", 1042, self.MAP))
         self.assertFalse(dr.custom_chart_suspected("アンチユー", "APPEND", 0, self.MAP))
         self.assertFalse(dr.custom_chart_suspected("未知の曲", "APPEND", 1042, self.MAP))
+
+
+class SelectLabelDifficultyTest(unittest.TestCase):
+    def test_primary_wins(self):
+        self.assertEqual(dr.select_label_difficulty(
+            "master", [{"difficulty": "EXPERT", "confidence": 0.99}]),
+            "MASTER")
+
+    def test_candidate_fallback_when_primary_missing(self):
+        self.assertEqual(dr.select_label_difficulty(None, [
+            {"difficulty": "EXPERT", "confidence": 0.7},
+            {"difficulty": "MASTER", "confidence": 0.9},
+        ]), "MASTER")
+
+    def test_ambiguous_candidates_are_none(self):
+        self.assertIsNone(dr.select_label_difficulty(None, [
+            {"difficulty": "EXPERT", "confidence": 0.90},
+            {"difficulty": "MASTER", "confidence": 0.88},
+        ]))
+
+    def test_invalid_candidates_are_none(self):
+        self.assertIsNone(dr.select_label_difficulty(None, [
+            {"difficulty": "UNKNOWN", "confidence": 0.99},
+        ]))

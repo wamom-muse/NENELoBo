@@ -782,6 +782,167 @@ def _difficulty_null_analysis(views):
     }
 
 
+
+def _diff_band(value):
+    if value is None:
+        return "absent"
+    value = abs(value)
+    if value == 0:
+        return "0"
+    if value <= 2:
+        return "1-2"
+    if value <= 10:
+        return "3-10"
+    if value <= 50:
+        return "11-50"
+    return "51+"
+
+
+def _difficulty_reverse_diagnosis(views):
+    """曲名はあるのに難易度nullな行の逆引き失敗理由を分類する。"""
+    result = {
+        "total": 0,
+        "classification": Counter(),
+        "screen_type": Counter(),
+        "title_status": Counter(),
+        "counts_status": Counter(),
+        "label_state": Counter(),
+        "counts_candidate_state": Counter(),
+        "nearest_chart_diff_band": Counter(),
+        "truth_chart_state": Counter(),
+    }
+    for view in views:
+        trace = view["trace"]
+        difficulty = trace.get("difficulty") or {}
+        is_multi = bool(
+            difficulty.get("is_multi")
+            or view["screen_type"] == "multi"
+            or _safe_token(trace.get("screen_type")) == "multi")
+        label_difficulty = _norm_difficulty(
+            difficulty.get("label_difficulty"))
+        label_candidates = [
+            _norm_difficulty(candidate.get("difficulty"))
+            for candidate in difficulty.get("label_candidates") or []
+            if isinstance(candidate, dict)
+        ]
+        label_candidates = [item for item in label_candidates if item]
+        trace_players = trace.get("players") or []
+        chart = (trace.get("master_charts") or {}).get(
+            view["pred_title"]) if view["pred_title"] else None
+        if not isinstance(chart, dict):
+            chart = {}
+        chart_totals = {
+            notes for notes in chart.values()
+            if isinstance(notes, int) and not isinstance(notes, bool)
+        }
+        for row in view["difficulty_rows"]:
+            if row["status"] != "null" or view["title_status"] == "null":
+                continue
+            if not view["pred_rows"] or row["index"] >= len(view["pred_rows"]):
+                continue
+            pred_counts = _counts_tuple(row["pred_row"])
+            if pred_counts is None or sum(pred_counts) == 0:
+                continue
+            reverse_count = _reverse_lookup_count(view, row)
+            if reverse_count is None:
+                continue
+            result["total"] += 1
+            counts_row = view["counts_rows"][row["index"]]
+            truth_counts = counts_row["truth"]
+            counts_match = counts_row["match"]
+            counts_status = (
+                "match" if counts_match else
+                "unknown" if truth_counts is None else "mismatch")
+            candidates = []
+            if row["index"] < len(trace_players) and isinstance(
+                    trace_players[row["index"]], dict):
+                candidates = [
+                    candidate for candidate in (
+                        trace_players[row["index"]].get(
+                            "counts_candidates") or [])
+                    if isinstance(candidate, dict)
+                ]
+            candidate_values = [
+                _candidate_values(candidate) for candidate in candidates]
+            candidate_values = [
+                values for values in candidate_values if values is not None]
+            candidate_truth = (
+                truth_counts is not None
+                and truth_counts in candidate_values)
+            candidate_chart_total = any(
+                sum(values) in chart_totals for values in candidate_values)
+            if candidate_truth and not counts_match:
+                candidate_state = "truth_not_selected"
+            elif candidate_chart_total and reverse_count == 0:
+                candidate_state = "chart_total_not_selected"
+            elif candidate_values:
+                candidate_state = "present_no_match"
+            else:
+                candidate_state = "absent"
+            if label_difficulty:
+                label_state = "selected_present"
+            elif row["truth"] in label_candidates:
+                label_state = "truth_candidate_unused"
+            elif label_candidates:
+                label_state = "candidate_present"
+            else:
+                label_state = "absent"
+            pred_total = sum(pred_counts)
+            nearest_diff = (
+                min(abs(pred_total - notes) for notes in chart_totals)
+                if chart_totals else None)
+            truth_chart_total = chart.get(row["truth"])
+            if truth_counts is None or row["truth"] is None:
+                truth_chart_state = "unknown"
+            elif truth_chart_total is None:
+                truth_chart_state = "difficulty_absent_in_chart"
+            elif truth_chart_total == sum(truth_counts):
+                truth_chart_state = "official_total_match"
+            else:
+                truth_chart_state = "official_total_mismatch"
+
+            if reverse_count > 1:
+                classification = "reverse_lookup_ambiguous"
+            elif reverse_count == 1:
+                classification = "reverse_lookup_unique_available"
+            elif not is_multi and label_state == "truth_candidate_unused":
+                classification = "label_candidate_truth_unused"
+            elif candidate_state == "truth_not_selected":
+                classification = "counts_candidate_truth_not_selected"
+            elif candidate_state == "chart_total_not_selected":
+                classification = "counts_candidate_chart_total_not_selected"
+            elif view["title_status"] == "wrong":
+                classification = "title_wrong"
+            elif not chart:
+                classification = "master_chart_missing"
+            elif (
+                    view["title_status"] == "match" and counts_match
+                    and truth_chart_state in (
+                        "difficulty_absent_in_chart",
+                        "official_total_mismatch")):
+                classification = "custom_chart_likely"
+            elif counts_status == "mismatch":
+                classification = "counts_mismatch_no_truth_candidate"
+            elif label_state == "candidate_present":
+                classification = "label_candidate_not_truth"
+            else:
+                classification = "total_not_in_chart_unknown"
+            result["classification"][classification] += 1
+            result["screen_type"][
+                "multi" if is_multi else _safe_token(view["screen_type"])
+            ] += 1
+            result["title_status"][view["title_status"]] += 1
+            result["counts_status"][counts_status] += 1
+            result["label_state"][label_state] += 1
+            result["counts_candidate_state"][candidate_state] += 1
+            result["nearest_chart_diff_band"][_diff_band(nearest_diff)] += 1
+            result["truth_chart_state"][truth_chart_state] += 1
+    return {
+        key: _counter_dict(value) if isinstance(value, Counter) else value
+        for key, value in result.items()
+    }
+
+
 def _counts_analysis(views):
     labeled = [view for view in views if view["label"] is not None]
     result = {
@@ -1553,6 +1714,17 @@ def analyze_records(records, manifest=None):
                 for split in SPLITS
             },
         },
+        "difficulty_reverse_diagnosis": {
+            "by_scope": {
+                "dev": _difficulty_reverse_diagnosis(by_split_views["dev"]),
+                "validation": _difficulty_reverse_diagnosis(
+                    by_split_views["validation"]),
+                "dev_validation": _difficulty_reverse_diagnosis(
+                    by_split_views["dev"] + by_split_views["validation"]),
+            },
+            "test_records_excluded": len(by_split_views["test"]),
+            "unknown_records_excluded": len(by_split_views["unknown"]),
+        },
         "counts": {
             "overall": _counts_analysis(views),
             "by_split": {
@@ -1771,6 +1943,30 @@ def render_text(result):
         lines.append(
             f"  flags={_format_counter(data['flags'])} "
             f"trace理由={_format_counter(data['trace_reason'])}")
+
+    reverse = result["difficulty_reverse_diagnosis"]
+    lines.append("")
+    lines.append("[難易度逆引き失敗診断（dev+validation）]")
+    lines.append(
+        "testはholdoutのため詳細診断から除外: "
+        f"test={reverse['test_records_excluded']}件 "
+        f"unknown={reverse['unknown_records_excluded']}件")
+    for scope in ("dev", "validation", "dev_validation"):
+        data = reverse["by_scope"][scope]
+        lines.append(
+            f"{scope}: total={data['total']} "
+            f"分類={_format_counter(data['classification'])}")
+        lines.append(
+            f"  screen={_format_counter(data['screen_type'])} "
+            f"title={_format_counter(data['title_status'])} "
+            f"counts={_format_counter(data['counts_status'])} "
+            f"label={_format_counter(data['label_state'])}")
+        lines.append(
+            "  counts候補="
+            f"{_format_counter(data['counts_candidate_state'])} "
+            "最近接chart差="
+            f"{_format_counter(data['nearest_chart_diff_band'])} "
+            f"真値chart={_format_counter(data['truth_chart_state'])}")
 
     lines.append("")
     lines.append("[判定数候補・結果なし経路]")
