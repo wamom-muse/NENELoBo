@@ -31,12 +31,18 @@ Bumpガチャの実プロセカ連動（開催中ガチャ選択・シール天�
 | コマンド | 内容 |
 | --- | --- |
 | `!gacha` | Bump1回分（10連）をシミュレーション |
-| `!gacha <N>` | N回連続（上限30回。1回につき3メッセージ出る） |
+| `!gacha <N>` | N回連続（上限30回。1回分は1投稿にまとまり、カードが1枚ずつ編集で開示されるため1回約10秒かかる） |
 | `!gacha list` | 開催中ガチャを優先順位順に表示（フェス限定＞新規限定＞復刻限定＞新規恒常＞その他） |
 | `!gacha reset` | デバッグ用状態（所持・シール・累計）を初期化 |
 | `!gacha help` | ヘルプ |
 
 `.env.gacha-debug` に `GACHA_DEBUG_CHANNEL_ID` を書くと、そのチャンネル以外では反応しない。
+
+絵文字は `.env.gacha-debug` で任意に設定できる（未設定ならテキスト表示）。
+星レアリティ用の `EMOJI_STAR1`〜`EMOJI_STAR4`・`EMOJI_BIRTHDAY` のほか、
+想いのカケラ `EMOJI_FRAGMENT`、純結晶 `EMOJI_CRYSTAL`、
+ガチャシール券（緑）`EMOJI_TICKET_NORMAL`、ガチャシール券（ピンク）`EMOJI_TICKET_LIMITED` がある。
+カスタム絵文字は `<:名前:ID>` 形式で書く。本番Botの `.env` にも同じ変数名で設定できる。
 
 ## 状態と安全装置
 
