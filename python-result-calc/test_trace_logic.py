@@ -120,6 +120,80 @@ class TitleArbitrationTest(unittest.TestCase):
         self.assertFalse(result["conflict"])
 
 
+class OcrTotalNotesValidationTest(unittest.TestCase):
+    CHARTS = {
+        "Song A": {"MASTER": 100, "EXPERT": 80},
+        "Song B": {"MASTER": 90},
+    }
+
+    def validate(self, candidates, total, **kwargs):
+        return trace_logic.validate_ocr_title_total_notes(
+            selected_title="Song A", candidates=candidates,
+            total_notes=total, master_charts=self.CHARTS, **kwargs)
+
+    def test_match_keeps_title(self):
+        result = self.validate(
+            [{"title": "Song A", "method": "levenshtein",
+              "distance": 1}], 100)
+        self.assertEqual(result["decision"], "match")
+        self.assertEqual(result["selected"], "Song A")
+
+    def test_custom_chart_mismatch_keeps_title(self):
+        # カスタム譜面想定: 曲名は正解だが総ノーツが公式と違う。
+        # 次候補が無ければ曲名を維持する。
+        result = self.validate(
+            [{"title": "Song A", "method": "levenshtein",
+              "distance": 0}], 123)
+        self.assertEqual(result["decision"], "mismatch_kept")
+        self.assertEqual(result["selected"], "Song A")
+
+    def test_custom_difficulty_label_skips_validation(self):
+        result = self.validate(
+            [{"title": "Song A", "method": "levenshtein",
+              "distance": 0}], 123, label_difficulty="APPEND")
+        self.assertEqual(result["decision"], "unknown")
+        self.assertEqual(result["reason"], "custom_chart_suspected")
+        self.assertEqual(result["selected"], "Song A")
+
+    def test_strong_next_candidate_switches(self):
+        result = self.validate([
+            {"title": "Song A", "method": "levenshtein",
+             "distance": 2},
+            {"title": "Song B", "method": "levenshtein",
+             "distance": 1},
+        ], 90)
+        self.assertEqual(
+            result["decision"], "mismatch_next_candidate")
+        self.assertEqual(result["selected"], "Song B")
+
+    def test_weak_next_candidate_does_not_switch(self):
+        result = self.validate([
+            {"title": "Song A", "method": "levenshtein",
+             "distance": 0},
+            {"title": "Song B", "method": "levenshtein",
+             "distance": 3},
+        ], 90)
+        self.assertEqual(result["decision"], "mismatch_kept")
+        self.assertEqual(result["selected"], "Song A")
+
+    def test_unreliable_counts_keep_title(self):
+        result = self.validate([
+            {"title": "Song A", "method": "levenshtein",
+             "distance": 2},
+            {"title": "Song B", "method": "levenshtein",
+             "distance": 1},
+        ], 90, counts_reliable=False)
+        self.assertEqual(result["decision"], "unknown")
+        self.assertEqual(result["selected"], "Song A")
+
+    def test_missing_counts_keep_title(self):
+        result = self.validate(
+            [{"title": "Song A", "method": "levenshtein",
+              "distance": 0}], None)
+        self.assertEqual(result["decision"], "unknown")
+        self.assertEqual(result["selected"], "Song A")
+
+
 class TraceCollectorTest(unittest.TestCase):
     def test_finalize_strips_private_fields_and_caps(self):
         collector = trace_logic.TraceCollector(
