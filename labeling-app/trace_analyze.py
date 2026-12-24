@@ -1318,6 +1318,7 @@ def _primary_arbitration_diagnostics(views):
         "jacket_distance_band", "jacket_margin_band",
         "jacket_rank_band", "fallback_executed",
         "jacket_selected_status", "ocr_selected_status",
+        "validation_decision", "validation_reason",
     )
     by_status = {
         status: {name: Counter() for name in dimensions}
@@ -1402,6 +1403,15 @@ def _primary_arbitration_diagnostics(views):
         counters["fallback_executed"][
             "true" if executed is True
             else "false" if executed is False else "absent"] += 1
+        validation = arbitration.get("ocr_total_notes_validation")
+        if not isinstance(validation, dict):
+            validation = {}
+        counters["validation_decision"][
+            _safe_token(validation.get("decision"),
+                        default="absent")] += 1
+        counters["validation_reason"][
+            _safe_token(validation.get("reason"),
+                        default="absent")] += 1
         truth = view["truth_title"]
         for name, selected in (
                 ("jacket_selected_status", jacket_selected),
@@ -1872,7 +1882,9 @@ def render_text(result):
                 f"margin={_format_counter(data['jacket_margin_band'])} "
                 f"fallback={_format_counter(data['fallback_executed'])} "
                 f"jacket_selected={_format_counter(data['jacket_selected_status'])} "
-                f"ocr_selected={_format_counter(data['ocr_selected_status'])}")
+                f"ocr_selected={_format_counter(data['ocr_selected_status'])} "
+                f"validation={_format_counter(data['validation_decision'])} "
+                f"validation_reason={_format_counter(data['validation_reason'])}")
     return "\n".join(lines)
 
 
