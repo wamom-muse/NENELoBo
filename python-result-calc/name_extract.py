@@ -10,6 +10,8 @@ import re
 
 import cv2
 
+from trace_logic import timing_ocr_call
+
 
 def name_crop_rect(perfect_pos, miss_pos, image_size=(1800, 1080)):
     """名前切り抜き矩形 (x1, y1, x2, y2) を返す。
@@ -97,7 +99,9 @@ def extract_player_name(img, perfect_pos, miss_pos, reader):
                 candidate, None, fx=2, fy=2,
                 interpolation=cv2.INTER_CUBIC)
             try:
-                results = active_reader.readtext(enlarged)
+                with timing_ocr_call(
+                        "jp_en", "player_name", shape=enlarged.shape):
+                    results = active_reader.readtext(enlarged)
             except Exception as e:
                 logging.warning(f"名前OCRに失敗: {e}")
                 continue
