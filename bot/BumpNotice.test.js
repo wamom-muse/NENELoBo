@@ -368,6 +368,7 @@ test('連動Bumpガチャ: 絵文字環境変数がシール行・累計行に�
   process.env.EMOJI_CRYSTAL = '<:crystal:2>';
   process.env.EMOJI_TICKET_NORMAL = '<:ticketN:3>';
   process.env.EMOJI_TICKET_LIMITED = '<:ticketL:4>';
+  process.env.EMOJI_SEAL_NORMAL = '<:sealN:5>';
   try {
     let final = '';
     const channel = {
@@ -380,7 +381,7 @@ test('連動Bumpガチャ: 絵文字環境変数がシール行・累計行に�
       nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 0,
     });
     // シール行の券は対応する色（恒常ガチャなので緑）だけ。累計行は両色出す。
-    assert.match(final, /シール \d+\/300（券 <:ticketN:3>\d+）/);
+    assert.match(final, /<:sealN:5> \d+\/300（券 <:ticketN:3>\d+）/);
     assert.match(final, /> -# <:fragment:1>想いのカケラ/);
     assert.match(final, /> -# <:crystal:2>純結晶/);
     assert.match(final, /> -# <:ticketN:3>\.+0枚/);
@@ -390,6 +391,7 @@ test('連動Bumpガチャ: 絵文字環境変数がシール行・累計行に�
     delete process.env.EMOJI_CRYSTAL;
     delete process.env.EMOJI_TICKET_NORMAL;
     delete process.env.EMOJI_TICKET_LIMITED;
+    delete process.env.EMOJI_SEAL_NORMAL;
   }
 });
 

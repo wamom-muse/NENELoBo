@@ -528,7 +528,7 @@ function emojiForRarity(rarity) {
   }
 }
 
-// 想いのカケラ・純結晶・ガチャシール券の絵文字（任意設定）。
+// 想いのカケラ・純結晶・ガチャシール・ガチャシール券の絵文字（任意設定）。
 // 未設定なら従来のテキスト表記にフォールバックする。
 function fragmentLabel() {
   return process.env.EMOJI_FRAGMENT ? `${process.env.EMOJI_FRAGMENT}想いのカケラ` : '想いのカケラ';
@@ -536,6 +536,14 @@ function fragmentLabel() {
 
 function crystalLabel() {
   return process.env.EMOJI_CRYSTAL ? `${process.env.EMOJI_CRYSTAL}純結晶` : '純結晶';
+}
+
+// シールの表記（シール残高行用）。絵文字があれば絵文字、無ければ「シール」。
+// バースデーは専用シール、限定は限定ガチャシール、恒常はガチャシール。
+function sealLabel(entry) {
+  if (entry.kind === 'birthday') return process.env.EMOJI_SEAL_BIRTHDAY || 'シール';
+  if (entry.ticketType === 'limited') return process.env.EMOJI_SEAL_LIMITED || 'シール';
+  return process.env.EMOJI_SEAL_NORMAL || 'シール';
 }
 
 // 券の短い表記（シール残高行・累計行用）。絵文字があれば絵文字、無ければ色名。
@@ -709,8 +717,8 @@ export async function runLinkedBumpGacha(mainChannel, {
     detailLines.push(...postDrawExchangeLines);
     // バースデーは天井100枚で券が使えないため、券表示は出さない。
     detailLines.push(entry.kind === 'birthday'
-      ? `🎟 「${gacha.name}」シール ${entry.seals}/${BIRTHDAY_CEILING_SEALS}`
-      : `🎟 「${gacha.name}」シール ${entry.seals}/300`
+      ? `🎟 「${gacha.name}」${sealLabel(entry)} ${entry.seals}/${BIRTHDAY_CEILING_SEALS}`
+      : `🎟 「${gacha.name}」${sealLabel(entry)} ${entry.seals}/300`
         + `（券 ${ticketShortLabel(entry.ticketType)}${state.tickets[entry.ticketType]}）`);
     if (draw.bonusEligible) {
       detailLines.push(`ガチャボーナス ${entry.bonusPoints}/100P`);
