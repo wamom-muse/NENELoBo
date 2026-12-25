@@ -126,6 +126,51 @@ def choose_counts(candidates, totals):
     return None
 
 
+def find_all_perfect_banners(details):
+    """tesseract の image_to_data 結果から ALL PERFECT バナーを探す。
+
+    戻り値は [(x, y, w, h, perfect_index)]。perfect_index はバナーの
+    PERFECT 側トークンの添字で、ラベル収集から除外するために使う。
+    判定は従来通り「ALL を含む語の次が PERFECT を含む語」（部分一致）。
+    """
+    texts = details["text"]
+    banners = []
+    for i, word in enumerate(texts):
+        if "ALL" in word.upper():
+            if i + 1 < len(texts) and "PERFECT" in texts[i + 1].upper():
+                x = details["left"][i]
+                y = details["top"][i]
+                w = details["width"][i] + details["width"][i + 1]
+                h = max(details["height"][i], details["height"][i + 1])
+                banners.append((x, y, w, h, i + 1))
+    return banners
+
+
+def collect_label_positions(details, exclude_indices=()):
+    """image_to_data 結果から PERFECT / MISS ラベル位置を収集する。
+
+    収集条件と座標は従来の2回目OCR収集そのまま（"PERFECT" / "MISS"
+    の部分一致、両方含む語は両方へ入る）。exclude_indices のトークン
+    だけ PERFECT 側の収集から外す（ALL PERFECT バナーの PERFECT 側）。
+    MISS 側は従来通り除外しない。
+    """
+    excluded = set(exclude_indices)
+    perfect_positions = []
+    miss_positions = []
+    for i, word in enumerate(details["text"]):
+        pos = (
+            details["left"][i],
+            details["top"][i],
+            details["width"][i],
+            details["height"][i],
+        )
+        if "PERFECT" in word.upper() and i not in excluded:
+            perfect_positions.append(pos)
+        if "MISS" in word.upper():
+            miss_positions.append(pos)
+    return perfect_positions, miss_positions
+
+
 def merge_label_positions(existing, supplement, x_tolerance=40):
     """ラベル位置リストへ、x が重ならない補完位置だけを追加して返す。
 
