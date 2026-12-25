@@ -585,6 +585,19 @@ def timing_stage(name):
             yield
 
 
+def record_label_retry_attempt(index, elapsed_ms, perfect_count,
+                               miss_count, *, error=False):
+    """ラベル検出再試行の試行1回分を trace 有効時だけ記録する。
+
+    記録するのは試行index・所要ms・位置件数だけ。OCR本文・曲名・
+    名前・識別子は含めない。trace 無効時（公開経路）は何もしない。
+    """
+    collector = active_timing_collector()
+    if collector is not None:
+        collector.label_retry_attempt(
+            index, elapsed_ms, perfect_count, miss_count, error=error)
+
+
 @contextmanager
 def timing_ocr_call(reader, purpose, shape=None):
     """trace 有効時だけ OCR 呼び出し回数・時間・入力ピクセル数を測る。"""
@@ -651,6 +664,7 @@ class TraceCollector:
         self._stage_calls = {}
         self._ocr_call_stats = {}
         self._flags = {}
+        self._label_retry_attempts = []
         self._request_timing = {}
         self._layout = None
         self._player_count = None
@@ -731,6 +745,21 @@ class TraceCollector:
                     stats["errors"] += 1
             except Exception:
                 pass
+
+    def label_retry_attempt(self, index, elapsed_ms, perfect_count,
+                            miss_count, *, error=False):
+        """再試行の試行index・所要ms・位置件数だけを蓄積する。"""
+        try:
+            self._label_retry_attempts.append({
+                "index": int(index),
+                "elapsed_ms": _round_float(elapsed_ms, 3),
+                "perfect_count": int(perfect_count),
+                "miss_count": int(miss_count),
+                "error": bool(error),
+            })
+        except Exception:
+            # 計測側の失敗で認識結果を変えない。
+            pass
 
     def set_request_timing(self, *, queue_wait_ms=None,
                            image_decode_ms=None):
@@ -928,6 +957,8 @@ class TraceCollector:
             "stage_calls": dict(sorted(self._stage_calls.items())),
             "ocr_calls": ocr_calls,
             "fallbacks": self._derived_fallback_flags(results),
+            "label_retry_attempts": [
+                dict(attempt) for attempt in self._label_retry_attempts],
         }
 
     def finalize(self, results, *, screen_type=None, arbitration=None,

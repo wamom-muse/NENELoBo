@@ -8,7 +8,9 @@ import unittest
 
 from count_correction import (
     choose_counts,
+    collect_label_positions,
     exact_match_candidate,
+    find_all_perfect_banners,
     merge_label_positions,
     pair_label_positions,
     residual_correction,
@@ -113,6 +115,55 @@ class ResidualCorrectionTest(unittest.TestCase):
              ["1106", "0", "0", "0", "0004"]),
         ]
         self.assertIsNone(residual_correction(candidates, IKIRU_TOTALS))
+
+
+def ocr_details(words):
+    return {
+        "text": [word for word, _x, _y in words],
+        "left": [x for _word, x, _y in words],
+        "top": [y for _word, _x, y in words],
+        "width": [100] * len(words),
+        "height": [30] * len(words),
+    }
+
+
+class LabelDetectionTokenTest(unittest.TestCase):
+    def test_banner_found_with_perfect_index(self):
+        details = ocr_details([
+            ("ALL", 800, 100), ("PERFECT", 920, 100),
+            ("PERFECT", 118, 582), ("MISS", 118, 786),
+        ])
+        self.assertEqual(find_all_perfect_banners(details),
+                         [(800, 100, 200, 30, 1)])
+
+    def test_no_banner_when_all_not_followed_by_perfect(self):
+        details = ocr_details([
+            ("ALL", 800, 100), ("COMBO", 920, 100),
+            ("PERFECT", 118, 582),
+        ])
+        self.assertEqual(find_all_perfect_banners(details), [])
+
+    def test_collect_excludes_banner_perfect_only(self):
+        details = ocr_details([
+            ("ALL", 800, 100), ("PERFECT", 920, 100),
+            ("PERFECT", 118, 582), ("MISS", 118, 786),
+        ])
+        perfects, misses = collect_label_positions(
+            details, exclude_indices={1})
+        self.assertEqual(perfects, [(118, 582, 100, 30)])
+        self.assertEqual(misses, [(118, 786, 100, 30)])
+
+    def test_collect_keeps_partial_match_semantics(self):
+        # 従来の部分一致そのまま: PERFECT/MISS を含む語は拾い、
+        # 両方含む語は両方へ入る。除外は PERFECT 側だけに効く。
+        details = ocr_details([
+            ("xPERFECTx", 10, 10), ("MISSED", 20, 20),
+            ("PERFECTMISS", 30, 30),
+        ])
+        perfects, misses = collect_label_positions(
+            details, exclude_indices={2})
+        self.assertEqual(perfects, [(10, 10, 100, 30)])
+        self.assertEqual(misses, [(20, 20, 100, 30), (30, 30, 100, 30)])
 
 
 class LabelPositionTest(unittest.TestCase):

@@ -1779,7 +1779,40 @@ def _performance_view(view):
             performance.get("fallbacks")
             if isinstance(performance.get("fallbacks"), dict)
             else {}),
+        "label_retry_attempts": _label_retry_attempts_view(performance),
     }
+
+
+def _label_retry_attempts_view(performance):
+    """再試行の試行記録を取り出す。旧トレースは空リスト（absent）。"""
+    attempts = performance.get("label_retry_attempts")
+    if not isinstance(attempts, list):
+        return []
+    view = []
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        index = attempt.get("index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            continue
+        view.append({
+            "index": index,
+            "elapsed_ms": (
+                float(attempt["elapsed_ms"])
+                if _is_number(attempt.get("elapsed_ms")) else None),
+            "perfect_count": (
+                attempt["perfect_count"]
+                if isinstance(attempt.get("perfect_count"), int)
+                and not isinstance(attempt.get("perfect_count"), bool)
+                else 0),
+            "miss_count": (
+                attempt["miss_count"]
+                if isinstance(attempt.get("miss_count"), int)
+                and not isinstance(attempt.get("miss_count"), bool)
+                else 0),
+            "error": bool(attempt.get("error")),
+        })
+    return view
 
 
 def _ocr_call_summary(perf_views, group_key):
@@ -1967,6 +2000,56 @@ def _counts_complete(view):
         and all(row["match"] for row in view["counts_rows"]))
 
 
+def _label_retry_attempts_summary(fired):
+    """再試行の試行記録から成功index・試行回数の分布を作る。
+
+    fired は (view, perf, retry_ms) のリスト。試行記録の無い旧トレース
+    は attempts_absent として数え、分布には入れない。成功indexは
+    位置が初めて取れた試行のindex（パラメータ順の何番目で救済されたか）。
+    """
+    with_attempts = [
+        perf["label_retry_attempts"] for _view, perf, _ms in fired
+        if perf["label_retry_attempts"]]
+    attempt_count_distribution = {}
+    success_index_distribution = {}
+    by_index = {}
+    for attempts in with_attempts:
+        key = str(len(attempts))
+        attempt_count_distribution[key] = (
+            attempt_count_distribution.get(key, 0) + 1)
+        success_index = None
+        for attempt in attempts:
+            entry = by_index.setdefault(str(attempt["index"]), {
+                "executed": 0, "success": 0, "errors": 0,
+                "total_ms": 0.0})
+            entry["executed"] += 1
+            if attempt["error"]:
+                entry["errors"] += 1
+            if attempt["elapsed_ms"] is not None:
+                entry["total_ms"] += attempt["elapsed_ms"]
+            if (success_index is None
+                    and attempt["perfect_count"] + attempt["miss_count"] > 0):
+                success_index = attempt["index"]
+                entry["success"] += 1
+        if success_index is not None:
+            key = str(success_index)
+            success_index_distribution[key] = (
+                success_index_distribution.get(key, 0) + 1)
+    for entry in by_index.values():
+        entry["total_ms"] = _round_ms(entry["total_ms"])
+    return {
+        "records_with_attempts": len(with_attempts),
+        "attempts_absent": len(fired) - len(with_attempts),
+        "attempt_count_distribution": dict(sorted(
+            attempt_count_distribution.items(), key=lambda item: int(item[0]))),
+        "success_index_distribution": dict(sorted(
+            success_index_distribution.items(),
+            key=lambda item: int(item[0]))),
+        "by_index": dict(sorted(
+            by_index.items(), key=lambda item: int(item[0]))),
+    }
+
+
 def _label_retry_rescue_scope(views, *, include_layout=True):
     """ラベル検出前処理再試行の救済率集計（1スコープ分）。
 
@@ -2032,6 +2115,7 @@ def _label_retry_rescue_scope(views, *, include_layout=True):
         "unrescued_retry_time_share": (
             round(unrescued_total / retry_total, 6)
             if retry_total else None),
+        "attempts": _label_retry_attempts_summary(fired),
     }
     if include_layout:
         by_layout = {}
@@ -2059,6 +2143,10 @@ def _label_retry_rescue_diagnostics(by_split_views):
                 "未救済分の再試行時間 / 再試行総時間"
                 "（打ち切りで節約できる上限の目安）"),
             "performance_absent": "旧トレースはabsentとして数え発火に入れない",
+            "attempts": (
+                "試行記録のある発火件について、試行回数と成功index"
+                "（位置が初めて取れたパラメータ順）の分布。"
+                "記録の無い旧トレースはattempts_absent"),
             "test": "holdoutのため集計に入れない",
         },
         "by_scope": {
@@ -2626,6 +2714,21 @@ def render_text(result):
                     f"retry median/p90/max/total="
                     f"{dist['median']}/{dist['p90']}/{dist['max']}/"
                     f"{dist['total']}ms")
+            attempts = combined_rescue.get("attempts") or {}
+            if attempts:
+                def _dist_text(dist):
+                    return ",".join(
+                        f"{key}:{count}"
+                        for key, count in dist.items()) or "none"
+
+                lines.append(
+                    f"    attempts: records_with_attempts="
+                    f"{attempts['records_with_attempts']} "
+                    f"attempts_absent={attempts['attempts_absent']} "
+                    f"attempt_count="
+                    f"{_dist_text(attempts['attempt_count_distribution'])} "
+                    f"success_index="
+                    f"{_dist_text(attempts['success_index_distribution'])}")
             for scope in ("dev", "validation"):
                 lines.append(_rescue_line(
                     scope, rescue["by_scope"][scope]))

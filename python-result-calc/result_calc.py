@@ -26,6 +26,8 @@ from difficulty_resolve import (
 )
 from count_correction import (
     choose_counts,
+    collect_label_positions,
+    find_all_perfect_banners,
     merge_label_positions,
     pair_label_positions,
 )
@@ -67,6 +69,7 @@ from trace_logic import (
     arbitrate_title_candidates,
     normalized_box,
     normalized_xywh,
+    record_label_retry_attempt,
     select_jacket_candidate,
     select_title_candidate,
     timing_collector_context,
@@ -605,24 +608,16 @@ def extract_perfect_miss_positions(image):
                 "tesseract", "label_detection", shape=img.shape):
             details = pytesseract.image_to_data(
                 img, output_type=pytesseract.Output.DICT)
-        perfect_positions = []
-        miss_positions = []
-        perfect_text_positions = []
+        banners = find_all_perfect_banners(details)
+        if not banners:
+            # バナーが無ければ黒塗り対象が無く、従来の2回目OCRは
+            # 同一入力への再OCRで決定的に同じ結果しか返さない。
+            # 1回目の結果から直接収集して2回目を省略する（等価）。
+            return collect_label_positions(details)
 
-        for i, word in enumerate(details["text"]):
-            if "ALL" in word.upper():
-                if (
-                    i + 1 < len(details["text"])
-                    and "PERFECT" in details["text"][i + 1].upper()
-                ):
-                    x = details["left"][i]
-                    y = details["top"][i]
-                    w = details["width"][i] + details["width"][i + 1]
-                    h = max(details["height"][i], details["height"][i + 1])
-                    perfect_text_positions.append((x, y, w, h))
-
+        # バナーがある場合だけ従来通り黒塗りして2回目OCRを実行する。
         blackout_img = img.copy()
-        for x, y, w, h in perfect_text_positions:
+        for x, y, w, h, _perfect_index in banners:
             cv2.rectangle(blackout_img, (x, y), (x + w, y + h), (0, 0, 0), -1)
 
         with timing_ocr_call(
@@ -631,24 +626,7 @@ def extract_perfect_miss_positions(image):
             details2 = pytesseract.image_to_data(
                 blackout_img, output_type=pytesseract.Output.DICT
             )
-        for i, word in enumerate(details2["text"]):
-            if "PERFECT" in word.upper():
-                (x, y, w, h) = (
-                    details2["left"][i],
-                    details2["top"][i],
-                    details2["width"][i],
-                    details2["height"][i],
-                )
-                perfect_positions.append((x, y, w, h))
-            if "MISS" in word.upper():
-                (x, y, w, h) = (
-                    details2["left"][i],
-                    details2["top"][i],
-                    details2["width"][i],
-                    details2["height"][i],
-                )
-                miss_positions.append((x, y, w, h))
-        return perfect_positions, miss_positions
+        return collect_label_positions(details2)
 
     # 1回目（簡易前処理）
     with timing_stage("label_detection_initial"):
@@ -666,7 +644,10 @@ def extract_perfect_miss_positions(image):
 
 
 def _extract_positions_retry(image, detect_positions):
-    for params in FIXED_PREPROCESS_PARAMS:
+    for index, params in enumerate(FIXED_PREPROCESS_PARAMS):
+        started = time.perf_counter()
+        perfects, misses = [], []
+        error = False
         try:
             processed = preprocess_image_for_ocr(
                 image,
@@ -678,10 +659,20 @@ def _extract_positions_retry(image, detect_positions):
                 use_clahe=params["use_clahe"],
             )
             perfects, misses = detect_positions(processed)
-            if perfects or misses:
-                return perfects, misses
         except Exception as e:
+            error = True
             logging.warning(f"[extract retry] 再処理エラー: {e}")
+        finally:
+            # 試行index・所要時間・位置件数だけをtrace計測内に記録する。
+            record_label_retry_attempt(
+                index,
+                (time.perf_counter() - started) * 1000,
+                len(perfects),
+                len(misses),
+                error=error,
+            )
+        if perfects or misses:
+            return perfects, misses
 
     return [], []
 
