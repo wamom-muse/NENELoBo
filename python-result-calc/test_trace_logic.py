@@ -287,6 +287,30 @@ class StageTimingTest(unittest.TestCase):
         dumped = json.dumps(record["performance"], ensure_ascii=False)
         self.assertNotIn("Song", dumped)
 
+    def test_label_retry_attempts_recorded_only_with_collector(self):
+        collector = self.make_collector()
+        # collector 無効時は何も記録されない（公開経路に漏らさない）
+        trace_logic.record_label_retry_attempt(0, 100.0, 1, 1)
+        with trace_logic.timing_collector_context(collector):
+            trace_logic.record_label_retry_attempt(0, 1234.5678, 0, 0)
+            trace_logic.record_label_retry_attempt(
+                1, 2000.0, 1, 1, error=False)
+            trace_logic.record_label_retry_attempt(
+                2, 10.0, 0, 0, error=True)
+        record = collector.finalize(
+            [{"player": 1}], screen_type="single")
+        attempts = record["performance"]["label_retry_attempts"]
+        self.assertEqual(
+            [(a["index"], a["perfect_count"], a["miss_count"],
+              a["error"]) for a in attempts],
+            [(0, 0, 0, False), (1, 1, 1, False), (2, 0, 0, True)])
+        self.assertEqual(attempts[0]["elapsed_ms"], 1234.568)
+        # index・時間・件数だけ。OCR本文等は含めない
+        self.assertEqual(
+            set(attempts[0]),
+            {"index", "elapsed_ms", "perfect_count", "miss_count",
+             "error"})
+
     def test_fallback_flags_derive_from_trace(self):
         collector = self.make_collector()
         collector.set("title_fallback", {
