@@ -632,7 +632,7 @@ class TraceAnalyzeTest(unittest.TestCase):
 
 class PerformanceDiagnosticsTest(unittest.TestCase):
     def perf_trace(self, sha_char, *, execution, stages, layout="normal",
-                   player_count=1, fallbacks=None):
+                   player_count=1, fallbacks=None, label_retry_attempts=None):
         return make_trace(
             sha_char,
             timings_ms={"total": execution, **stages},
@@ -662,6 +662,8 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
                     },
                 },
                 "fallbacks": fallbacks or {},
+                **({"label_retry_attempts": label_retry_attempts}
+                   if label_retry_attempts is not None else {}),
             })
 
     def analyze(self, records, manifest_records):
@@ -819,6 +821,68 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertIn("rescue_rate=66.7%", rendered)
         self.assertNotIn("Song A", rendered)
         self.assertNotIn("Song A", json.dumps(result, ensure_ascii=False))
+
+    def test_label_retry_success_index_distribution(self):
+        retry = "label_detection_preprocess_retry"
+
+        def attempt(index, perfect, miss, ms=1000):
+            return {"index": index, "elapsed_ms": ms,
+                    "perfect_count": perfect, "miss_count": miss,
+                    "error": False}
+
+        rescued_late = self.perf_trace(
+            "a", execution=11000, stages={retry: 10000},
+            label_retry_attempts=[
+                attempt(0, 0, 0), attempt(1, 0, 0), attempt(2, 1, 1)])
+        rescued_first = self.perf_trace(
+            "b", execution=21000, stages={retry: 20000},
+            label_retry_attempts=[attempt(0, 1, 1)])
+        # 試行記録の無い旧トレース（performance はある）は absent
+        unrescued_old = self.perf_trace(
+            "c", execution=31000, stages={retry: 30000},
+            layout="no_result", player_count=0)
+        unrescued_old["final"]["results"] = []
+        unrescued = self.perf_trace(
+            "f", execution=41000, stages={retry: 40000},
+            layout="no_result", player_count=0,
+            label_retry_attempts=[
+                attempt(0, 0, 0), attempt(1, 0, 0)])
+        unrescued["final"]["results"] = []
+        # test は holdout なので分布にも入れない
+        test_fired = self.perf_trace(
+            "e", execution=51000, stages={retry: 50000},
+            label_retry_attempts=[attempt(0, 1, 1)])
+        records = [
+            {"trace": rescued_late, "label": make_label(), "line": 1},
+            {"trace": rescued_first, "label": make_label(), "line": 2},
+            {"trace": unrescued_old, "label": make_label(), "line": 3},
+            {"trace": unrescued, "label": make_label(), "line": 4},
+            {"trace": test_fired, "label": make_label(), "line": 5},
+        ]
+        result = self.analyze(records, [
+            manifest_record("a", "dev"),
+            manifest_record("b", "dev"),
+            manifest_record("c", "validation"),
+            manifest_record("f", "validation"),
+            manifest_record("e", "test"),
+        ])
+        combined = result["performance"]["label_retry_rescue"][
+            "by_scope"]["dev_validation"]
+        attempts = combined["attempts"]
+        self.assertEqual(attempts["records_with_attempts"], 3)
+        self.assertEqual(attempts["attempts_absent"], 1)
+        self.assertEqual(attempts["attempt_count_distribution"],
+                         {"1": 1, "2": 1, "3": 1})
+        self.assertEqual(attempts["success_index_distribution"],
+                         {"0": 1, "2": 1})
+        self.assertEqual(attempts["by_index"]["0"]["executed"], 3)
+        self.assertEqual(attempts["by_index"]["0"]["success"], 1)
+        self.assertEqual(attempts["by_index"]["2"]["executed"], 1)
+        self.assertEqual(attempts["by_index"]["2"]["success"], 1)
+        self.assertEqual(attempts["by_index"]["0"]["total_ms"], 3000)
+        rendered = trace_analyze.render_text(result)
+        self.assertIn("success_index=0:1,2:1", rendered)
+        self.assertIn("attempts_absent=1", rendered)
 
     def test_old_traces_only_do_not_crash(self):
         records = [
