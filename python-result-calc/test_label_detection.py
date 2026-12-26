@@ -183,6 +183,37 @@ class DetectPositionsTest(unittest.TestCase):
         self.assertIsNotNone(attempts[0]["call_id"])
         self.assertEqual(attempts[0]["call_id"], attempts[1]["call_id"])
 
+    def test_retry_band_limited_to_first_3_params(self):
+        original = result_calc.preprocess_image_for_ocr
+        result_calc.preprocess_image_for_ocr = (
+            lambda image, *args, **kwargs: image)
+        try:
+            _stubs["pytesseract"].queue = [
+                ocr_details([]),          # 初期検出: 位置なし
+                ocr_details([]),          # 帯 index 0
+                ocr_details([]),          # 帯 index 1
+                ocr_details([]),          # 帯 index 2（帯はここまで）
+                ocr_details([             # 全画面 index 0: 成功
+                    ("PERFECT", 118, 582), ("MISS", 118, 786)]),
+            ]
+            collector = trace_logic.TraceCollector(
+                image_sha256="d" * 64, width=1920, height=1080,
+                assets_dir="/nonexistent-assets")
+            with trace_logic.timing_collector_context(collector):
+                perfects, misses = (
+                    result_calc.extract_perfect_miss_positions(
+                        self.image))
+        finally:
+            result_calc.preprocess_image_for_ocr = original
+        self.assertEqual(perfects, [(118, 582, 100, 30)])
+        self.assertEqual(misses, [(118, 786, 100, 30)])
+        record = collector.finalize(
+            [{"player": 1}], screen_type="single")
+        attempts = record["performance"]["label_retry_attempts"]
+        self.assertEqual(
+            [(a["scope"], a["index"]) for a in attempts],
+            [("band", 0), ("band", 1), ("band", 2), ("full", 0)])
+
 
 if __name__ == "__main__":
     unittest.main()
