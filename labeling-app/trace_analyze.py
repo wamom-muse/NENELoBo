@@ -2398,13 +2398,29 @@ _COUNTS_TESSERACT_REASONS = (
 )
 
 
+def _confidence_bucket(value):
+    """最小confidenceの10刻みバケット名。取れない場合は unknown。"""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "unknown"
+    if value >= 100:
+        return "100+"
+    low = max(0, int(value // 10) * 10)
+    return f"{low}-{low + 9}"
+
+
 def _counts_tesseract_scope(views):
     """判定数tesseract先行の発火・採用・理由別件数（1スコープ分）。
 
     記録はプレイヤー単位。totals が空で先行読み自体をしなかった
     プレイヤーは記録が無く、分母は記録のあるプレイヤー数。
+    あわせて最小confidenceの分布と、合計一致×confidence帯の
+    クロス集計を出す（閾値調整の判断材料。分布記録の無い旧traceは
+    unknown / sum_match_absent として数え、落ちない）。
     """
     reasons = {reason: 0 for reason in _COUNTS_TESSERACT_REASONS}
+    confidence_buckets = {}
+    sum_match_by_bucket = {}
+    low_confidence_sum_match = 0
     records_with = 0
     for view in views:
         performance = view["trace"].get("performance")
@@ -2419,9 +2435,32 @@ def _counts_tesseract_scope(views):
                     and entry.get("reason") in reasons:
                 reasons[entry["reason"]] += 1
                 counted = True
+                bucket = _confidence_bucket(entry.get("min_confidence"))
+                confidence_buckets[bucket] = (
+                    confidence_buckets.get(bucket, 0) + 1)
+                sum_match = entry.get("sum_match")
+                cross = sum_match_by_bucket.setdefault(bucket, {
+                    "sum_match": 0, "sum_mismatch": 0,
+                    "sum_match_absent": 0})
+                if sum_match is True:
+                    cross["sum_match"] += 1
+                    if entry["reason"] == "low_confidence":
+                        low_confidence_sum_match += 1
+                elif sum_match is False:
+                    cross["sum_mismatch"] += 1
+                else:
+                    cross["sum_match_absent"] += 1
         if counted:
             records_with += 1
     executed = sum(reasons.values())
+
+    def _bucket_key(bucket):
+        if bucket == "unknown":
+            return (2, 0)
+        if bucket == "100+":
+            return (1, 100)
+        return (0, int(bucket.split("-")[0]))
+
     return {
         "records": len(views),
         "records_with_attempts": records_with,
@@ -2430,6 +2469,13 @@ def _counts_tesseract_scope(views):
         "adoption_rate": (
             round(reasons["adopted"] / executed, 6) if executed else None),
         "reasons": reasons,
+        "min_confidence_buckets": dict(sorted(
+            confidence_buckets.items(),
+            key=lambda item: _bucket_key(item[0]))),
+        "sum_match_by_confidence_bucket": dict(sorted(
+            sum_match_by_bucket.items(),
+            key=lambda item: _bucket_key(item[0]))),
+        "low_confidence_sum_match": low_confidence_sum_match,
     }
 
 
@@ -3151,6 +3197,21 @@ def render_text(result):
                 f"low_confidence:{reasons['low_confidence']},"
                 f"sum_mismatch:{reasons['sum_mismatch']},"
                 f"error:{reasons['error']}")
+            buckets = counts_tess.get("min_confidence_buckets") or {}
+            lines.append(
+                "  min_confidence分布: " + (",".join(
+                    f"{bucket}:{count}"
+                    for bucket, count in buckets.items()) or "none"))
+            cross = (
+                counts_tess.get("sum_match_by_confidence_bucket") or {})
+            lines.append(
+                "  合計一致×confidence帯: " + (",".join(
+                    f"{bucket}=一致{data['sum_match']}"
+                    f"/不一致{data['sum_mismatch']}"
+                    f"/記録なし{data['sum_match_absent']}"
+                    for bucket, data in cross.items()) or "none")
+                + f" low_confidenceかつ合計一致="
+                f"{counts_tess.get('low_confidence_sum_match', 0)}")
             blur = speedup["blur_label_search"]["dev_validation"]
             searches = ",".join(
                 f"{key}:{count}"
