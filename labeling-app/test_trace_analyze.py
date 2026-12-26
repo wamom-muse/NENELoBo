@@ -937,7 +937,9 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         ]
         result = self.analyze(records, [
             manifest_record("a", "dev"),
-            manifest_record("b", "dev", screen_type="versus"),
+            # 実manifestでは対戦画像も screen_type=single になる。
+            # trace側の screen_type/layout で対戦と判定できること。
+            manifest_record("b", "dev"),
             manifest_record("c", "validation"),
             manifest_record("d", "test"),
         ])
