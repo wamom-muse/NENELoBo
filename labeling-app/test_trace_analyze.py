@@ -1003,15 +1003,20 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
                 attempt(0, 1, 1, 11, "band"),
             ])
         trace_a["performance"]["counts_tesseract"] = [
-            {"reason": "adopted", "min_confidence": 92.0},
-            {"reason": "sum_mismatch", "min_confidence": 95.0},
+            {"reason": "adopted", "min_confidence": 92.0,
+             "sum_match": True},
+            {"reason": "sum_mismatch", "min_confidence": 95.0,
+             "sum_match": False},
         ]
         trace_a["performance"]["blur_label_search"] = {
             "searches": 1, "early_exit": True}
         trace_b = self.perf_trace(
             "b", execution=6000, stages={"counts": 200})
         trace_b["performance"]["counts_tesseract"] = [
-            {"reason": "low_confidence", "min_confidence": 40.0}]
+            {"reason": "low_confidence", "min_confidence": 40.0,
+             "sum_match": True},
+            # 旧trace形式（sum_match記録なし）でも落ちない
+            {"reason": "low_confidence", "min_confidence": 65.0}]
         trace_b["performance"]["blur_label_search"] = {
             "searches": 2, "early_exit": False}
         # test は holdout で集計に入らない
@@ -1031,10 +1036,18 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         ])
         speedup = result["performance"]["speedup"]
         counts_tess = speedup["counts_tesseract"]["dev_validation"]
-        self.assertEqual(counts_tess["executed_players"], 3)
+        self.assertEqual(counts_tess["executed_players"], 4)
         self.assertEqual(counts_tess["adopted"], 1)
         self.assertEqual(counts_tess["reasons"]["sum_mismatch"], 1)
-        self.assertEqual(counts_tess["reasons"]["low_confidence"], 1)
+        self.assertEqual(counts_tess["reasons"]["low_confidence"], 2)
+        self.assertEqual(counts_tess["min_confidence_buckets"],
+                         {"40-49": 1, "60-69": 1, "90-99": 2})
+        cross = counts_tess["sum_match_by_confidence_bucket"]
+        self.assertEqual(cross["40-49"]["sum_match"], 1)
+        self.assertEqual(cross["60-69"]["sum_match_absent"], 1)
+        self.assertEqual(cross["90-99"]["sum_match"], 1)
+        self.assertEqual(cross["90-99"]["sum_mismatch"], 1)
+        self.assertEqual(counts_tess["low_confidence_sum_match"], 1)
         blur = speedup["blur_label_search"]["dev_validation"]
         self.assertEqual(blur["fired"], 2)
         self.assertEqual(blur["early_exit"], 1)
@@ -1051,7 +1064,10 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertEqual(attempts["success_by_scope"]["full"], {"0": 1})
         rendered = trace_analyze.render_text(result)
         self.assertIn("判定数tesseract先行", rendered)
-        self.assertIn("adoption_rate=33.3%", rendered)
+        self.assertIn("adoption_rate=25.0%", rendered)
+        self.assertIn("min_confidence分布: 40-49:1,60-69:1,90-99:2",
+                      rendered)
+        self.assertIn("low_confidenceかつ合計一致=1", rendered)
         self.assertIn("blur_label_search: fired=2 early_exit=1", rendered)
         self.assertIn("success_band=0:1", rendered)
 
