@@ -2259,8 +2259,15 @@ def _structural_gate_scope(views):
     対戦レコードは中央PERFECTラベルの x0 分布を出す。対戦側の
     x0 が閾値より十分右にあれば、ゲートで見逃さない根拠になる。
     """
-    standard = [view for view in views if view["screen_type"] != "versus"]
-    versus = [view for view in views if view["screen_type"] == "versus"]
+    # manifest の screen_type は対戦画像でも single 等になるため、
+    # 対戦判定は trace 側の screen_type / performance.layout で行う。
+    def is_versus(view):
+        return (
+            _safe_token(view["trace"].get("screen_type")) == "versus"
+            or _performance_view(view)["layout"] == "versus")
+
+    standard = [view for view in views if not is_versus(view)]
+    versus = [view for view in views if is_versus(view)]
 
     def gate_summary(group):
         summary = {"records": len(group), "absent": 0, "thresholds": {}}
