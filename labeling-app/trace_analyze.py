@@ -2157,6 +2157,205 @@ def _label_retry_rescue_diagnostics(by_split_views):
     }
 
 
+_VERSUS_CHECK_PATHS = (
+    "scaled_positive", "scaled_negative",
+    "fallback_positive", "fallback_negative",
+)
+_VERSUS_FALLBACK_REASONS = (
+    "partial_pair", "single_draw", "near_token", "scaled_error",
+)
+_STRUCTURAL_GATE_THRESHOLDS = (0.15, 0.20, 0.25)
+
+
+def _versus_check_view(view):
+    """1件分の対戦判定記録を取り出す。旧トレースは None（absent）。"""
+    performance = view["trace"].get("performance")
+    if not isinstance(performance, dict):
+        return None
+    versus = performance.get("versus_check")
+    if not isinstance(versus, dict):
+        return None
+    path = versus.get("path")
+    if path not in _VERSUS_CHECK_PATHS:
+        return None
+    reason = versus.get("fallback_reason")
+    if reason not in _VERSUS_FALLBACK_REASONS:
+        reason = None
+    hit = versus.get("hit_confidence")
+    if not isinstance(hit, dict):
+        hit = {}
+    return {
+        "path": path,
+        "fallback_reason": reason,
+        "positive": path in ("scaled_positive", "fallback_positive"),
+        "hit_confidence": {
+            key: (float(hit[key]) if _is_number(hit.get(key)) else None)
+            for key in ("win", "lose", "draw")
+        },
+    }
+
+
+def _versus_check_scope(views):
+    """対戦判定の経路別件数・フォールバック発火率・confidence分布。"""
+    checks = [_versus_check_view(view) for view in views]
+    recorded = [check for check in checks if check is not None]
+    paths = {
+        path: sum(1 for check in recorded if check["path"] == path)
+        for path in _VERSUS_CHECK_PATHS
+    }
+    fallback = paths["fallback_positive"] + paths["fallback_negative"]
+    reasons = {
+        reason: sum(
+            1 for check in recorded
+            if check["fallback_reason"] == reason)
+        for reason in _VERSUS_FALLBACK_REASONS
+    }
+    positives = [check for check in recorded if check["positive"]]
+    confidence = {}
+    for key in ("win", "lose", "draw"):
+        values = [
+            check["hit_confidence"][key] for check in positives
+            if check["hit_confidence"][key] is not None]
+        confidence[key] = _distribution(values, len(positives))
+    return {
+        "records": len(views),
+        "recorded": len(recorded),
+        "absent": len(views) - len(recorded),
+        "paths": paths,
+        "fallback_fired": fallback,
+        "fallback_rate": (
+            round(fallback / len(recorded), 6) if recorded else None),
+        "fallback_reasons": reasons,
+        "positive": len(positives),
+        "positive_hit_confidence": confidence,
+    }
+
+
+def _gate_passable(view, threshold):
+    """構造ゲート通過可能か。記録が無ければ None（absent）。
+
+    標準経路の regions.perfect_labels / miss_labels がどちらも
+    1組だけで、PERFECT の x0 が閾値以下なら通過可能とする。
+    """
+    regions = view["trace"].get("regions")
+    if not isinstance(regions, dict):
+        return None
+    perfect = regions.get("perfect_labels")
+    miss = regions.get("miss_labels")
+    if not isinstance(perfect, list) or not isinstance(miss, list):
+        return None
+    if len(perfect) != 1 or len(miss) != 1:
+        return False
+    box = _box_values(perfect[0])
+    if box is None:
+        return None
+    return box[0] <= threshold
+
+
+def _structural_gate_scope(views):
+    """構造ゲート（ラベル位置で対戦判定を省略）の判断材料。
+
+    標準経路レコードは閾値別の通過可能件数をレイアウト別に、
+    対戦レコードは中央PERFECTラベルの x0 分布を出す。対戦側の
+    x0 が閾値より十分右にあれば、ゲートで見逃さない根拠になる。
+    """
+    standard = [view for view in views if view["screen_type"] != "versus"]
+    versus = [view for view in views if view["screen_type"] == "versus"]
+
+    def gate_summary(group):
+        summary = {"records": len(group), "absent": 0, "thresholds": {}}
+        passable = {t: 0 for t in _STRUCTURAL_GATE_THRESHOLDS}
+        for view in group:
+            results = {
+                t: _gate_passable(view, t)
+                for t in _STRUCTURAL_GATE_THRESHOLDS}
+            if any(value is None for value in results.values()):
+                summary["absent"] += 1
+                continue
+            for threshold, value in results.items():
+                if value:
+                    passable[threshold] += 1
+        recorded = len(group) - summary["absent"]
+        for threshold in _STRUCTURAL_GATE_THRESHOLDS:
+            summary["thresholds"][str(threshold)] = {
+                "passable": passable[threshold],
+                "rate_of_recorded": (
+                    round(passable[threshold] / recorded, 6)
+                    if recorded else None),
+                "rate_of_records": (
+                    round(passable[threshold] / len(group), 6)
+                    if group else None),
+            }
+        return summary
+
+    by_layout = {}
+    layouts = sorted({
+        _performance_view(view)["layout"] for view in standard})
+    for layout in layouts:
+        group = [
+            view for view in standard
+            if _performance_view(view)["layout"] == layout]
+        by_layout[layout] = gate_summary(group)
+
+    versus_x0 = []
+    versus_absent = 0
+    for view in versus:
+        regions = view["trace"].get("regions")
+        box = None
+        if isinstance(regions, dict):
+            box = _box_values(regions.get("versus_perfect_label"))
+        if box is None:
+            versus_absent += 1
+        else:
+            versus_x0.append(box[0])
+    return {
+        "records": len(views),
+        "standard": gate_summary(standard),
+        "by_layout": by_layout,
+        "versus": {
+            "records": len(versus),
+            "absent": versus_absent,
+            "perfect_label_x0": _distribution(
+                versus_x0, len(versus)),
+        },
+    }
+
+
+def _versus_check_diagnostics(by_split_views):
+    dev = by_split_views["dev"]
+    validation = by_split_views["validation"]
+    return {
+        "definition": {
+            "paths": (
+                "scaled_positive/scaled_negative=縮小帯OCRで確定、"
+                "fallback_positive/fallback_negative=部分検出等の"
+                "安全弁で原寸判定へ回した件"),
+            "fallback_rate": "fallback件数 / 記録のある件数",
+            "positive_hit_confidence": (
+                "陽性件のWIN/LOSE/DRAWヒットconfidence分布"
+                "（縮小幅の余裕を見る材料）"),
+            "absent": "記録の無い旧トレースはabsentとして数える",
+            "structural_gate": (
+                "標準経路でPERFECT/MISS各1組かつperfect x0が閾値以下"
+                "なら通過可能。対戦件は中央ラベルx0分布を出す"),
+            "test": "holdoutのため集計に入れない",
+        },
+        "by_scope": {
+            "dev": _versus_check_scope(dev),
+            "validation": _versus_check_scope(validation),
+            "dev_validation": _versus_check_scope(dev + validation),
+        },
+        "structural_gate": {
+            "by_scope": {
+                "dev": _structural_gate_scope(dev),
+                "validation": _structural_gate_scope(validation),
+                "dev_validation": _structural_gate_scope(
+                    dev + validation),
+            },
+        },
+    }
+
+
 def _performance_diagnostics(by_split_views):
     dev = by_split_views["dev"]
     validation = by_split_views["validation"]
@@ -2182,6 +2381,7 @@ def _performance_diagnostics(by_split_views):
         },
         "label_retry_rescue": _label_retry_rescue_diagnostics(
             by_split_views),
+        "versus_check": _versus_check_diagnostics(by_split_views),
     }
 
 
@@ -2734,6 +2934,66 @@ def render_text(result):
                     scope, rescue["by_scope"][scope]))
             for layout, data in combined_rescue["by_layout"].items():
                 lines.append(_rescue_line(f"layout/{layout}", data))
+        versus_diag = performance.get("versus_check") or {}
+        if versus_diag:
+            def _pct(value):
+                return f"{value * 100:.1f}%" if value is not None else "n/a"
+
+            combined_versus = versus_diag["by_scope"]["dev_validation"]
+            paths = combined_versus["paths"]
+            reasons = combined_versus["fallback_reasons"]
+            lines.append(
+                "対戦画面判定（縮小帯OCR＋部分検出フォールバック、"
+                "testはholdoutで除外）:")
+            lines.append(
+                f"  dev+validation: recorded={combined_versus['recorded']}"
+                f"/{combined_versus['records']} "
+                f"absent={combined_versus['absent']} "
+                f"scaled_positive={paths['scaled_positive']} "
+                f"scaled_negative={paths['scaled_negative']} "
+                f"fallback_positive={paths['fallback_positive']} "
+                f"fallback_negative={paths['fallback_negative']} "
+                f"fallback_rate={_pct(combined_versus['fallback_rate'])} "
+                f"reasons=partial_pair:{reasons['partial_pair']},"
+                f"single_draw:{reasons['single_draw']},"
+                f"near_token:{reasons['near_token']},"
+                f"scaled_error:{reasons['scaled_error']}")
+            confidence = combined_versus["positive_hit_confidence"]
+            lines.append(
+                f"  positive={combined_versus['positive']} "
+                "hit_confidence min/median/max: " + " ".join(
+                    f"{key}={confidence[key]['min']}/"
+                    f"{confidence[key]['median']}/"
+                    f"{confidence[key]['max']}"
+                    f"(n={confidence[key]['count']})"
+                    for key in ("win", "lose", "draw")))
+            gate = versus_diag["structural_gate"]["by_scope"][
+                "dev_validation"]
+            standard = gate["standard"]
+            thresholds = standard["thresholds"]
+            lines.append(
+                "構造ゲート判断材料（標準経路でPERFECT/MISS各1組・"
+                "perfect x0が閾値以下なら通過可能）:")
+            lines.append(
+                f"  standard: records={standard['records']} "
+                f"absent={standard['absent']} " + " ".join(
+                    f"x0<={name}: {data['passable']}"
+                    f"({_pct(data['rate_of_records'])})"
+                    for name, data in thresholds.items()))
+            for layout, data in gate["by_layout"].items():
+                lines.append(
+                    f"  layout/{layout}: records={data['records']} "
+                    f"absent={data['absent']} " + " ".join(
+                        f"x0<={name}: {entry['passable']}"
+                        f"({_pct(entry['rate_of_records'])})"
+                        for name, entry in data["thresholds"].items()))
+            versus_x0 = gate["versus"]["perfect_label_x0"]
+            lines.append(
+                f"  versus: records={gate['versus']['records']} "
+                f"absent={gate['versus']['absent']} "
+                f"perfect_label_x0 min/median/max="
+                f"{versus_x0['min']}/{versus_x0['median']}/"
+                f"{versus_x0['max']}(n={versus_x0['count']})")
         for scope in ("dev", "validation"):
             data = performance["by_scope"][scope]
             top = ", ".join(
