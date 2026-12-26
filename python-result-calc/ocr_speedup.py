@@ -1,0 +1,108 @@
+"""速度改善の純粋ロジック（判定数tesseract先行・ラベル帯・blur早期終了）。
+
+result_calc は import 時に EasyOCR を初期化するため、判定だけを
+切り出して単体テストできるようにする。OCR 本体は result_calc 側。
+"""
+
+import re
+
+# ラベル帯（1800x1080 正規化後の PERFECT は y 約0.47〜0.59、
+# MISS は約0.73〜0.84 にある。上下に余裕を持たせた範囲）
+LABEL_BAND_TOP_RATIO = 0.38
+LABEL_BAND_BOTTOM_RATIO = 0.92
+
+# tesseract 先行の confidence 閾値。誤読なのに合計が総ノーツ数へ
+# 偶然一致する事故を避けるため、全トークンが高信頼の場合だけ採用する。
+COUNTS_TESSERACT_MIN_CONFIDENCE = 80.0
+
+
+def label_band_bounds(height):
+    """ラベル帯の (y0, y1) を返す。高さが小さくても空にならない。"""
+    height = int(height)
+    if height <= 0:
+        return 0, 0
+    y0 = min(height - 1, max(0, int(height * LABEL_BAND_TOP_RATIO)))
+    y1 = min(height, max(y0 + 1, int(height * LABEL_BAND_BOTTOM_RATIO)))
+    return y0, y1
+
+
+def offset_positions(positions, dy):
+    """(x, y, w, h) リストの y に帯の開始位置を足して元座標へ戻す。"""
+    return [(x, y + dy, w, h) for x, y, w, h in positions]
+
+
+def _parse_confidence(value):
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        return None
+    if confidence < 0:
+        return None
+    return confidence
+
+
+def evaluate_tesseract_counts(
+        tokens, totals,
+        min_confidence=COUNTS_TESSERACT_MIN_CONFIDENCE):
+    """tesseract の数字トークンを判定数として採用できるか判定する。
+
+    tokens は (text, confidence) の列。採用条件は、数字トークン5つ
+    以上・既存受理条件（perfect!=0、great<perfect*1.5）・全トークン
+    の confidence が閾値以上・合計が totals に一致、の全て。
+    戻り値は {"values": list|None, "reason": str,
+    "min_confidence": float|None}。reason は adopted / fewer_than_5 /
+    invalid_values / low_confidence / sum_mismatch。
+    """
+    parsed = []
+    for text, confidence in tokens:
+        digits = re.sub(r"\D", "", str(text))
+        if digits:
+            parsed.append((int(digits), _parse_confidence(confidence)))
+    if len(parsed) < 5:
+        return {"values": None, "reason": "fewer_than_5",
+                "min_confidence": None}
+    first = parsed[:5]
+    values = [value for value, _conf in first]
+    confidences = [conf for _value, conf in first]
+    known = [conf for conf in confidences if conf is not None]
+    min_conf = min(known) if known else None
+    if values[0] == 0 or values[1] >= values[0] * 1.5:
+        return {"values": None, "reason": "invalid_values",
+                "min_confidence": min_conf}
+    if len(known) < 5 or min_conf < min_confidence:
+        return {"values": None, "reason": "low_confidence",
+                "min_confidence": min_conf}
+    if sum(values) not in totals:
+        return {"values": None, "reason": "sum_mismatch",
+                "min_confidence": min_conf}
+    return {"values": values, "reason": "adopted",
+            "min_confidence": min_conf}
+
+
+def select_fuzzy_label_pair(
+        perfect_candidates, miss_candidates, width, height):
+    """blur 用ラベル候補から妥当な (perfect, miss) の組を選ぶ。
+
+    候補は (編集距離, -confidence, box) で、既存通り距離→confidence
+    の順に最小を取る。位置関係（MISS が PERFECT より十分下、左端が
+    揃っている）を満たさなければ None。戻り値は
+    (perfect_box, miss_box, perfect_distance, miss_distance)。
+    """
+    if not perfect_candidates or not miss_candidates:
+        return None
+    perfect_distance, _neg_conf, perfect_box = min(perfect_candidates)
+    miss_distance, _neg_conf, miss_box = min(miss_candidates)
+    if miss_box[1] < perfect_box[1] + height * 0.1:
+        return None
+    if abs(miss_box[0] - perfect_box[0]) > width * 0.05:
+        return None
+    return perfect_box, miss_box, perfect_distance, miss_distance
+
+
+def should_skip_unsharp(pair):
+    """素の画像の結果でアンシャープ側 OCR を省略できるか。
+
+    両ラベルとも編集距離0（完全一致）なら、アンシャープ側は距離を
+    これ以上良くできない。box の微差より OCR 1回分の削減を取る。
+    """
+    return bool(pair) and pair[2] == 0 and pair[3] == 0
