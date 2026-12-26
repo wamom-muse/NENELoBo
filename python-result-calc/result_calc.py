@@ -70,6 +70,7 @@ from trace_logic import (
     normalized_box,
     normalized_xywh,
     record_label_retry_attempt,
+    record_versus_check,
     select_jacket_candidate,
     select_title_candidate,
     timing_collector_context,
@@ -77,6 +78,7 @@ from trace_logic import (
     timing_stage,
     validate_ocr_title_total_notes,
 )
+from versus_check import classify_versus_tokens, scaled_strip_size
 
 logging.basicConfig(
     level=logging.INFO,
@@ -883,20 +885,88 @@ def extract_counts_lenient(right_half, title=None, trace_out=None,
         return None
 
 
+def _versus_ocr_tokens(image, purpose):
+    """帯OCRを1回実行し、(テキスト, confidence) の列を返す。"""
+    with timing_ocr_call("en", purpose, shape=image.shape):
+        results = reader.readtext(image, detail=1)
+    return [(text, conf) for _bbox, text, conf in results]
+
+
 def is_versus_screen(img):
-    """対戦リザルト画面かどうかを上部帯の WIN/LOSE（または DRAW×2）で判定する。"""
+    """対戦リザルト画面かどうかを上部帯の WIN/LOSE（または DRAW×2）で判定する。
+
+    帯を幅上限まで縮小してから OCR する（全件発火するため中央値に
+    効く）。縮小側で陽性にならなくても、片方だけ読めた・DRAWが
+    1つだけ・類似トークンが残った場合は原寸帯で再判定し、そちらを
+    採用する。見逃すと相手側の数値を返してしまうため、縮小側の
+    陰性をそのまま信じるのは痕跡が何も無い場合だけに限る。
+    元幅が上限以下なら縮小は起きず、同一入力の再OCRはしない。
+    """
+    strip = img[: int(img.shape[0] * 0.16)]
+    input_h, input_w = strip.shape[:2]
+    scaled_w, scaled_h = scaled_strip_size(input_w, input_h)
+    resized = (scaled_w, scaled_h) != (input_w, input_h)
+    input_size = [input_w, input_h]
+    scaled_size = [scaled_w, scaled_h]
+
+    scaled = None
+    fallback_reason = None
     try:
-        strip = img[: int(img.shape[0] * 0.16)]
-        with timing_ocr_call("en", "versus_check", shape=strip.shape):
-            versus_tokens = reader.readtext(strip, detail=0)
-        tokens = [t.upper() for t in versus_tokens]
+        image = (
+            cv2.resize(
+                strip, (scaled_w, scaled_h),
+                interpolation=cv2.INTER_AREA)
+            if resized else strip)
+        scaled = classify_versus_tokens(
+            _versus_ocr_tokens(image, "versus_check"))
+    except Exception as e:
+        if not resized:
+            logging.warning(f"対戦画面判定で例外: {e}")
+            record_versus_check(
+                "scaled_negative",
+                fallback_reason="scaled_error",
+                input_size=input_size, scaled_size=scaled_size)
+            return False
+        logging.warning(f"対戦画面判定（縮小帯）で例外、原寸へ: {e}")
+        fallback_reason = "scaled_error"
+
+    if scaled is not None:
+        if scaled["positive"]:
+            record_versus_check(
+                "scaled_positive",
+                input_size=input_size, scaled_size=scaled_size,
+                hit_confidence=scaled["hit_confidence"])
+            return True
+        fallback_reason = scaled["fallback_reason"]
+        if fallback_reason is None or not resized:
+            record_versus_check(
+                "scaled_negative",
+                input_size=input_size, scaled_size=scaled_size,
+                hit_confidence=scaled["hit_confidence"])
+            return False
+
+    # 安全弁: 部分検出・類似トークン・縮小側例外のときだけ原寸判定。
+    try:
+        original = classify_versus_tokens(
+            _versus_ocr_tokens(strip, "versus_check_fallback"))
     except Exception as e:
         logging.warning(f"対戦画面判定で例外: {e}")
+        record_versus_check(
+            "fallback_negative",
+            fallback_reason=fallback_reason,
+            input_size=input_size, scaled_size=scaled_size,
+            scaled_hit_confidence=(
+                scaled["hit_confidence"] if scaled else None))
         return False
-    has_win = any("WIN" in t for t in tokens)
-    has_lose = any("LOSE" in t for t in tokens)
-    draw_count = sum(1 for t in tokens if "DRAW" in t)
-    return (has_win and has_lose) or draw_count >= 2
+    record_versus_check(
+        "fallback_positive" if original["positive"]
+        else "fallback_negative",
+        fallback_reason=fallback_reason,
+        input_size=input_size, scaled_size=scaled_size,
+        hit_confidence=original["hit_confidence"],
+        scaled_hit_confidence=(
+            scaled["hit_confidence"] if scaled else None))
+    return original["positive"]
 
 
 def handle_versus_screen(img, trace=None):

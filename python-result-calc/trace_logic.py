@@ -598,6 +598,27 @@ def record_label_retry_attempt(index, elapsed_ms, perfect_count,
             index, elapsed_ms, perfect_count, miss_count, error=error)
 
 
+def record_versus_check(path, *, fallback_reason=None, input_size=None,
+                        scaled_size=None, hit_confidence=None,
+                        scaled_hit_confidence=None):
+    """対戦画面判定の経路を trace 有効時だけ記録する。
+
+    記録するのは経路・フォールバック理由・帯サイズ・ヒット
+    confidence だけ。OCR本文・曲名・名前・識別子は含めない。
+    trace 無効時（公開経路）は何もしない。
+    """
+    collector = active_timing_collector()
+    if collector is not None:
+        collector.versus_check(
+            path,
+            fallback_reason=fallback_reason,
+            input_size=input_size,
+            scaled_size=scaled_size,
+            hit_confidence=hit_confidence,
+            scaled_hit_confidence=scaled_hit_confidence,
+        )
+
+
 @contextmanager
 def timing_ocr_call(reader, purpose, shape=None):
     """trace 有効時だけ OCR 呼び出し回数・時間・入力ピクセル数を測る。"""
@@ -665,6 +686,7 @@ class TraceCollector:
         self._ocr_call_stats = {}
         self._flags = {}
         self._label_retry_attempts = []
+        self._versus_check = None
         self._request_timing = {}
         self._layout = None
         self._player_count = None
@@ -757,6 +779,57 @@ class TraceCollector:
                 "miss_count": int(miss_count),
                 "error": bool(error),
             })
+        except Exception:
+            # 計測側の失敗で認識結果を変えない。
+            pass
+
+    def versus_check(self, path, *, fallback_reason=None, input_size=None,
+                     scaled_size=None, hit_confidence=None,
+                     scaled_hit_confidence=None):
+        """対戦画面判定の経路・理由・帯サイズ・confidence だけを残す。
+
+        経路と理由は既知の値だけを受け付け、OCR本文等は記録しない。
+        """
+        try:
+            if path not in (
+                    "scaled_positive", "scaled_negative",
+                    "fallback_positive", "fallback_negative"):
+                return
+            if fallback_reason not in (
+                    None, "partial_pair", "single_draw", "near_token",
+                    "scaled_error"):
+                fallback_reason = None
+
+            def clean_size(size):
+                if not isinstance(size, (list, tuple)) or len(size) < 2:
+                    return None
+                try:
+                    return [int(size[0]), int(size[1])]
+                except (TypeError, ValueError):
+                    return None
+
+            def clean_confidence(values):
+                if not isinstance(values, dict):
+                    return None
+                cleaned = {}
+                for key in ("win", "lose", "draw"):
+                    value = values.get(key)
+                    cleaned[key] = (
+                        _round_float(value, 6)
+                        if isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        else None)
+                return cleaned
+
+            self._versus_check = {
+                "path": path,
+                "fallback_reason": fallback_reason,
+                "input_size": clean_size(input_size),
+                "scaled_size": clean_size(scaled_size),
+                "hit_confidence": clean_confidence(hit_confidence),
+                "scaled_hit_confidence": clean_confidence(
+                    scaled_hit_confidence),
+            }
         except Exception:
             # 計測側の失敗で認識結果を変えない。
             pass
@@ -959,6 +1032,9 @@ class TraceCollector:
             "fallbacks": self._derived_fallback_flags(results),
             "label_retry_attempts": [
                 dict(attempt) for attempt in self._label_retry_attempts],
+            "versus_check": (
+                dict(self._versus_check)
+                if self._versus_check is not None else None),
         }
 
     def finalize(self, results, *, screen_type=None, arbitration=None,

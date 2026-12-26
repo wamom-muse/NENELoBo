@@ -884,6 +884,101 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertIn("success_index=0:1,2:1", rendered)
         self.assertIn("attempts_absent=1", rendered)
 
+    def test_versus_check_and_structural_gate(self):
+        def box(x0):
+            return {"x0": x0, "y0": 0.5, "x1": x0 + 0.09, "y1": 0.53}
+
+        def versus_record(path, reason=None, win=None, lose=None):
+            return {
+                "path": path,
+                "fallback_reason": reason,
+                "input_size": [2560, 187],
+                "scaled_size": [1280, 94],
+                "hit_confidence": {
+                    "win": win, "lose": lose, "draw": None},
+                "scaled_hit_confidence": None,
+            }
+
+        # a: 通常画面・縮小で陰性・ラベル左1組（ゲート通過可能）
+        normal = self.perf_trace(
+            "a", execution=100, stages={"versus_screen_check": 60})
+        normal["performance"]["versus_check"] = versus_record(
+            "scaled_negative")
+        normal["regions"] = {
+            "perfect_labels": [box(0.10)],
+            "miss_labels": [box(0.10)],
+        }
+        # b: 対戦画面・フォールバックで陽性・中央ラベルx0=0.45
+        versus = self.perf_trace(
+            "b", execution=200, stages={"versus_screen_check": 70},
+            layout="versus")
+        versus["screen_type"] = "versus"
+        versus["performance"]["versus_check"] = versus_record(
+            "fallback_positive", reason="near_token",
+            win=0.98, lose=0.95)
+        versus["regions"] = {"versus_perfect_label": box(0.45)}
+        # c: 旧トレース（versus_check記録なし・regionsなし）
+        old = self.perf_trace(
+            "c", execution=300, stages={"versus_screen_check": 80})
+        # d: test は holdout で集計に入らない
+        test = self.perf_trace(
+            "d", execution=400, stages={"versus_screen_check": 90})
+        test["performance"]["versus_check"] = versus_record(
+            "scaled_positive", win=0.99, lose=0.99)
+        test["regions"] = {
+            "perfect_labels": [box(0.10)],
+            "miss_labels": [box(0.10)],
+        }
+        records = [
+            {"trace": normal, "label": make_label(), "line": 1},
+            {"trace": versus, "label": make_label(), "line": 2},
+            {"trace": old, "label": make_label(), "line": 3},
+            {"trace": test, "label": make_label(), "line": 4},
+        ]
+        result = self.analyze(records, [
+            manifest_record("a", "dev"),
+            manifest_record("b", "dev", screen_type="versus"),
+            manifest_record("c", "validation"),
+            manifest_record("d", "test"),
+        ])
+        diag = result["performance"]["versus_check"]
+        combined = diag["by_scope"]["dev_validation"]
+        self.assertEqual(combined["records"], 3)
+        self.assertEqual(combined["recorded"], 2)
+        self.assertEqual(combined["absent"], 1)
+        self.assertEqual(combined["paths"]["scaled_negative"], 1)
+        self.assertEqual(combined["paths"]["fallback_positive"], 1)
+        self.assertEqual(combined["paths"]["scaled_positive"], 0)
+        self.assertEqual(combined["fallback_fired"], 1)
+        self.assertEqual(combined["fallback_rate"], 0.5)
+        self.assertEqual(
+            combined["fallback_reasons"]["near_token"], 1)
+        self.assertEqual(combined["positive"], 1)
+        win_conf = combined["positive_hit_confidence"]["win"]
+        self.assertEqual(win_conf["count"], 1)
+        self.assertEqual(win_conf["median"], 0.98)
+
+        gate = diag["structural_gate"]["by_scope"]["dev_validation"]
+        self.assertEqual(gate["standard"]["records"], 2)
+        self.assertEqual(gate["standard"]["absent"], 1)
+        for threshold in ("0.15", "0.2", "0.25"):
+            self.assertEqual(
+                gate["standard"]["thresholds"][threshold]["passable"], 1)
+        self.assertEqual(
+            gate["by_layout"]["normal"]["thresholds"]["0.2"]
+            ["passable"], 1)
+        self.assertEqual(gate["versus"]["records"], 1)
+        self.assertEqual(gate["versus"]["absent"], 0)
+        self.assertEqual(
+            gate["versus"]["perfect_label_x0"]["median"], 0.45)
+        rendered = trace_analyze.render_text(result)
+        self.assertIn("対戦画面判定", rendered)
+        self.assertIn("fallback_rate=50.0%", rendered)
+        self.assertIn("構造ゲート判断材料", rendered)
+        self.assertIn("perfect_label_x0 min/median/max=0.45/0.45/0.45",
+                      rendered)
+        self.assertNotIn("Song A", rendered)
+
     def test_old_traces_only_do_not_crash(self):
         records = [
             {"trace": make_trace("a"), "label": make_label(), "line": 1},
@@ -898,6 +993,14 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertEqual(rescue["fired"], 0)
         self.assertEqual(rescue["performance_absent"], 1)
         self.assertIsNone(rescue["rescue_rate"])
+        versus = result["performance"]["versus_check"][
+            "by_scope"]["dev_validation"]
+        self.assertEqual(versus["absent"], 1)
+        self.assertIsNone(versus["fallback_rate"])
+        gate = result["performance"]["versus_check"][
+            "structural_gate"]["by_scope"]["dev_validation"]
+        self.assertEqual(gate["standard"]["absent"], 1)
+        self.assertEqual(gate["versus"]["records"], 0)
         rendered = trace_analyze.render_text(result)
         self.assertIn("段階別処理時間", rendered)
 
