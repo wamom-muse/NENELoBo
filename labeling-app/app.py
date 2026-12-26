@@ -512,10 +512,16 @@ def api_queue():
         return 0 if (item["tier"] == 2 or no_result) else 1
 
     queue = tiers[0] + tiers[1] + tiers[2]
-    queue.sort(key=lambda i: (role_rank(i), i["skipped"],
-                              i["ocr_at"] if i["ocr_at"] is not None
-                              else float("inf"),
-                              i["name"]))
+    if request.args.get("order") == "newest":
+        # 投稿日時の新しい順（ファイル名先頭がISO日時）。
+        # 役割割り当てとスキップ後回しは現行のまま
+        queue.sort(key=lambda i: i["name"], reverse=True)
+        queue.sort(key=lambda i: (role_rank(i), i["skipped"]))
+    else:
+        queue.sort(key=lambda i: (role_rank(i), i["skipped"],
+                                  i["ocr_at"] if i["ocr_at"] is not None
+                                  else float("inf"),
+                                  i["name"]))
     return jsonify({
         "total": total_images,
         "labeled": total_labeled,
@@ -1367,6 +1373,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="whoami" style="font-size:12px;color:var(--muted)"></div>
   <button class="sub" id="themeToggle" type="button">テーマ</button>
   <button class="sub" id="bulkReportBtn" type="button">一括申告</button>
+  <button class="sub" id="orderToggle" type="button">新しい順で進める</button>
   <button class="sub" id="statsToggle" type="button">精度</button>
   <button class="sub" id="statsCopy" type="button">精度をコピー</button>
   <div id="stats"></div>
@@ -1487,6 +1494,15 @@ let current = null;
 let baseVersion = null;
 let myRole = 'owner';
 let queueItems = [];
+let queueOrder = localStorage.getItem('labelingQueueOrder') || 'default';
+function queueUrl() {
+  return '/api/queue?limit=100' +
+    (queueOrder === 'newest' ? '&order=newest' : '');
+}
+function syncOrderToggle() {
+  document.getElementById('orderToggle').textContent =
+    queueOrder === 'newest' ? '現行の順番に戻す' : '新しい順で進める';
+}
 // dashboard 配下（/labeling/）でも直接アクセスでも動くよう相対化する
 const BASE = location.pathname.startsWith('/labeling/') ? '/labeling/' : '/';
 let csrfToken = '';
@@ -1659,7 +1675,7 @@ async function refresh(opts = {}) {
   }
   if (myRole !== 'owner') {
     // member は優先キュー中心。オーナー専用一覧・評価は出さない
-    const data = await (await api('/api/queue?limit=100')).json();
+    const data = await (await api(queueUrl())).json();
     queueItems = data.queue || [];
     setProgress(data.labeled || 0, data.total || 0,
       ` / 未入力 ${data.total_unlabeled} 件`);
@@ -1675,7 +1691,7 @@ async function refresh(opts = {}) {
   }
   const [data, queueData] = await Promise.all([
     (await api('/api/images')).json(),
-    (await api('/api/queue?limit=100')).json(),
+    (await api(queueUrl())).json(),
   ]);
   setProgress(data.labeled, data.total);
   queueItems = queueData.queue || [];
@@ -1912,7 +1928,7 @@ async function openBulk() {
     const data = await (await api('/api/not-result')).json();
     bulkItems = data.items || [];
   } else {
-    const data = await (await api('/api/queue?limit=100')).json();
+    const data = await (await api(queueUrl())).json();
     bulkItems = data.queue || [];
   }
   grid.innerHTML = bulkItems.map(i => `
@@ -1947,6 +1963,13 @@ async function openBulk() {
   });
 }
 document.getElementById('bulkReportBtn').onclick = openBulk;
+document.getElementById('orderToggle').onclick = () => withBusy(async () => {
+  queueOrder = queueOrder === 'newest' ? 'default' : 'newest';
+  localStorage.setItem('labelingQueueOrder', queueOrder);
+  syncOrderToggle();
+  await refresh({ light: true });
+  if (queueItems.length > 0) await select(queueItems[0].name);
+});
 document.getElementById('bulkClose').onclick = () =>
   document.getElementById('bulkPanel').classList.remove('open');
 document.getElementById('bulkSubmit').onclick = () => withBusy(async () => {
@@ -2071,6 +2094,7 @@ document.getElementById('replay').onclick = async () => {
   }
 };
 async function init() {
+  syncOrderToggle();
   await loadCsrf();
   try {
     const me = await (await api('/api/me')).json();

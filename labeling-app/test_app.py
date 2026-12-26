@@ -370,6 +370,20 @@ class CommunityLabelingTest(unittest.TestCase):
                          user_id="222", username="member2")
         self.assertEqual(resp.status_code, 200)
 
+    def test_queue_newest_order(self):
+        self.write_image("2026-01-01T00-00-00-000Z-1-1.png",
+                         prediction=self.prediction())
+        self.write_image("2026-03-01T00-00-00-000Z-3-3.png",
+                         prediction=self.prediction())
+        self.write_image("2026-02-01T00-00-00-000Z-2-2.png",
+                         prediction=self.prediction())
+        queue = self.get("/api/queue?order=newest").get_json()
+        self.assertEqual(
+            [i["name"] for i in queue["queue"]],
+            ["2026-03-01T00-00-00-000Z-3-3.png",
+             "2026-02-01T00-00-00-000Z-2-2.png",
+             "2026-01-01T00-00-00-000Z-1-1.png"])
+
     def test_queue_order_claim_skip_and_not_result(self):
         self.write_image("ok.png", prediction=self.prediction())
         self.write_image("corrected.png", prediction=self.prediction(
