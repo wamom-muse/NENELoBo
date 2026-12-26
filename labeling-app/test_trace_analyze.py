@@ -875,11 +875,14 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
                          {"1": 1, "2": 1, "3": 1})
         self.assertEqual(attempts["success_index_distribution"],
                          {"0": 1, "2": 1})
-        self.assertEqual(attempts["by_index"]["0"]["executed"], 3)
-        self.assertEqual(attempts["by_index"]["0"]["success"], 1)
-        self.assertEqual(attempts["by_index"]["2"]["executed"], 1)
-        self.assertEqual(attempts["by_index"]["2"]["success"], 1)
-        self.assertEqual(attempts["by_index"]["0"]["total_ms"], 3000)
+        self.assertEqual(
+            attempts["by_index"]["unknown:0"]["executed"], 3)
+        self.assertEqual(attempts["by_index"]["unknown:0"]["success"], 1)
+        self.assertEqual(
+            attempts["by_index"]["unknown:2"]["executed"], 1)
+        self.assertEqual(attempts["by_index"]["unknown:2"]["success"], 1)
+        self.assertEqual(
+            attempts["by_index"]["unknown:0"]["total_ms"], 3000)
         rendered = trace_analyze.render_text(result)
         self.assertIn("success_index=0:1,2:1", rendered)
         self.assertIn("attempts_absent=1", rendered)
@@ -980,6 +983,77 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertIn("perfect_label_x0 min/median/max=0.45/0.45/0.45",
                       rendered)
         self.assertNotIn("Song A", rendered)
+
+    def test_speedup_diagnostics_and_retry_calls(self):
+        retry = "label_detection_preprocess_retry"
+
+        def attempt(index, perfect, miss, call_id, scope):
+            return {"index": index, "elapsed_ms": 100,
+                    "perfect_count": perfect, "miss_count": miss,
+                    "error": False, "call_id": call_id, "scope": scope}
+
+        # 1件の中で extract が2回呼ばれ、帯で失敗して全画面で成功、
+        # 次の呼び出しは帯 index0 で成功する形
+        trace_a = self.perf_trace(
+            "a", execution=5000, stages={retry: 3000, "counts": 100},
+            label_retry_attempts=[
+                attempt(0, 0, 0, 10, "band"),
+                attempt(1, 0, 0, 10, "band"),
+                attempt(0, 1, 1, 10, "full"),
+                attempt(0, 1, 1, 11, "band"),
+            ])
+        trace_a["performance"]["counts_tesseract"] = [
+            {"reason": "adopted", "min_confidence": 92.0},
+            {"reason": "sum_mismatch", "min_confidence": 95.0},
+        ]
+        trace_a["performance"]["blur_label_search"] = {
+            "searches": 1, "early_exit": True}
+        trace_b = self.perf_trace(
+            "b", execution=6000, stages={"counts": 200})
+        trace_b["performance"]["counts_tesseract"] = [
+            {"reason": "low_confidence", "min_confidence": 40.0}]
+        trace_b["performance"]["blur_label_search"] = {
+            "searches": 2, "early_exit": False}
+        # test は holdout で集計に入らない
+        trace_test = self.perf_trace(
+            "e", execution=7000, stages={"counts": 300})
+        trace_test["performance"]["counts_tesseract"] = [
+            {"reason": "adopted", "min_confidence": 99.0}]
+        records = [
+            {"trace": trace_a, "label": make_label(), "line": 1},
+            {"trace": trace_b, "label": make_label(), "line": 2},
+            {"trace": trace_test, "label": make_label(), "line": 3},
+        ]
+        result = self.analyze(records, [
+            manifest_record("a", "dev"),
+            manifest_record("b", "validation"),
+            manifest_record("e", "test"),
+        ])
+        speedup = result["performance"]["speedup"]
+        counts_tess = speedup["counts_tesseract"]["dev_validation"]
+        self.assertEqual(counts_tess["executed_players"], 3)
+        self.assertEqual(counts_tess["adopted"], 1)
+        self.assertEqual(counts_tess["reasons"]["sum_mismatch"], 1)
+        self.assertEqual(counts_tess["reasons"]["low_confidence"], 1)
+        blur = speedup["blur_label_search"]["dev_validation"]
+        self.assertEqual(blur["fired"], 2)
+        self.assertEqual(blur["early_exit"], 1)
+        self.assertEqual(
+            blur["searches_distribution"], {"1": 1, "2": 1})
+        attempts = result["performance"]["label_retry_rescue"][
+            "by_scope"]["dev_validation"]["attempts"]
+        self.assertEqual(attempts["call_count"], 2)
+        self.assertEqual(attempts["attempt_count_distribution"],
+                         {"1": 1, "3": 1})
+        self.assertEqual(attempts["success_index_distribution"],
+                         {"0": 2})
+        self.assertEqual(attempts["success_by_scope"]["band"], {"0": 1})
+        self.assertEqual(attempts["success_by_scope"]["full"], {"0": 1})
+        rendered = trace_analyze.render_text(result)
+        self.assertIn("判定数tesseract先行", rendered)
+        self.assertIn("adoption_rate=33.3%", rendered)
+        self.assertIn("blur_label_search: fired=2 early_exit=1", rendered)
+        self.assertIn("success_band=0:1", rendered)
 
     def test_old_traces_only_do_not_crash(self):
         records = [
