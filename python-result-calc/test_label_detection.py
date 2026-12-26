@@ -87,7 +87,8 @@ finally:
     for name in (
             "result_calc", "trace_logic", "count_correction",
             "difficulty_resolve", "api_guard", "jacket_crop",
-            "name_extract", "title_fallback", "priority_queue"):
+            "name_extract", "title_fallback", "priority_queue",
+            "ocr_speedup", "versus_check"):
         sys.modules.pop(name, None)
     for name, original in _saved_modules.items():
         if original is None:
@@ -152,11 +153,13 @@ class DetectPositionsTest(unittest.TestCase):
         result_calc.preprocess_image_for_ocr = (
             lambda image, *args, **kwargs: image)
         try:
+            # 再試行はラベル帯（y=410〜993）で走るため、帯内座標で返す。
+            # 元座標へ戻って (118, 582) / (118, 786) になること。
             _stubs["pytesseract"].queue = [
                 ocr_details([]),          # 初期検出: 位置なし
-                ocr_details([]),          # 再試行 index 0: 位置なし
-                ocr_details([             # 再試行 index 1: 成功
-                    ("PERFECT", 118, 582), ("MISS", 118, 786)]),
+                ocr_details([]),          # 帯再試行 index 0: 位置なし
+                ocr_details([             # 帯再試行 index 1: 成功
+                    ("PERFECT", 118, 172), ("MISS", 118, 376)]),
             ]
             collector = trace_logic.TraceCollector(
                 image_sha256="c" * 64, width=1920, height=1080,
@@ -176,6 +179,9 @@ class DetectPositionsTest(unittest.TestCase):
             [(a["index"], a["perfect_count"], a["miss_count"])
              for a in attempts],
             [(0, 0, 0), (1, 1, 1)])
+        self.assertEqual([a["scope"] for a in attempts], ["band", "band"])
+        self.assertIsNotNone(attempts[0]["call_id"])
+        self.assertEqual(attempts[0]["call_id"], attempts[1]["call_id"])
 
 
 if __name__ == "__main__":
