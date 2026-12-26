@@ -586,16 +586,40 @@ def timing_stage(name):
 
 
 def record_label_retry_attempt(index, elapsed_ms, perfect_count,
-                               miss_count, *, error=False):
+                               miss_count, *, error=False, call_id=None,
+                               scope=None):
     """ラベル検出再試行の試行1回分を trace 有効時だけ記録する。
 
-    記録するのは試行index・所要ms・位置件数だけ。OCR本文・曲名・
-    名前・識別子は含めない。trace 無効時（公開経路）は何もしない。
+    記録するのは試行index・所要ms・位置件数・呼び出し連番・帯/全画面
+    の別だけ。OCR本文・曲名・名前・識別子は含めない。trace 無効時
+    （公開経路）は何もしない。
     """
     collector = active_timing_collector()
     if collector is not None:
         collector.label_retry_attempt(
-            index, elapsed_ms, perfect_count, miss_count, error=error)
+            index, elapsed_ms, perfect_count, miss_count, error=error,
+            call_id=call_id, scope=scope)
+
+
+def record_counts_tesseract(reason, *, min_confidence=None):
+    """判定数tesseract先行の結果を trace 有効時だけ記録する。
+
+    記録するのは理由（adopted / fewer_than_5 / invalid_values /
+    low_confidence / sum_mismatch / error）と最小confidenceだけ。
+    OCR本文・数値は含めない。
+    """
+    collector = active_timing_collector()
+    if collector is not None:
+        collector.counts_tesseract(
+            reason, min_confidence=min_confidence)
+
+
+def record_blur_label_search(*, searches, early_exit):
+    """blurラベル探索の回数と早期終了を trace 有効時だけ記録する。"""
+    collector = active_timing_collector()
+    if collector is not None:
+        collector.blur_label_search(
+            searches=searches, early_exit=early_exit)
 
 
 def record_versus_check(path, *, fallback_reason=None, input_size=None,
@@ -686,6 +710,8 @@ class TraceCollector:
         self._ocr_call_stats = {}
         self._flags = {}
         self._label_retry_attempts = []
+        self._counts_tesseract = []
+        self._blur_label_search = None
         self._versus_check = None
         self._request_timing = {}
         self._layout = None
@@ -769,8 +795,9 @@ class TraceCollector:
                 pass
 
     def label_retry_attempt(self, index, elapsed_ms, perfect_count,
-                            miss_count, *, error=False):
-        """再試行の試行index・所要ms・位置件数だけを蓄積する。"""
+                            miss_count, *, error=False, call_id=None,
+                            scope=None):
+        """再試行の試行index・所要ms・位置件数・呼び出し連番・範囲を蓄積する。"""
         try:
             self._label_retry_attempts.append({
                 "index": int(index),
@@ -778,9 +805,42 @@ class TraceCollector:
                 "perfect_count": int(perfect_count),
                 "miss_count": int(miss_count),
                 "error": bool(error),
+                "call_id": (
+                    int(call_id)
+                    if isinstance(call_id, int)
+                    and not isinstance(call_id, bool) else None),
+                "scope": scope if scope in ("band", "full") else None,
             })
         except Exception:
             # 計測側の失敗で認識結果を変えない。
+            pass
+
+    def counts_tesseract(self, reason, *, min_confidence=None):
+        """判定数tesseract先行の理由と最小confidenceだけを蓄積する。"""
+        try:
+            if reason not in (
+                    "adopted", "fewer_than_5", "invalid_values",
+                    "low_confidence", "sum_mismatch", "error"):
+                return
+            self._counts_tesseract.append({
+                "reason": reason,
+                "min_confidence": (
+                    _round_float(min_confidence, 3)
+                    if isinstance(min_confidence, (int, float))
+                    and not isinstance(min_confidence, bool)
+                    else None),
+            })
+        except Exception:
+            pass
+
+    def blur_label_search(self, *, searches, early_exit):
+        """blurラベル探索の回数と早期終了だけを残す。"""
+        try:
+            self._blur_label_search = {
+                "searches": int(searches),
+                "early_exit": bool(early_exit),
+            }
+        except Exception:
             pass
 
     def versus_check(self, path, *, fallback_reason=None, input_size=None,
@@ -1032,6 +1092,11 @@ class TraceCollector:
             "fallbacks": self._derived_fallback_flags(results),
             "label_retry_attempts": [
                 dict(attempt) for attempt in self._label_retry_attempts],
+            "counts_tesseract": [
+                dict(entry) for entry in self._counts_tesseract],
+            "blur_label_search": (
+                dict(self._blur_label_search)
+                if self._blur_label_search is not None else None),
             "versus_check": (
                 dict(self._versus_check)
                 if self._versus_check is not None else None),
