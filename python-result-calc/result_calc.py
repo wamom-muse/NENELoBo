@@ -69,6 +69,8 @@ from trace_logic import (
     arbitrate_title_candidates,
     normalized_box,
     normalized_xywh,
+    record_blur_label_search,
+    record_counts_tesseract,
     record_label_retry_attempt,
     record_versus_check,
     select_jacket_candidate,
@@ -77,6 +79,13 @@ from trace_logic import (
     timing_ocr_call,
     timing_stage,
     validate_ocr_title_total_notes,
+)
+from ocr_speedup import (
+    evaluate_tesseract_counts,
+    label_band_bounds,
+    offset_positions,
+    select_fuzzy_label_pair,
+    should_skip_unsharp,
 )
 from versus_check import classify_versus_tokens, scaled_strip_size
 
@@ -604,7 +613,21 @@ def preprocess_image_for_ocr_simple(image):
     return blurred
 
 
+# extract_perfect_miss_positions の呼び出し連番。trace の試行記録を
+# 呼び出し単位で区切るためだけに使う（黒塗りループで複数回呼ばれる）。
+_label_extract_call_counter = [0]
+_label_extract_call_lock = threading.Lock()
+
+
+def _next_label_extract_call_id():
+    with _label_extract_call_lock:
+        _label_extract_call_counter[0] += 1
+        return _label_extract_call_counter[0]
+
+
 def extract_perfect_miss_positions(image):
+    call_id = _next_label_extract_call_id()
+
     def detect_positions(img):
         with timing_ocr_call(
                 "tesseract", "label_detection", shape=img.shape):
@@ -640,12 +663,24 @@ def extract_perfect_miss_positions(image):
     if perfects or misses:
         return perfects, misses
 
-    # 2回目（固定パラメータで再前処理）
+    # 2回目（固定パラメータで再前処理）。まずラベル帯だけを試し、
+    # 全パラメータ失敗したら従来の全画面再試行へ落とす（救済経路を
+    # 減らさない）。帯は高さ54%で、ALL PERFECTバナーは上部にある
+    # ため帯内では通常検出されず黒塗りも発生しない。
     with timing_stage("label_detection_preprocess_retry"):
-        return _extract_positions_retry(image, detect_positions)
+        y0, y1 = label_band_bounds(image.shape[0])
+        perfects, misses = _extract_positions_retry(
+            image[y0:y1], detect_positions,
+            call_id=call_id, scope="band", y_offset=y0)
+        if perfects or misses:
+            return perfects, misses
+        return _extract_positions_retry(
+            image, detect_positions,
+            call_id=call_id, scope="full", y_offset=0)
 
 
-def _extract_positions_retry(image, detect_positions):
+def _extract_positions_retry(image, detect_positions, *, call_id=None,
+                             scope="full", y_offset=0):
     for index, params in enumerate(FIXED_PREPROCESS_PARAMS):
         started = time.perf_counter()
         perfects, misses = [], []
@@ -656,22 +691,31 @@ def _extract_positions_retry(image, detect_positions):
                 params["threshold"],
                 params["blur_ksize"],
                 params["contrast"],
-                params["resize_ratio"],
+                # 拡大はピクセル数を増やす割に効きが薄く、検出位置の
+                # 座標系も元画像からずれるため1.0で頭打ちにする。
+                min(params["resize_ratio"], 1.0),
                 gaussian_blur_ksize=params["gaussian_blur_ksize"],
                 use_clahe=params["use_clahe"],
             )
             perfects, misses = detect_positions(processed)
+            if y_offset:
+                perfects = offset_positions(perfects, y_offset)
+                misses = offset_positions(misses, y_offset)
         except Exception as e:
             error = True
+            perfects, misses = [], []
             logging.warning(f"[extract retry] 再処理エラー: {e}")
         finally:
-            # 試行index・所要時間・位置件数だけをtrace計測内に記録する。
+            # 試行index・所要時間・位置件数・呼び出し連番・範囲だけを
+            # trace計測内に記録する。
             record_label_retry_attempt(
                 index,
                 (time.perf_counter() - started) * 1000,
                 len(perfects),
                 len(misses),
                 error=error,
+                call_id=call_id,
+                scope=scope,
             )
         if perfects or misses:
             return perfects, misses
@@ -714,6 +758,36 @@ def detect_label_positions_easyocr(image):
         elif up == "MISS":
             miss_positions.append(pos)
     return perfect_positions, miss_positions
+
+
+def try_tesseract_counts(right_half, totals):
+    """判定数を tesseract で先行読みし、裏が取れた場合だけ値を返す。
+
+    合計が総ノーツ数に一致し全トークンが高信頼の場合だけ採用する
+    （evaluate_tesseract_counts）。条件を満たさなければ None を返し、
+    呼び出し側は従来の EasyOCR 前処理ループへそのまま落ちる。
+    """
+    try:
+        with timing_stage("counts_tesseract"):
+            preprocessed = preprocess_image_for_ocr_simple(right_half)
+            with timing_ocr_call(
+                    "tesseract", "counts_tesseract",
+                    shape=preprocessed.shape):
+                details = pytesseract.image_to_data(
+                    preprocessed,
+                    config=(
+                        "--psm 6 "
+                        "-c tessedit_char_whitelist=0123456789"),
+                    output_type=pytesseract.Output.DICT)
+        tokens = list(zip(details["text"], details["conf"]))
+        result = evaluate_tesseract_counts(tokens, totals)
+    except Exception as e:
+        logging.warning(f"[counts tesseract] 先行読みで例外: {e}")
+        record_counts_tesseract("error")
+        return None
+    record_counts_tesseract(
+        result["reason"], min_confidence=result["min_confidence"])
+    return result["values"]
 
 
 def extract_score_with_easyocr(image):
@@ -1130,15 +1204,30 @@ def _levenshtein(a, b):
 def find_label_boxes_fuzzy(img):
     """ぼけ画像向けに PERFECT/MISS ラベル位置を曖昧一致で探す。
 
-    img は 1800x1080 リサイズ済み画像。素の画像とアンシャープ画像の
-    両方で OCR し、編集距離2以内のトークンをラベル候補とする。
-    (perfect_box, miss_box) か None を返す。box は (x0, y0, x1, y1)。
+    img は 1800x1080 リサイズ済み画像。左60%×ラベル帯（高さ
+    38〜92%）を素の画像で OCR し、両ラベルとも完全一致で妥当な組が
+    取れたらアンシャープ側を省略する。取れなければアンシャープ画像
+    でも OCR し、編集距離2以内のトークンを候補に加える。
+    (perfect_box, miss_box) か None を返す。box は元画像座標の
+    (x0, y0, x1, y1)。
     """
     h, w = img.shape[:2]
-    left = img[:, : int(w * 0.6)]
+    y0, y1 = label_band_bounds(h)
+    left = img[y0:y1, : int(w * 0.6)]
     perfect_candidates = []
     miss_candidates = []
-    for image in (left, _unsharp(left)):
+    searches = 0
+    early_exit = False
+    pair = None
+    for image in (left, None):
+        if image is None:
+            # 2回目はアンシャープ画像。素の画像で完全一致の組が
+            # 取れていれば距離はこれ以上良くならないので省略する。
+            if should_skip_unsharp(pair):
+                early_exit = True
+                break
+            image = _unsharp(left)
+        searches += 1
         with timing_ocr_call(
                 "en", "blur_label_search", shape=image.shape):
             blur_results = reader.readtext(image, detail=1)
@@ -1147,7 +1236,7 @@ def find_label_boxes_fuzzy(img):
             if len(letters) < 4:
                 continue
             xs = [p[0] for p in bbox]
-            ys = [p[1] for p in bbox]
+            ys = [p[1] + y0 for p in bbox]
             box = (min(xs), min(ys), max(xs), max(ys))
             if box[0] > w * 0.5:
                 continue
@@ -1157,16 +1246,12 @@ def find_label_boxes_fuzzy(img):
             d_miss = _levenshtein(letters, "MISS")
             if d_miss <= 2:
                 miss_candidates.append((d_miss, -conf, box))
-    if not perfect_candidates or not miss_candidates:
+        pair = select_fuzzy_label_pair(
+            perfect_candidates, miss_candidates, w, h)
+    record_blur_label_search(searches=searches, early_exit=early_exit)
+    if pair is None:
         return None
-    perfect_box = min(perfect_candidates)[2]
-    miss_box = min(miss_candidates)[2]
-    # 位置関係の妥当性（MISS が PERFECT より十分下、左端が揃っている）
-    if miss_box[1] < perfect_box[1] + h * 0.1:
-        return None
-    if abs(miss_box[0] - perfect_box[0]) > w * 0.05:
-        return None
-    return perfect_box, miss_box
+    return pair[0], pair[1]
 
 
 def handle_blur_fallback(img, song_title, trace=None):
@@ -2349,10 +2434,35 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
         zero_token_count = 0
         nonzero_token_seen = False
 
+        # totals で裏が取れる場合だけ tesseract 先行読みで確定し、
+        # EasyOCR の前処理ループを省略する。取れなければ従来通り。
+        tesseract_values = (
+            try_tesseract_counts(right_half, totals) if totals else None)
+        if tesseract_values is not None:
+            candidates.append((
+                tesseract_values, 0.5, "tesseract", None))
+            trace_candidates.append({
+                "values": list(tesseract_values),
+                "confidence": 0.5,
+                "source": "tesseract",
+                "recipe": "tesseract",
+                "generation_phase": "tesseract",
+            })
+            nonzero_token_seen = True
+            if player_trace is not None:
+                player_trace["counts_attempts"].append({
+                    "attempt": -1,
+                    "recipe": "tesseract",
+                    "values": list(tesseract_values),
+                    "accepted_candidate": True,
+                    "rejection_reason": None,
+                })
         _fixed_started = (
             collector.begin_stage("counts_fixed_attempts")
-            if collector is not None else None)
-        for attempt, chosen in enumerate(saved_params):
+            if collector is not None and tesseract_values is None
+            else None)
+        for attempt, chosen in enumerate(
+                [] if tesseract_values is not None else saved_params):
             threshold = chosen["threshold"]
             blur_ksize = chosen["blur_ksize"]
             contrast = chosen["contrast"]
@@ -2454,7 +2564,7 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
             elif attempt_trace is not None:
                 attempt_trace["rejection_reason"] = "fewer_than_5_tokens"
 
-        if collector is not None:
+        if collector is not None and _fixed_started is not None:
             collector.end_stage("counts_fixed_attempts", _fixed_started)
         chosen_values = None
         chosen_description = None
