@@ -83,6 +83,7 @@ from trace_logic import (
 from ocr_speedup import (
     evaluate_tesseract_counts,
     label_band_bounds,
+    LABEL_RETRY_BAND_PARAM_LIMIT,
     offset_positions,
     select_fuzzy_label_pair,
     should_skip_unsharp,
@@ -663,15 +664,18 @@ def extract_perfect_miss_positions(image):
     if perfects or misses:
         return perfects, misses
 
-    # 2回目（固定パラメータで再前処理）。まずラベル帯だけを試し、
-    # 全パラメータ失敗したら従来の全画面再試行へ落とす（救済経路を
-    # 減らさない）。帯は高さ54%で、ALL PERFECTバナーは上部にある
+    # 2回目（固定パラメータで再前処理）。まずラベル帯で最初の
+    # LABEL_RETRY_BAND_PARAM_LIMIT 種だけ試し、失敗したら従来の
+    # 全画面再試行（全パラメータ）へ落とす（救済経路を減らさない）。
+    # v5計測で帯10種の空振りが二度手間になり悪化したため帯は
+    # 3種に限る。帯は高さ54%で、ALL PERFECTバナーは上部にある
     # ため帯内では通常検出されず黒塗りも発生しない。
     with timing_stage("label_detection_preprocess_retry"):
         y0, y1 = label_band_bounds(image.shape[0])
         perfects, misses = _extract_positions_retry(
             image[y0:y1], detect_positions,
-            call_id=call_id, scope="band", y_offset=y0)
+            call_id=call_id, scope="band", y_offset=y0,
+            param_limit=LABEL_RETRY_BAND_PARAM_LIMIT)
         if perfects or misses:
             return perfects, misses
         return _extract_positions_retry(
@@ -680,8 +684,11 @@ def extract_perfect_miss_positions(image):
 
 
 def _extract_positions_retry(image, detect_positions, *, call_id=None,
-                             scope="full", y_offset=0):
-    for index, params in enumerate(FIXED_PREPROCESS_PARAMS):
+                             scope="full", y_offset=0, param_limit=None):
+    params_list = FIXED_PREPROCESS_PARAMS
+    if param_limit is not None:
+        params_list = params_list[:max(0, param_limit)]
+    for index, params in enumerate(params_list):
         started = time.perf_counter()
         perfects, misses = [], []
         error = False
@@ -786,7 +793,8 @@ def try_tesseract_counts(right_half, totals):
         record_counts_tesseract("error")
         return None
     record_counts_tesseract(
-        result["reason"], min_confidence=result["min_confidence"])
+        result["reason"], min_confidence=result["min_confidence"],
+        sum_match=result.get("sum_match"))
     return result["values"]
 
 

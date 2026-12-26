@@ -601,17 +601,18 @@ def record_label_retry_attempt(index, elapsed_ms, perfect_count,
             call_id=call_id, scope=scope)
 
 
-def record_counts_tesseract(reason, *, min_confidence=None):
+def record_counts_tesseract(reason, *, min_confidence=None,
+                            sum_match=None):
     """判定数tesseract先行の結果を trace 有効時だけ記録する。
 
     記録するのは理由（adopted / fewer_than_5 / invalid_values /
-    low_confidence / sum_mismatch / error）と最小confidenceだけ。
-    OCR本文・数値は含めない。
+    low_confidence / sum_mismatch / error）と最小confidence、合計が
+    総ノーツ数に一致したかだけ。OCR本文・数値は含めない。
     """
     collector = active_timing_collector()
     if collector is not None:
         collector.counts_tesseract(
-            reason, min_confidence=min_confidence)
+            reason, min_confidence=min_confidence, sum_match=sum_match)
 
 
 def record_blur_label_search(*, searches, early_exit):
@@ -815,8 +816,9 @@ class TraceCollector:
             # 計測側の失敗で認識結果を変えない。
             pass
 
-    def counts_tesseract(self, reason, *, min_confidence=None):
-        """判定数tesseract先行の理由と最小confidenceだけを蓄積する。"""
+    def counts_tesseract(self, reason, *, min_confidence=None,
+                         sum_match=None):
+        """判定数tesseract先行の理由・最小confidence・合計一致だけを蓄積する。"""
         try:
             if reason not in (
                     "adopted", "fewer_than_5", "invalid_values",
@@ -829,6 +831,8 @@ class TraceCollector:
                     if isinstance(min_confidence, (int, float))
                     and not isinstance(min_confidence, bool)
                     else None),
+                "sum_match": (
+                    sum_match if isinstance(sum_match, bool) else None),
             })
         except Exception:
             pass

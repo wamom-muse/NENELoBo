@@ -15,6 +15,11 @@ LABEL_BAND_BOTTOM_RATIO = 0.92
 # 偶然一致する事故を避けるため、全トークンが高信頼の場合だけ採用する。
 COUNTS_TESSERACT_MIN_CONFIDENCE = 80.0
 
+# ラベル再試行で帯を試す前処理パラメータ数。v5計測では帯10種を
+# 空振りして全画面へ落ちる二度手間で再試行が悪化し、帯で成功した
+# 記録は1・2番目だけだったため、帯は最初の3種に限る。
+LABEL_RETRY_BAND_PARAM_LIMIT = 3
+
 
 def label_band_bounds(height):
     """ラベル帯の (y0, y1) を返す。高さが小さくても空にならない。"""
@@ -50,8 +55,10 @@ def evaluate_tesseract_counts(
     以上・既存受理条件（perfect!=0、great<perfect*1.5）・全トークン
     の confidence が閾値以上・合計が totals に一致、の全て。
     戻り値は {"values": list|None, "reason": str,
-    "min_confidence": float|None}。reason は adopted / fewer_than_5 /
-    invalid_values / low_confidence / sum_mismatch。
+    "min_confidence": float|None, "sum_match": bool|None}。reason は
+    adopted / fewer_than_5 / invalid_values / low_confidence /
+    sum_mismatch。sum_match は5トークン読めた場合に合計が totals へ
+    一致したか（閾値調整の判断材料。数値自体は trace に残さない）。
     """
     parsed = []
     for text, confidence in tokens:
@@ -60,23 +67,24 @@ def evaluate_tesseract_counts(
             parsed.append((int(digits), _parse_confidence(confidence)))
     if len(parsed) < 5:
         return {"values": None, "reason": "fewer_than_5",
-                "min_confidence": None}
+                "min_confidence": None, "sum_match": None}
     first = parsed[:5]
     values = [value for value, _conf in first]
     confidences = [conf for _value, conf in first]
     known = [conf for conf in confidences if conf is not None]
     min_conf = min(known) if known else None
+    sum_match = sum(values) in totals
     if values[0] == 0 or values[1] >= values[0] * 1.5:
         return {"values": None, "reason": "invalid_values",
-                "min_confidence": min_conf}
+                "min_confidence": min_conf, "sum_match": sum_match}
     if len(known) < 5 or min_conf < min_confidence:
         return {"values": None, "reason": "low_confidence",
-                "min_confidence": min_conf}
-    if sum(values) not in totals:
+                "min_confidence": min_conf, "sum_match": sum_match}
+    if not sum_match:
         return {"values": None, "reason": "sum_mismatch",
-                "min_confidence": min_conf}
+                "min_confidence": min_conf, "sum_match": sum_match}
     return {"values": values, "reason": "adopted",
-            "min_confidence": min_conf}
+            "min_confidence": min_conf, "sum_match": sum_match}
 
 
 def select_fuzzy_label_pair(
