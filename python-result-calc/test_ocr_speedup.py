@@ -34,9 +34,35 @@ class EvaluateTesseractCountsTest(unittest.TestCase):
         result = evaluate_tesseract_counts(
             self.tokens([900, 50, 10, 5, 5]), {970})
         self.assertEqual(result["reason"], "adopted")
+        self.assertEqual(result["adopt_path"], "all_high_confidence")
         self.assertEqual(result["values"], [900, 50, 10, 5, 5])
         self.assertEqual(result["min_confidence"], 95.0)
         self.assertTrue(result["sum_match"])
+
+    def test_adopted_relaxed_with_one_low_confidence(self):
+        # 4つが70以上＋1つが0でも、合計一致なら緩和経路で採用
+        tokens = self.tokens([900, 50, 10, 5, 5], conf=75)
+        tokens[2] = ("10", 0)
+        result = evaluate_tesseract_counts(tokens, {970})
+        self.assertEqual(result["reason"], "adopted")
+        self.assertEqual(result["adopt_path"], "relaxed")
+        self.assertEqual(result["values"], [900, 50, 10, 5, 5])
+        self.assertEqual(result["min_confidence"], 0.0)
+
+    def test_adopted_relaxed_when_all_between_70_and_80(self):
+        # 旧条件（全トークン80以上）では落ちた形も緩和経路で採用
+        result = evaluate_tesseract_counts(
+            self.tokens([900, 50, 10, 5, 5], conf=75), {970})
+        self.assertEqual(result["reason"], "adopted")
+        self.assertEqual(result["adopt_path"], "relaxed")
+
+    def test_adopted_relaxed_with_one_missing_confidence(self):
+        # confidence欠落は70以上に数えないが、残り1つの枠では許容
+        tokens = self.tokens([900, 50, 10, 5, 5])
+        tokens[0] = ("900", "-1")
+        result = evaluate_tesseract_counts(tokens, {970})
+        self.assertEqual(result["reason"], "adopted")
+        self.assertEqual(result["adopt_path"], "relaxed")
 
     def test_fewer_than_5(self):
         result = evaluate_tesseract_counts(
@@ -51,18 +77,23 @@ class EvaluateTesseractCountsTest(unittest.TestCase):
                 self.tokens(values), {sum(values)})
             self.assertEqual(result["reason"], "invalid_values")
 
-    def test_low_confidence(self):
+    def test_low_confidence_when_only_three_confident(self):
+        # 70以上が3つだけなら合計一致でも不採用
         tokens = self.tokens([900, 50, 10, 5, 5])
-        tokens[2] = ("10", 79)
+        tokens[2] = ("10", 0)
+        tokens[3] = ("5", 69)
         result = evaluate_tesseract_counts(tokens, {970})
         self.assertEqual(result["reason"], "low_confidence")
-        self.assertEqual(result["min_confidence"], 79.0)
-        # 合計は一致している（閾値を緩めたら採用できた件として数える）
+        self.assertIsNone(result["adopt_path"])
+        self.assertEqual(result["min_confidence"], 0.0)
+        # 合計は一致している（緩和の余地として数える）
         self.assertTrue(result["sum_match"])
 
-    def test_missing_confidence_is_low(self):
+    def test_missing_confidences_are_not_confident(self):
+        # confidence欠落が2つあると70以上は3つだけになり不採用
         tokens = self.tokens([900, 50, 10, 5, 5])
         tokens[0] = ("900", "-1")
+        tokens[1] = ("50", "")
         result = evaluate_tesseract_counts(tokens, {970})
         self.assertEqual(result["reason"], "low_confidence")
 
@@ -71,6 +102,14 @@ class EvaluateTesseractCountsTest(unittest.TestCase):
             self.tokens([900, 50, 10, 5, 5]), {1000})
         self.assertEqual(result["reason"], "sum_mismatch")
         self.assertFalse(result["sum_match"])
+
+    def test_sum_mismatch_not_adopted_even_relaxed(self):
+        # 1つ低confidenceでも合計不一致なら不採用
+        tokens = self.tokens([900, 50, 10, 5, 5])
+        tokens[2] = ("10", 0)
+        result = evaluate_tesseract_counts(tokens, {1000})
+        self.assertEqual(result["reason"], "sum_mismatch")
+        self.assertIsNone(result["values"])
 
     def test_non_digit_tokens_are_skipped(self):
         tokens = [("", 95)] + self.tokens([900, 50, 10, 5, 5])
