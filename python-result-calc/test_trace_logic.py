@@ -305,11 +305,11 @@ class StageTimingTest(unittest.TestCase):
               a["error"]) for a in attempts],
             [(0, 0, 0, False), (1, 1, 1, False), (2, 0, 0, True)])
         self.assertEqual(attempts[0]["elapsed_ms"], 1234.568)
-        # index・時間・件数だけ。OCR本文等は含めない
+        # index・時間・件数・呼び出し連番・範囲だけ。OCR本文等は含めない
         self.assertEqual(
             set(attempts[0]),
             {"index", "elapsed_ms", "perfect_count", "miss_count",
-             "error"})
+             "error", "call_id", "scope"})
 
     def test_fallback_flags_derive_from_trace(self):
         collector = self.make_collector()
