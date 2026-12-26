@@ -2413,11 +2413,15 @@ def _counts_tesseract_scope(views):
 
     記録はプレイヤー単位。totals が空で先行読み自体をしなかった
     プレイヤーは記録が無く、分母は記録のあるプレイヤー数。
-    あわせて最小confidenceの分布と、合計一致×confidence帯の
-    クロス集計を出す（閾値調整の判断材料。分布記録の無い旧traceは
+    あわせて採用経路別件数（all_high_confidence=旧条件でも採用、
+    relaxed=緩和で新たに採用、absent=経路記録の無い旧trace）、
+    最小confidenceの分布と、合計一致×confidence帯のクロス集計を
+    出す（閾値調整の判断材料。分布記録の無い旧traceは
     unknown / sum_match_absent として数え、落ちない）。
     """
     reasons = {reason: 0 for reason in _COUNTS_TESSERACT_REASONS}
+    adopt_paths = {
+        "all_high_confidence": 0, "relaxed": 0, "absent": 0}
     confidence_buckets = {}
     sum_match_by_bucket = {}
     low_confidence_sum_match = 0
@@ -2435,6 +2439,11 @@ def _counts_tesseract_scope(views):
                     and entry.get("reason") in reasons:
                 reasons[entry["reason"]] += 1
                 counted = True
+                if entry["reason"] == "adopted":
+                    adopt_path = entry.get("adopt_path")
+                    adopt_paths[
+                        adopt_path if adopt_path in adopt_paths
+                        else "absent"] += 1
                 bucket = _confidence_bucket(entry.get("min_confidence"))
                 confidence_buckets[bucket] = (
                     confidence_buckets.get(bucket, 0) + 1)
@@ -2469,6 +2478,7 @@ def _counts_tesseract_scope(views):
         "adoption_rate": (
             round(reasons["adopted"] / executed, 6) if executed else None),
         "reasons": reasons,
+        "adopt_paths": adopt_paths,
         "min_confidence_buckets": dict(sorted(
             confidence_buckets.items(),
             key=lambda item: _bucket_key(item[0]))),
@@ -2514,7 +2524,8 @@ def _speedup_diagnostics(by_split_views):
         "definition": {
             "counts_tesseract": (
                 "totalsがあるプレイヤーだけ先行読みし、合計一致＋"
-                "全トークン高信頼の場合だけ採用してEasyOCRを省略"),
+                "5トークン中4つ以上が高信頼の場合だけ採用して"
+                "EasyOCRを省略"),
             "blur_label_search": (
                 "素の画像で両ラベル完全一致ならアンシャープ側を省略"),
             "test": "holdoutのため集計に入れない",
@@ -3187,10 +3198,15 @@ def render_text(result):
             reasons = counts_tess["reasons"]
             lines.append(
                 "判定数tesseract先行（testはholdoutで除外）:")
+            adopt_paths = counts_tess.get("adopt_paths") or {}
             lines.append(
                 f"  dev+validation: executed_players="
                 f"{counts_tess['executed_players']} "
                 f"adopted={counts_tess['adopted']} "
+                f"(all_high_confidence="
+                f"{adopt_paths.get('all_high_confidence', 0)},"
+                f"relaxed={adopt_paths.get('relaxed', 0)},"
+                f"absent={adopt_paths.get('absent', 0)}) "
                 f"adoption_rate={_pct(counts_tess['adoption_rate'])} "
                 f"reasons=fewer_than_5:{reasons['fewer_than_5']},"
                 f"invalid_values:{reasons['invalid_values']},"
