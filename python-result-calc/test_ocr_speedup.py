@@ -36,12 +36,14 @@ class EvaluateTesseractCountsTest(unittest.TestCase):
         self.assertEqual(result["reason"], "adopted")
         self.assertEqual(result["values"], [900, 50, 10, 5, 5])
         self.assertEqual(result["min_confidence"], 95.0)
+        self.assertTrue(result["sum_match"])
 
     def test_fewer_than_5(self):
         result = evaluate_tesseract_counts(
             self.tokens([900, 50, 10]), {960})
         self.assertEqual(result["reason"], "fewer_than_5")
         self.assertIsNone(result["values"])
+        self.assertIsNone(result["sum_match"])
 
     def test_invalid_values(self):
         for values in ([0, 50, 10, 5, 5], [100, 150, 0, 0, 0]):
@@ -55,6 +57,8 @@ class EvaluateTesseractCountsTest(unittest.TestCase):
         result = evaluate_tesseract_counts(tokens, {970})
         self.assertEqual(result["reason"], "low_confidence")
         self.assertEqual(result["min_confidence"], 79.0)
+        # 合計は一致している（閾値を緩めたら採用できた件として数える）
+        self.assertTrue(result["sum_match"])
 
     def test_missing_confidence_is_low(self):
         tokens = self.tokens([900, 50, 10, 5, 5])
@@ -66,6 +70,7 @@ class EvaluateTesseractCountsTest(unittest.TestCase):
         result = evaluate_tesseract_counts(
             self.tokens([900, 50, 10, 5, 5]), {1000})
         self.assertEqual(result["reason"], "sum_mismatch")
+        self.assertFalse(result["sum_match"])
 
     def test_non_digit_tokens_are_skipped(self):
         tokens = [("", 95)] + self.tokens([900, 50, 10, 5, 5])
