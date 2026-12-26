@@ -770,8 +770,9 @@ def detect_label_positions_easyocr(image):
 def try_tesseract_counts(right_half, totals):
     """判定数を tesseract で先行読みし、裏が取れた場合だけ値を返す。
 
-    合計が総ノーツ数に一致し全トークンが高信頼の場合だけ採用する
-    （evaluate_tesseract_counts）。条件を満たさなければ None を返し、
+    合計が総ノーツ数に一致し5トークン中4つ以上が高信頼の場合だけ
+    採用する（evaluate_tesseract_counts）。条件を満たさなければ
+    None を返し、
     呼び出し側は従来の EasyOCR 前処理ループへそのまま落ちる。
     """
     try:
@@ -794,7 +795,8 @@ def try_tesseract_counts(right_half, totals):
         return None
     record_counts_tesseract(
         result["reason"], min_confidence=result["min_confidence"],
-        sum_match=result.get("sum_match"))
+        sum_match=result.get("sum_match"),
+        adopt_path=result.get("adopt_path"))
     return result["values"]
 
 

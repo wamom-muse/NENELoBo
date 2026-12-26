@@ -11,9 +11,17 @@ import re
 LABEL_BAND_TOP_RATIO = 0.38
 LABEL_BAND_BOTTOM_RATIO = 0.92
 
-# tesseract 先行の confidence 閾値。誤読なのに合計が総ノーツ数へ
-# 偶然一致する事故を避けるため、全トークンが高信頼の場合だけ採用する。
-COUNTS_TESSERACT_MIN_CONFIDENCE = 80.0
+# tesseract 先行の confidence 閾値と、閾値以上が必要なトークン数。
+# v6計測では最小confidenceが0〜9に138件と二極化し、そのうち合計が
+# 総ノーツ数に一致していたのが35件あった。「1トークンだけほぼ0でも
+# 合計は合っている」形が多いため、合計一致＋5トークン中4つ以上が
+# 70以上で採用する（残り1つは不問）。誤読の相殺で合計が偶然一致する
+# 事故は、300件リプレイのchanged 0件を採用ゲートにして押さえる。
+COUNTS_TESSERACT_MIN_CONFIDENCE = 70.0
+COUNTS_TESSERACT_MIN_CONFIDENT_TOKENS = 4
+# 旧条件（全トークン80以上）でも採用できたかを trace で区別するための
+# 閾値。緩和で新たに採用された件数を数える判断材料。
+COUNTS_TESSERACT_ALL_HIGH_CONFIDENCE = 80.0
 
 # ラベル再試行で帯を試す前処理パラメータ数。v5計測では帯10種を
 # 空振りして全画面へ落ちる二度手間で再試行が悪化し、帯で成功した
@@ -48,17 +56,23 @@ def _parse_confidence(value):
 
 def evaluate_tesseract_counts(
         tokens, totals,
-        min_confidence=COUNTS_TESSERACT_MIN_CONFIDENCE):
+        min_confidence=COUNTS_TESSERACT_MIN_CONFIDENCE,
+        min_confident_tokens=COUNTS_TESSERACT_MIN_CONFIDENT_TOKENS):
     """tesseract の数字トークンを判定数として採用できるか判定する。
 
     tokens は (text, confidence) の列。採用条件は、数字トークン5つ
-    以上・既存受理条件（perfect!=0、great<perfect*1.5）・全トークン
-    の confidence が閾値以上・合計が totals に一致、の全て。
+    以上・既存受理条件（perfect!=0、great<perfect*1.5）・5トークン中
+    min_confident_tokens 個以上の confidence が閾値以上・合計が
+    totals に一致、の全て。confidence が取得できない/負のトークンは
+    閾値以上に数えない（残り1つの枠としてだけ許容される）。
     戻り値は {"values": list|None, "reason": str,
-    "min_confidence": float|None, "sum_match": bool|None}。reason は
-    adopted / fewer_than_5 / invalid_values / low_confidence /
-    sum_mismatch。sum_match は5トークン読めた場合に合計が totals へ
-    一致したか（閾値調整の判断材料。数値自体は trace に残さない）。
+    "adopt_path": str|None, "min_confidence": float|None,
+    "sum_match": bool|None}。reason は adopted / fewer_than_5 /
+    invalid_values / low_confidence / sum_mismatch。adopt_path は
+    採用時のみで、全トークン80以上（旧条件でも採用できた）の
+    all_high_confidence と、緩和で新たに採用された relaxed の区別。
+    sum_match は5トークン読めた場合に合計が totals へ一致したか
+    （数値自体は trace に残さない）。
     """
     parsed = []
     for text, confidence in tokens:
@@ -67,6 +81,7 @@ def evaluate_tesseract_counts(
             parsed.append((int(digits), _parse_confidence(confidence)))
     if len(parsed) < 5:
         return {"values": None, "reason": "fewer_than_5",
+                "adopt_path": None,
                 "min_confidence": None, "sum_match": None}
     first = parsed[:5]
     values = [value for value, _conf in first]
@@ -76,14 +91,26 @@ def evaluate_tesseract_counts(
     sum_match = sum(values) in totals
     if values[0] == 0 or values[1] >= values[0] * 1.5:
         return {"values": None, "reason": "invalid_values",
+                "adopt_path": None,
                 "min_confidence": min_conf, "sum_match": sum_match}
-    if len(known) < 5 or min_conf < min_confidence:
+    confident = sum(
+        1 for conf in confidences
+        if conf is not None and conf >= min_confidence)
+    if confident < min_confident_tokens:
         return {"values": None, "reason": "low_confidence",
+                "adopt_path": None,
                 "min_confidence": min_conf, "sum_match": sum_match}
     if not sum_match:
         return {"values": None, "reason": "sum_mismatch",
+                "adopt_path": None,
                 "min_confidence": min_conf, "sum_match": sum_match}
+    adopt_path = (
+        "all_high_confidence"
+        if len(known) == 5
+        and min_conf >= COUNTS_TESSERACT_ALL_HIGH_CONFIDENCE
+        else "relaxed")
     return {"values": values, "reason": "adopted",
+            "adopt_path": adopt_path,
             "min_confidence": min_conf, "sum_match": sum_match}
 
 

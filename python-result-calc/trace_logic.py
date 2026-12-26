@@ -602,17 +602,19 @@ def record_label_retry_attempt(index, elapsed_ms, perfect_count,
 
 
 def record_counts_tesseract(reason, *, min_confidence=None,
-                            sum_match=None):
+                            sum_match=None, adopt_path=None):
     """判定数tesseract先行の結果を trace 有効時だけ記録する。
 
     記録するのは理由（adopted / fewer_than_5 / invalid_values /
-    low_confidence / sum_mismatch / error）と最小confidence、合計が
+    low_confidence / sum_mismatch / error）と採用経路
+    （all_high_confidence / relaxed）、最小confidence、合計が
     総ノーツ数に一致したかだけ。OCR本文・数値は含めない。
     """
     collector = active_timing_collector()
     if collector is not None:
         collector.counts_tesseract(
-            reason, min_confidence=min_confidence, sum_match=sum_match)
+            reason, min_confidence=min_confidence, sum_match=sum_match,
+            adopt_path=adopt_path)
 
 
 def record_blur_label_search(*, searches, early_exit):
@@ -817,8 +819,8 @@ class TraceCollector:
             pass
 
     def counts_tesseract(self, reason, *, min_confidence=None,
-                         sum_match=None):
-        """判定数tesseract先行の理由・最小confidence・合計一致だけを蓄積する。"""
+                         sum_match=None, adopt_path=None):
+        """判定数tesseract先行の理由・採用経路・最小confidence・合計一致だけを蓄積する。"""
         try:
             if reason not in (
                     "adopted", "fewer_than_5", "invalid_values",
@@ -826,6 +828,10 @@ class TraceCollector:
                 return
             self._counts_tesseract.append({
                 "reason": reason,
+                "adopt_path": (
+                    adopt_path
+                    if adopt_path in ("all_high_confidence", "relaxed")
+                    else None),
                 "min_confidence": (
                     _round_float(min_confidence, 3)
                     if isinstance(min_confidence, (int, float))
