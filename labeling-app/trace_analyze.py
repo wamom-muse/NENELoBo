@@ -1811,6 +1811,14 @@ def _label_retry_attempts_view(performance):
                 and not isinstance(attempt.get("miss_count"), bool)
                 else 0),
             "error": bool(attempt.get("error")),
+            "call_id": (
+                attempt["call_id"]
+                if isinstance(attempt.get("call_id"), int)
+                and not isinstance(attempt.get("call_id"), bool)
+                else None),
+            "scope": (
+                attempt["scope"]
+                if attempt.get("scope") in ("band", "full") else None),
         })
     return view
 
@@ -2004,49 +2012,70 @@ def _label_retry_attempts_summary(fired):
     """再試行の試行記録から成功index・試行回数の分布を作る。
 
     fired は (view, perf, retry_ms) のリスト。試行記録の無い旧トレース
-    は attempts_absent として数え、分布には入れない。成功indexは
-    位置が初めて取れた試行のindex（パラメータ順の何番目で救済されたか）。
+    は attempts_absent として数え、分布には入れない。試行は
+    extract 呼び出し（call_id）単位で区切り、成功indexは呼び出し
+    ごとに位置が初めて取れた試行のindex。帯/全画面の別も分ける。
+    call_id の無い旧記録は1レコードを1呼び出しとして扱う。
     """
     with_attempts = [
         perf["label_retry_attempts"] for _view, perf, _ms in fired
         if perf["label_retry_attempts"]]
     attempt_count_distribution = {}
     success_index_distribution = {}
+    success_by_scope = {"band": {}, "full": {}, "unknown": {}}
     by_index = {}
+    call_count = 0
     for attempts in with_attempts:
-        key = str(len(attempts))
-        attempt_count_distribution[key] = (
-            attempt_count_distribution.get(key, 0) + 1)
-        success_index = None
+        calls = {}
         for attempt in attempts:
-            entry = by_index.setdefault(str(attempt["index"]), {
-                "executed": 0, "success": 0, "errors": 0,
-                "total_ms": 0.0})
-            entry["executed"] += 1
-            if attempt["error"]:
-                entry["errors"] += 1
-            if attempt["elapsed_ms"] is not None:
-                entry["total_ms"] += attempt["elapsed_ms"]
-            if (success_index is None
-                    and attempt["perfect_count"] + attempt["miss_count"] > 0):
-                success_index = attempt["index"]
-                entry["success"] += 1
-        if success_index is not None:
-            key = str(success_index)
-            success_index_distribution[key] = (
-                success_index_distribution.get(key, 0) + 1)
+            calls.setdefault(attempt.get("call_id"), []).append(attempt)
+        for call_attempts in calls.values():
+            call_count += 1
+            key = str(len(call_attempts))
+            attempt_count_distribution[key] = (
+                attempt_count_distribution.get(key, 0) + 1)
+            success_index = None
+            for attempt in call_attempts:
+                scope = attempt.get("scope") or "unknown"
+                entry = by_index.setdefault(
+                    f"{scope}:{attempt['index']}", {
+                        "executed": 0, "success": 0, "errors": 0,
+                        "total_ms": 0.0})
+                entry["executed"] += 1
+                if attempt["error"]:
+                    entry["errors"] += 1
+                if attempt["elapsed_ms"] is not None:
+                    entry["total_ms"] += attempt["elapsed_ms"]
+                if (success_index is None
+                        and attempt["perfect_count"]
+                        + attempt["miss_count"] > 0):
+                    success_index = attempt["index"]
+                    entry["success"] += 1
+                    scope_dist = success_by_scope[scope]
+                    scope_key = str(success_index)
+                    scope_dist[scope_key] = (
+                        scope_dist.get(scope_key, 0) + 1)
+            if success_index is not None:
+                key = str(success_index)
+                success_index_distribution[key] = (
+                    success_index_distribution.get(key, 0) + 1)
     for entry in by_index.values():
         entry["total_ms"] = _round_ms(entry["total_ms"])
     return {
         "records_with_attempts": len(with_attempts),
         "attempts_absent": len(fired) - len(with_attempts),
+        "call_count": call_count,
         "attempt_count_distribution": dict(sorted(
-            attempt_count_distribution.items(), key=lambda item: int(item[0]))),
+            attempt_count_distribution.items(),
+            key=lambda item: int(item[0]))),
         "success_index_distribution": dict(sorted(
             success_index_distribution.items(),
             key=lambda item: int(item[0]))),
-        "by_index": dict(sorted(
-            by_index.items(), key=lambda item: int(item[0]))),
+        "success_by_scope": {
+            scope: dict(sorted(
+                dist.items(), key=lambda item: int(item[0])))
+            for scope, dist in success_by_scope.items()},
+        "by_index": dict(sorted(by_index.items())),
     }
 
 
@@ -2363,6 +2392,100 @@ def _versus_check_diagnostics(by_split_views):
     }
 
 
+_COUNTS_TESSERACT_REASONS = (
+    "adopted", "fewer_than_5", "invalid_values",
+    "low_confidence", "sum_mismatch", "error",
+)
+
+
+def _counts_tesseract_scope(views):
+    """判定数tesseract先行の発火・採用・理由別件数（1スコープ分）。
+
+    記録はプレイヤー単位。totals が空で先行読み自体をしなかった
+    プレイヤーは記録が無く、分母は記録のあるプレイヤー数。
+    """
+    reasons = {reason: 0 for reason in _COUNTS_TESSERACT_REASONS}
+    records_with = 0
+    for view in views:
+        performance = view["trace"].get("performance")
+        entries = (
+            performance.get("counts_tesseract")
+            if isinstance(performance, dict) else None)
+        if not isinstance(entries, list) or not entries:
+            continue
+        counted = False
+        for entry in entries:
+            if isinstance(entry, dict) \
+                    and entry.get("reason") in reasons:
+                reasons[entry["reason"]] += 1
+                counted = True
+        if counted:
+            records_with += 1
+    executed = sum(reasons.values())
+    return {
+        "records": len(views),
+        "records_with_attempts": records_with,
+        "executed_players": executed,
+        "adopted": reasons["adopted"],
+        "adoption_rate": (
+            round(reasons["adopted"] / executed, 6) if executed else None),
+        "reasons": reasons,
+    }
+
+
+def _blur_label_search_scope(views):
+    """blurラベル探索の回数・早期終了件数（1スコープ分）。"""
+    fired = 0
+    early_exit = 0
+    searches = {}
+    for view in views:
+        performance = view["trace"].get("performance")
+        entry = (
+            performance.get("blur_label_search")
+            if isinstance(performance, dict) else None)
+        if not isinstance(entry, dict):
+            continue
+        fired += 1
+        if entry.get("early_exit"):
+            early_exit += 1
+        count = entry.get("searches")
+        if isinstance(count, int) and not isinstance(count, bool):
+            key = str(count)
+            searches[key] = searches.get(key, 0) + 1
+    return {
+        "records": len(views),
+        "fired": fired,
+        "early_exit": early_exit,
+        "searches_distribution": dict(sorted(
+            searches.items(), key=lambda item: int(item[0]))),
+    }
+
+
+def _speedup_diagnostics(by_split_views):
+    dev = by_split_views["dev"]
+    validation = by_split_views["validation"]
+    return {
+        "definition": {
+            "counts_tesseract": (
+                "totalsがあるプレイヤーだけ先行読みし、合計一致＋"
+                "全トークン高信頼の場合だけ採用してEasyOCRを省略"),
+            "blur_label_search": (
+                "素の画像で両ラベル完全一致ならアンシャープ側を省略"),
+            "test": "holdoutのため集計に入れない",
+        },
+        "counts_tesseract": {
+            "dev": _counts_tesseract_scope(dev),
+            "validation": _counts_tesseract_scope(validation),
+            "dev_validation": _counts_tesseract_scope(dev + validation),
+        },
+        "blur_label_search": {
+            "dev": _blur_label_search_scope(dev),
+            "validation": _blur_label_search_scope(validation),
+            "dev_validation": _blur_label_search_scope(dev + validation),
+        },
+    }
+
+
 def _performance_diagnostics(by_split_views):
     dev = by_split_views["dev"]
     validation = by_split_views["validation"]
@@ -2389,6 +2512,7 @@ def _performance_diagnostics(by_split_views):
         "label_retry_rescue": _label_retry_rescue_diagnostics(
             by_split_views),
         "versus_check": _versus_check_diagnostics(by_split_views),
+        "speedup": _speedup_diagnostics(by_split_views),
     }
 
 
@@ -2928,14 +3052,21 @@ def render_text(result):
                         f"{key}:{count}"
                         for key, count in dist.items()) or "none"
 
+                success_by_scope = attempts.get(
+                    "success_by_scope") or {}
                 lines.append(
                     f"    attempts: records_with_attempts="
                     f"{attempts['records_with_attempts']} "
                     f"attempts_absent={attempts['attempts_absent']} "
+                    f"calls={attempts.get('call_count')} "
                     f"attempt_count="
                     f"{_dist_text(attempts['attempt_count_distribution'])} "
                     f"success_index="
-                    f"{_dist_text(attempts['success_index_distribution'])}")
+                    f"{_dist_text(attempts['success_index_distribution'])} "
+                    f"success_band="
+                    f"{_dist_text(success_by_scope.get('band') or {})} "
+                    f"success_full="
+                    f"{_dist_text(success_by_scope.get('full') or {})}")
             for scope in ("dev", "validation"):
                 lines.append(_rescue_line(
                     scope, rescue["by_scope"][scope]))
@@ -3001,6 +3132,33 @@ def render_text(result):
                 f"perfect_label_x0 min/median/max="
                 f"{versus_x0['min']}/{versus_x0['median']}/"
                 f"{versus_x0['max']}(n={versus_x0['count']})")
+        speedup = performance.get("speedup") or {}
+        if speedup:
+            def _pct(value):
+                return f"{value * 100:.1f}%" if value is not None else "n/a"
+
+            counts_tess = speedup["counts_tesseract"]["dev_validation"]
+            reasons = counts_tess["reasons"]
+            lines.append(
+                "判定数tesseract先行（testはholdoutで除外）:")
+            lines.append(
+                f"  dev+validation: executed_players="
+                f"{counts_tess['executed_players']} "
+                f"adopted={counts_tess['adopted']} "
+                f"adoption_rate={_pct(counts_tess['adoption_rate'])} "
+                f"reasons=fewer_than_5:{reasons['fewer_than_5']},"
+                f"invalid_values:{reasons['invalid_values']},"
+                f"low_confidence:{reasons['low_confidence']},"
+                f"sum_mismatch:{reasons['sum_mismatch']},"
+                f"error:{reasons['error']}")
+            blur = speedup["blur_label_search"]["dev_validation"]
+            searches = ",".join(
+                f"{key}:{count}"
+                for key, count in blur["searches_distribution"].items()
+            ) or "none"
+            lines.append(
+                f"  blur_label_search: fired={blur['fired']} "
+                f"early_exit={blur['early_exit']} searches={searches}")
         for scope in ("dev", "validation"):
             data = performance["by_scope"][scope]
             top = ", ".join(
