@@ -83,6 +83,7 @@ from trace_logic import (
     validate_ocr_title_total_notes,
 )
 from ocr_speedup import (
+    cap_counts_resize_ratio,
     evaluate_tesseract_counts,
     label_band_bounds,
     LABEL_RETRY_BAND_PARAM_LIMIT,
@@ -2570,7 +2571,11 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
             threshold = chosen["threshold"]
             blur_ksize = chosen["blur_ksize"]
             contrast = chosen["contrast"]
-            resize_ratio = chosen["resize_ratio"]
+            # 拡大はピクセル数を面積比で増やす割に、EasyOCR 検出側の
+            # 既定拡大と二重になる。判定数字は大きいため1.0で頭打ち
+            # にする（ラベル再試行の頭打ちと同方針。精度は300件
+            # リプレイの changed 0件ゲートで確認する）。
+            resize_ratio = cap_counts_resize_ratio(chosen["resize_ratio"])
             gaussian_blur_ksize = chosen["gaussian_blur_ksize"]
             use_clahe = chosen["use_clahe"]
 
