@@ -57,6 +57,23 @@ TITLE_WIDE_OCR_CANVAS_SIZE = 1920
 # これ以上の削減は実採用ケースが観測できてからにする。
 TITLE_PORTRAIT_OCR_CANVAS_SIZE = 1920
 
+# 1本目の帯で意味のある断片が取れなかった場合の2本目
+# （content_contrast）の入力上限。v18（dev+validation）では
+# title_portrait_fallback発火6件・中央値10.28秒・最大13.92秒・
+# 合計61.5秒・採用0件で、帯OCR12回中9回が no_ocr_text だった。
+# canvas 1920化（#181）で中央値がほぼ動かなかったのは、入力
+# ピクセル数（最大約2.16Mpx/回）が変わらず認識側のコストが
+# 残るため。1本目で断片ゼロのときの2本目は探索的な安全網
+# なので、同じ範囲・同じコントラスト伸張のまま入力長辺だけ
+# 1600へ落とす。検出は canvas 1920・mag_ratio 1.5 のため
+# 入力1242px幅でも検出側は約1863pxまで拡大され、従来の
+# 1920とほぼ同等。縮小側で断片が取れたのに採用へ至らない
+# 場合は従来解像度（上限2560・最小高さ900）で同じ帯を
+# 再確認するので、証拠が出たケースの採用経路は弱めない。
+TITLE_PORTRAIT_REDUCED_BAND_MAX_SIZE = 1600
+TITLE_PORTRAIT_REDUCED_BAND_MIN_HEIGHT = 450
+TITLE_PORTRAIT_BAND_MAX_SIZE = 2560
+
 # portrait 追加フォールバック。実データ（dev+validation）では
 # ジャケット枠が x0.49〜0.67 / y0.26〜0.32 付近、曲情報が右寄り・
 # 中段にあり、上35%全幅OCRの最上部クラスタ選別では断片を
@@ -965,16 +982,41 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
         reader = None
 
     if reader is not None:
-        for band in portrait_ocr_bands(img, result.get("jacket_analysis")):
+        band_queue = [
+            dict(band, reduced=False)
+            for band in portrait_ocr_bands(
+                img, result.get("jacket_analysis"))
+        ]
+        band_index = 0
+        first_band_had_analysis = False
+        while band_index < len(band_queue):
+            band = band_queue[band_index]
+            band_index += 1
+            # 1本目で断片が取れなかった場合だけ、2本目は縮小入力で
+            # 探索する。1本目に証拠がある場合は従来通り全解像度。
+            reduced = bool(band.get("reduced")) or (
+                band_index == 2
+                and band["variant"] == "content_contrast"
+                and not first_band_had_analysis)
+            variant = (
+                "content_contrast_reduced" if reduced
+                else band["variant"])
             x0, y0, x1, y1 = band["box"]
             crop = img[y0:y1, x0:x1]
             if crop.size == 0:
                 continue
             if band["variant"] == "content_contrast":
                 crop = _contrast_stretch(crop)
-            ocr_img, factor = _upscale_for_ocr(crop)
+            ocr_img, factor = _upscale_for_ocr(
+                crop,
+                min_height=(
+                    TITLE_PORTRAIT_REDUCED_BAND_MIN_HEIGHT
+                    if reduced else 900))
+            max_size = (
+                TITLE_PORTRAIT_REDUCED_BAND_MAX_SIZE
+                if reduced else TITLE_PORTRAIT_BAND_MAX_SIZE)
             ocr_img, stride = _downscale_by_stride(
-                ocr_img, max_width=2560, max_height=2560)
+                ocr_img, max_width=max_size, max_height=max_size)
             scale = stride / factor
             try:
                 with timing_stage("title_portrait_band_ocr"):
@@ -987,7 +1029,7 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
             except Exception as e:
                 portrait_trace["errors"].append({
                     "stage": "portrait_title_ocr",
-                    "variant": band["variant"],
+                    "variant": variant,
                     "type": type(e).__name__,
                 })
                 continue
@@ -1012,10 +1054,14 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
                     # 弱い単独採用は確定せず、次帯の強い読み取りと
                     # ジャケット共同仲裁の証拠としてだけ残す。
                     weak_portrait_analysis = analysis
+            if band_index == 1 and analysis is not None:
+                first_band_had_analysis = True
             portrait_trace["bands"].append({
-                "variant": band["variant"],
+                "variant": variant,
                 "search_box": band["box"],
                 "upscale_factor": factor,
+                "input_max_size": max_size,
+                "reduced": reduced,
                 "token_count": selected["token_count"],
                 "selected_fragment_count": selected[
                     "selected_fragment_count"],
@@ -1042,6 +1088,10 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
                 result.get("jacket_analysis"), ocr_analyses)
             if joint["decision"] == "accepted":
                 break
+            if reduced and analysis is not None:
+                # 縮小探索で証拠が出たのに採用へ至らなければ、
+                # 同じ帯を従来解像度で再確認する。
+                band_queue.append(dict(band, reduced=False))
 
     arbitration = _portrait_joint_arbitration(
         result.get("jacket_analysis"), ocr_analyses)
