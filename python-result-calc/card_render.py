@@ -31,9 +31,13 @@ payload 形式:
 空文字列なら表示しない（公開 API 利用者向けの上書き口）。
 
 新曲ランキングボードは type="ranking-board" で、songs に開催中の曲
-（曲名・期限ラベル・参加者数・全AP達成者数・ジャケットの
-assetbundleName・上位行）を持つ。ジャケットは assets/jackets 配下から
-読む。表示名は呼び出し側（bot）が解決して渡す。
+（曲名・期限ラベル・残り表示・phase・参加者数・全AP達成者数・
+ジャケットの assetbundleName・上位行）を持つ。曲ブロックを縦積みし、
+開催中は外枠＋「開催中」バッジ、1〜3位は難易度別カラーの
+積み上げ横棒グラフ付き大きい行、4〜5位は小さい行で描く。
+mode="my-rank" は「自分の順位」用で、各曲に本人の行だけを持つ。
+ジャケットは assets/jackets 配下から読む。表示名と難易度別点数は
+呼び出し側（bot）が解決して渡す。
 
 不正な payload は ValueError を投げる（呼び出し側で 400 にする）。
 """
@@ -579,10 +583,33 @@ def _render_medley(players, rate_mode="100"):
 
 
 # ---- 新曲ランキングボード -------------------------------------------------
+#
+# 曲ごとに1ブロックを縦積みする。開催中のブロックは外枠＋右上に
+# 「開催中」バッジ。1〜3位は大きい行で難易度別カラーの積み上げ
+# 横棒グラフ（満点=100%、全難易度APで満タン）を付け、4〜5位は
+# 小さい1行表示。mode="my-rank" は「自分の順位」用で、各曲に
+# 本人の行（未参加なら空のバー）だけを描く。
 
 MAX_BOARD_SONGS = 8
-MAX_BOARD_ROWS = 10
+MAX_BOARD_ROWS = 8  # 大きい行 最大6 + 小さい行 最大2
 _JACKET_BUNDLE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# bot/result-embed.js の難易度カラーと揃える
+DIFFICULTY_COLORS = {
+    "EASY": (0x57, 0xC7, 0x85),
+    "NORMAL": (0x4A, 0xA3, 0xDF),
+    "HARD": (0xF2, 0x99, 0x4A),
+    "EXPERT": (0xEB, 0x57, 0x57),
+    "MASTER": (0x9B, 0x51, 0xE0),
+    "APPEND": (0xF2, 0x7B, 0xB5),
+}
+DIFFICULTY_SHORT = {
+    "EASY": "E", "NORMAL": "N", "HARD": "H",
+    "EXPERT": "EX", "MASTER": "M", "APPEND": "APD",
+}
+SEGMENT_STATUSES = {"ap", "fc", "posted", "missing"}
+BOARD_ACCENT = (0x57, 0xC7, 0x85)
+BOARD_FINAL_FRAME = (120, 128, 160)
+BAR_TEXT_DARK = (24, 28, 44)
 
 
 def _board_number(value, field, minimum=0):
@@ -601,7 +628,40 @@ def _board_text(value, field, max_length=200):
     return value[:max_length]
 
 
+def _validate_segments(raw):
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 6:
+        raise ValueError("segments must be a list of at most 6")
+    segments = []
+    for seg in raw:
+        if not isinstance(seg, dict):
+            raise ValueError("each segment must be an object")
+        difficulty = seg.get("difficulty")
+        if difficulty not in DIFFICULTY_COLORS:
+            raise ValueError("segment difficulty is invalid")
+        points = float(_board_number(seg.get("points", 0), "segment points"))
+        if points > 103:
+            raise ValueError("segment points must not exceed 103")
+        status = seg.get("status", "posted")
+        if status not in SEGMENT_STATUSES:
+            raise ValueError("segment status is invalid")
+        rate = seg.get("rate")
+        if rate is not None:
+            rate = float(_board_number(rate, "segment rate"))
+        segments.append({
+            "difficulty": difficulty,
+            "points": points,
+            "status": status,
+            "rate": rate,
+        })
+    return segments
+
+
 def _validate_board_payload(payload):
+    mode = payload.get("mode", "board")
+    if mode not in ("board", "my-rank"):
+        raise ValueError("mode must be board or my-rank")
     songs = payload.get("songs")
     if not isinstance(songs, list):
         raise ValueError("songs must be a list")
@@ -620,20 +680,37 @@ def _validate_board_payload(payload):
         for row in rows:
             if not isinstance(row, dict):
                 raise ValueError("each row must be an object")
+            rank = row.get("rank")
+            if rank is not None:
+                rank = int(_board_number(rank, "rank", 1))
+            size = row.get("size", "large")
+            if size not in ("large", "small"):
+                raise ValueError("row size must be large or small")
             normalized_rows.append({
-                "rank": int(_board_number(row.get("rank"), "rank", 1)),
+                "rank": rank,
                 "name": _board_text(row.get("name"), "name", 100) or "参加者",
                 "points": float(_board_number(row.get("points"), "points")),
                 "ap_count": int(_board_number(row.get("ap_count", 0), "ap_count")),
                 "fc_count": int(_board_number(row.get("fc_count", 0), "fc_count")),
                 "breakdown": _board_text(row.get("breakdown"), "breakdown", 120),
+                "size": size,
+                "segments": _validate_segments(row.get("segments")),
             })
         jacket = song.get("jacket")
         if jacket is not None and not isinstance(jacket, str):
             raise ValueError("jacket must be a string or null")
+        phase = song.get("phase", "active")
+        if phase not in ("active", "final"):
+            raise ValueError("phase must be active or final")
+        missing = song.get("missing", [])
+        if not isinstance(missing, list) or any(
+                m not in DIFFICULTY_COLORS for m in missing):
+            raise ValueError("missing must be a list of difficulties")
         normalized.append({
             "title": _board_text(song.get("title"), "title") or "曲名不明",
             "deadline": _board_text(song.get("deadline"), "deadline", 80),
+            "remaining": _board_text(song.get("remaining"), "remaining", 40),
+            "phase": phase,
             "participants": int(_board_number(
                 song.get("participants", 0), "participants")),
             "all_ap_count": int(_board_number(
@@ -641,9 +718,12 @@ def _validate_board_payload(payload):
             "max_points": float(_board_number(
                 song.get("max_points", 0), "max_points")),
             "jacket": jacket,
+            "omitted_rows": int(_board_number(
+                song.get("omitted_rows", 0), "omitted_rows")),
+            "missing": missing,
             "rows": normalized_rows,
         })
-    return normalized, int(omitted)
+    return mode, normalized, int(omitted)
 
 
 def _load_jacket(bundle, size):
@@ -680,29 +760,201 @@ def _paste_jacket(img, draw, bundle, x, y, size):
     img.paste(jacket, (x, y), jacket)
 
 
-def _board_row(draw, x, y, width, row, compact=False):
-    rank_color = GOLD if row["rank"] == 1 else TEXT
-    _draw_text(draw, (x, y), f"{row['rank']}位", 24 if compact else 27,
-               rank_color, bold=True)
-    name_x = x + (72 if compact else 84)
-    points_text = f"{row['points']:.2f}点"
-    detail_text = f"AP×{row['ap_count']} FC×{row['fc_count']}"
-    right_width = 250 if compact else 300
-    name_width = width - (name_x - x) - right_width
-    if row["breakdown"] and not compact:
-        name_width = min(name_width, 330)
-    _draw_text(draw, (name_x, y), row["name"], 24 if compact else 27,
-               TEXT, bold=True, max_width=name_width)
-    _draw_text(draw, (x + width, y), f"{points_text}  {detail_text}",
-               23 if compact else 25, GOLD if row["rank"] == 1 else MUTED,
+def _blend(color, base, ratio):
+    return tuple(int(base[i] + (color[i] - base[i]) * ratio) for i in range(3))
+
+
+def _segment_label(seg):
+    short = DIFFICULTY_SHORT[seg["difficulty"]]
+    if seg["status"] == "missing":
+        return f"{short} —"
+    if seg["status"] == "ap":
+        return f"{short} AP"
+    if seg["status"] == "fc":
+        return f"{short} FC"
+    if seg["rate"] is not None:
+        return f"{short} {seg['rate']:.1f}"
+    return short
+
+
+def _draw_stacked_bar(img, x, y, width, height, segments, max_points):
+    """難易度別カラーの積み上げ横棒グラフ。
+
+    各難易度の枠は満点103点分で、獲得点数の割合だけ色が満ちる。
+    全難易度AP（各103点）でバー全体がちょうど満タンになる。
+    未投稿の枠は薄い色で空きとして残す。
+    """
+    if not segments or not max_points:
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([x, y, x + width, y + height],
+                               height // 2, fill=TRACK)
+        return
+    bar = Image.new("RGB", (width, height), TRACK)
+    bd = ImageDraw.Draw(bar)
+    slot_w = width * 103 / max_points
+    for index, seg in enumerate(segments):
+        color = DIFFICULTY_COLORS[seg["difficulty"]]
+        sx = int(round(index * slot_w))
+        ex = int(round((index + 1) * slot_w)) if index < len(segments) - 1 \
+            else width
+        # 枠全体を薄く塗り、獲得分だけ濃く満ちる
+        bd.rectangle([sx, 0, ex, height], fill=_blend(color, TRACK, 0.28))
+        filled = int(round((ex - sx) * min(seg["points"], 103) / 103))
+        if filled > 0:
+            bd.rectangle([sx, 0, sx + filled, height], fill=color)
+        if index > 0:
+            bd.line([(sx, 0), (sx, height)], fill=BG, width=2)
+    mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, width, height], height // 2, fill=255)
+    img.paste(bar, (x, y), mask)
+    draw = ImageDraw.Draw(img)
+    for index, seg in enumerate(segments):
+        sx = x + int(round(index * slot_w))
+        ex = x + (int(round((index + 1) * slot_w))
+                  if index < len(segments) - 1 else width)
+        label = _segment_label(seg)
+        filled_ratio = min(seg["points"], 103) / 103
+        color = BAR_TEXT_DARK if filled_ratio > 0.55 else TEXT
+        if seg["status"] == "missing":
+            color = MUTED
+        _draw_text(draw, ((sx + ex) // 2, y + height // 2), label, 19,
+                   color, bold=True, anchor="mm",
+                   max_width=max(ex - sx - 8, 24))
+
+
+def _board_badge(draw, right, y, phase):
+    label = "開催中" if phase == "active" else "終了"
+    fill = BOARD_ACCENT if phase == "active" else BOARD_FINAL_FRAME
+    font, stroke = _font(24, True)
+    text_w = _text_width(draw, label, font, stroke)
+    w = text_w + 36
+    h = 40
+    draw.rounded_rectangle([right - w, y, right, y + h], h // 2, fill=fill)
+    draw.text((right - w // 2, y + h // 2), label, font=font,
+              fill=BAR_TEXT_DARK, anchor="mm", stroke_width=stroke)
+    return w
+
+
+def _board_large_row(img, draw, x, y, width, row, max_points):
+    rank = row["rank"]
+    rank_text = f"{rank}位" if rank is not None else "未参加"
+    rank_color = GOLD if rank == 1 else TEXT
+    _draw_text(draw, (x, y), rank_text, 32, rank_color, bold=True)
+    name_x = x + 96
+    detail = f"{row['points']:.2f}点  AP×{row['ap_count']} FC×{row['fc_count']}"
+    font, stroke = _font(27, True)
+    detail_w = _text_width(draw, detail, font, stroke)
+    _draw_text(draw, (name_x, y + 2), row["name"], 29, TEXT, bold=True,
+               max_width=width - (name_x - x) - detail_w - 24)
+    _draw_text(draw, (x + width, y + 2), detail, 27,
+               GOLD if rank == 1 else MUTED, bold=True, anchor="ra")
+    _draw_stacked_bar(img, x, y + 46, width, 34, row["segments"], max_points)
+    return ImageDraw.Draw(img)
+
+
+def _board_small_row(draw, x, y, width, row):
+    rank = row["rank"]
+    _draw_text(draw, (x, y), f"{rank}位", 24,
+               GOLD if rank == 1 else MUTED, bold=True)
+    name_x = x + 96
+    detail = f"{row['points']:.2f}点  AP×{row['ap_count']} FC×{row['fc_count']}"
+    font, stroke = _font(23, True)
+    detail_w = _text_width(draw, detail, font, stroke)
+    _draw_text(draw, (name_x, y), row["name"], 24, MUTED, bold=True,
+               max_width=width - (name_x - x) - detail_w - 24)
+    _draw_text(draw, (x + width, y), detail, 23, MUTED,
                bold=True, anchor="ra")
-    if row["breakdown"] and not compact:
-        _draw_text(draw, (name_x + 348, y + 5), row["breakdown"], 21,
-                   PHRASE, max_width=width - (name_x - x) - 348 - right_width)
+
+
+def _board_block_height(song, mode):
+    height = 148  # ジャケット＋曲名＋メタ情報
+    if mode == "my-rank":
+        return height + 96 + 40 + 24
+    if not song["rows"]:
+        return height + 52 + 24
+    for row in song["rows"]:
+        height += 98 if row["size"] == "large" else 42
+    if song["omitted_rows"] > 0:
+        height += 38
+    return height + 24
+
+
+def _draw_board_block(img, song, mode, y):
+    x = LEFT
+    width = RIGHT - LEFT
+    height = _board_block_height(song, mode)
+    draw = ImageDraw.Draw(img)
+    active = song["phase"] == "active"
+    draw.rounded_rectangle(
+        [x, y, x + width, y + height], 20, fill=BG,
+        outline=BOARD_ACCENT if active else BOARD_FINAL_FRAME,
+        width=4 if active else 3)
+    inner_x = x + 24
+    inner_w = width - 48
+    _paste_jacket(img, draw, song["jacket"], inner_x, y + 22, 104)
+    draw = ImageDraw.Draw(img)
+    badge_w = _board_badge(draw, x + width - 24, y + 22, song["phase"])
+    text_x = inner_x + 128
+    _draw_text(draw, (text_x, y + 24), song["title"], 34, TEXT, bold=True,
+               max_width=x + width - 24 - badge_w - 16 - text_x)
+    meta = []
+    if song["deadline"]:
+        meta.append(f"期限 {song['deadline']}")
+    if song["remaining"] and song["phase"] == "active":
+        meta.append(song["remaining"])
+    meta.append(f"参加者 {song['participants']}人")
+    meta.append(f"全AP {song['all_ap_count']}人")
+    if song["max_points"]:
+        meta.append(f"{song['max_points']:.0f}点満点")
+    _draw_text(draw, (text_x, y + 72), "　".join(meta), 24, MUTED,
+               max_width=x + width - 24 - text_x)
+    _draw_text(
+        draw, (text_x, y + 106),
+        "あとこれを投稿しよう！ 難易度ごとの自己ベストで競うよ。"
+        if active else "最終結果だよ。全難易度APは全員1位だよ。",
+        23, PHRASE, max_width=x + width - 24 - text_x)
+    row_y = y + 148
+    if mode == "my-rank":
+        row = song["rows"][0] if song["rows"] else {
+            "rank": None, "name": "あなた", "points": 0,
+            "ap_count": 0, "fc_count": 0, "segments": [],
+        }
+        draw = _board_large_row(
+            img, draw, inner_x, row_y, inner_w, row, song["max_points"])
+        if song["missing"]:
+            missing_text = "未投稿: " + ", ".join(song["missing"])
+        elif row["rank"] is not None:
+            missing_text = "全難易度投稿済み"
+        else:
+            missing_text = "まだ参加していないよ。リザルトを投稿しよう！"
+        _draw_text(draw, (inner_x, row_y + 98), missing_text, 23, MUTED,
+                   max_width=inner_w)
+        return y + height
+    if not song["rows"]:
+        _draw_text(draw, (inner_x, row_y + 6),
+                   "まだエントリーがないよ。最初の投稿を待ってるね。",
+                   27, TEXT, bold=True, max_width=inner_w)
+        return y + height
+    for row in song["rows"]:
+        if row["size"] == "large":
+            draw = _board_large_row(
+                img, draw, inner_x, row_y, inner_w, row, song["max_points"])
+            row_y += 98
+        else:
+            _board_small_row(draw, inner_x, row_y + 4, inner_w, row)
+            row_y += 42
+    if song["omitted_rows"] > 0:
+        _draw_text(
+            draw, (inner_x, row_y + 4),
+            f"ほか{song['omitted_rows']}人"
+            "（自分の順位はボードのボタンで確認できるよ）",
+            22, MUTED, max_width=inner_w)
+    return y + height
 
 
 def _render_ranking_board(payload):
-    songs, omitted = _validate_board_payload(payload)
+    mode, songs, omitted = _validate_board_payload(payload)
     if not songs:
         img, draw = _base(420, "新曲ランキングボード")
         _draw_text(draw, (LEFT, 150), "開催中のランキングはないよ。",
@@ -715,84 +967,31 @@ def _render_ranking_board(payload):
                    25, PHRASE, max_width=RIGHT - LEFT)
         return img
 
-    if len(songs) == 1:
-        song = songs[0]
-        img, draw = _base(780, "新曲ランキングボード")
-        _paste_jacket(img, draw, song["jacket"], LEFT, 104, 132)
-        draw = ImageDraw.Draw(img)
-        text_x = LEFT + 156
-        _draw_text(draw, (text_x, 104), song["title"], 36, TEXT, bold=True,
-                   max_width=RIGHT - text_x)
-        meta = []
-        if song["deadline"]:
-            meta.append(f"期限 {song['deadline']}")
-        meta.append(f"参加者 {song['participants']}人")
-        meta.append(f"全AP {song['all_ap_count']}人")
-        if song["max_points"]:
-            meta.append(f"{song['max_points']:.0f}点満点")
-        _draw_text(draw, (text_x, 156), "　".join(meta), 25, MUTED,
-                   max_width=RIGHT - text_x)
-        _draw_text(
-            draw, (text_x, 198),
-            "あとこれを投稿しよう！ 難易度ごとの自己ベストで競うよ。",
-            24, PHRASE, max_width=RIGHT - text_x)
-        draw.line([(LEFT, 258), (RIGHT, 258)], fill=TRACK, width=2)
-        y = 278
-        if not song["rows"]:
-            _draw_text(draw, (LEFT, y + 20),
-                       "まだエントリーがないよ。最初の投稿を待ってるね。",
-                       30, TEXT, bold=True, max_width=RIGHT - LEFT)
-        for row in song["rows"][:10]:
-            _board_row(draw, LEFT, y, RIGHT - LEFT, row)
-            y += 42
-        if song["participants"] > len(song["rows"]):
-            _draw_text(
-                draw, (LEFT, 716),
-                f"ほか{song['participants'] - len(song['rows'])}人"
-                "（自分の順位はボードのボタンで確認できるよ）",
-                23, MUTED, max_width=RIGHT - LEFT)
-        return img
-
-    columns = 2
-    card_w = (RIGHT - LEFT - 20) // columns
-    card_h = 238
-    card_rows = (len(songs) + columns - 1) // columns
-    height = 140 + card_rows * (card_h + 18) + 44
-    img, draw = _base(height, "新曲ランキングボード")
-    _draw_text(
-        draw, (LEFT, 96),
-        f"開催中 {len(songs) + omitted}曲　あとこれを投稿しよう！",
-        26, MUTED, max_width=RIGHT - LEFT)
-    for index, song in enumerate(songs):
-        x = LEFT + (index % columns) * (card_w + 20)
-        y = 140 + (index // columns) * (card_h + 18)
-        draw.rounded_rectangle(
-            [x, y, x + card_w, y + card_h], 18, fill=BG)
-        _paste_jacket(img, draw, song["jacket"], x + 18, y + 18, 76)
-        draw = ImageDraw.Draw(img)
-        text_x = x + 110
-        _draw_text(draw, (text_x, y + 18), song["title"], 27, TEXT,
-                   bold=True, max_width=x + card_w - text_x - 18)
-        meta = []
-        if song["deadline"]:
-            meta.append(f"期限 {song['deadline']}")
-        meta.append(f"参加者 {song['participants']}人")
-        meta.append(f"全AP {song['all_ap_count']}人")
-        _draw_text(draw, (text_x, y + 58), "　".join(meta), 22, MUTED,
-                   max_width=x + card_w - text_x - 18)
-        row_y = y + 112
-        if not song["rows"]:
-            _draw_text(draw, (x + 18, row_y),
-                       "まだエントリーがないよ", 24, MUTED,
-                       max_width=card_w - 36)
-        for row in song["rows"][:3]:
-            _board_row(draw, x + 18, row_y, card_w - 36, row, compact=True)
-            row_y += 40
+    if mode == "my-rank":
+        title = "あなたの順位"
+        subtitle = "自分の記録だよ"
+    elif all(song["phase"] == "final" for song in songs):
+        title = "新曲ランキング最終結果"
+        subtitle = "おつかれさま！ 全難易度APは全員1位だよ"
+    else:
+        title = "新曲ランキングボード"
+        subtitle = ("難易度ごとの自己ベストで競うよ" if len(songs) == 1 and not omitted
+                    else f"開催中 {len(songs) + omitted}曲　あとこれを投稿しよう！")
+    header_h = 132
+    blocks_h = sum(_board_block_height(song, mode) + 20 for song in songs)
+    footer_h = 44 if omitted else 24
+    height = header_h + blocks_h + footer_h
+    img, draw = _base(height, title)
+    _draw_text(draw, (LEFT, 92), subtitle, 26, MUTED,
+               max_width=RIGHT - LEFT)
+    y = header_h
+    for song in songs:
+        y = _draw_board_block(img, song, mode, y) + 20
     if omitted:
-        _draw_text(draw, (LEFT, height - 38), f"ほか{omitted}曲開催中",
+        draw = ImageDraw.Draw(img)
+        _draw_text(draw, (LEFT, height - 40), f"ほか{omitted}曲開催中",
                    23, MUTED)
     return img
-
 
 def render_card(payload):
     """payload を検証して PNG バイト列を返す。不正なら ValueError。"""
