@@ -706,6 +706,28 @@ class TitleFallbackTest(unittest.TestCase):
             result["trace"]["portrait"]["reason"], "not_portrait")
         self.assertEqual(calls, [])
 
+    def test_portrait_fallback_timing(self):
+        base = dict(
+            is_multi=False, song_title=None, is_portrait=True,
+            wide_executed=True, has_label_regions=True)
+        timing = title_fallback.portrait_fallback_timing
+        # ラベル領域があれば判定数読み取りの前に従来通り実行する。
+        self.assertEqual(timing(**base), "now")
+        # ラベル領域ゼロでは blur でラベルが見つかるまで遅らせる。
+        self.assertEqual(
+            timing(**{**base, "has_label_regions": False}), "defer")
+        # 従来の発火条件を満たさない場合は領域の有無によらず skip。
+        for override in (
+                {"is_multi": True},
+                {"song_title": "Known Song"},
+                {"is_portrait": False},
+                {"wide_executed": False}):
+            self.assertEqual(timing(**{**base, **override}), "skip")
+            self.assertEqual(
+                timing(**{**base, **override,
+                          "has_label_regions": False}),
+                "skip")
+
     def test_portrait_title_already_found_does_not_run(self):
         img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
         fallback = {
