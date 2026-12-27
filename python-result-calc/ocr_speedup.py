@@ -137,6 +137,20 @@ def select_fuzzy_label_pair(
     return perfect_box, miss_box, perfect_distance, miss_distance
 
 
+def should_stop_lenient_recipes(values, totals):
+    """lenient 候補読み取りを打ち切ってよいか。
+
+    候補の合計が総ノーツ数集合に一致したら、選別（choose_counts /
+    select_counts）は一致候補を最優先で採るため、残りレシピは
+    「別の一致候補を confidence で上書きする」可能性しか残らない。
+    fixed 前処理ループが一致で即 break するのと同じ方針で打ち切る。
+    totals が空（曲名不明・カスタム譜面疑い）なら打ち切らない。
+    """
+    if not values or not totals:
+        return False
+    return sum(values) in totals
+
+
 def should_skip_unsharp(pair):
     """素の画像の結果でアンシャープ側 OCR を省略できるか。
 
