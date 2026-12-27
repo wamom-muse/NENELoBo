@@ -105,7 +105,8 @@ export function emptyState() {
     pendingSongs: [],
     guilds: {},
     rankings: {},
-    // `${guildId}:${channelId}` -> { guildId, channelId, messageId, lastHash, hasImage }
+    // rankingId -> { rankingId, guildId, channelId, messageId, lastHash, hasImage }
+    // （旧集約ボードの `${guildId}:${channelId}` キーは初回更新時に引き継ぐ）
     boards: {},
     // guildId -> { userId: { enabled, updatedAt } }
     dmSubscriptions: {},
