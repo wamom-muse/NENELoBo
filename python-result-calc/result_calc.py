@@ -90,6 +90,7 @@ from ocr_speedup import (
     should_retry_tesseract_counts,
     label_band_bounds,
     LABEL_RETRY_BAND_PARAM_LIMIT,
+    LABEL_RETRY_FULL_PARAM_LIMIT,
     offset_positions,
     select_fuzzy_label_pair,
     should_skip_unsharp,
@@ -673,11 +674,12 @@ def extract_perfect_miss_positions(image):
         return perfects, misses
 
     # 2回目（固定パラメータで再前処理）。まずラベル帯で最初の
-    # LABEL_RETRY_BAND_PARAM_LIMIT 種だけ試し、失敗したら従来の
-    # 全画面再試行（全パラメータ）へ落とす（救済経路を減らさない）。
-    # v5計測で帯10種の空振りが二度手間になり悪化したため帯は
-    # 3種に限る。帯は高さ54%で、ALL PERFECTバナーは上部にある
-    # ため帯内では通常検出されず黒塗りも発生しない。
+    # LABEL_RETRY_BAND_PARAM_LIMIT 種だけ試し、失敗したら全画面
+    # 再試行へ落とす。v5計測で帯10種の空振りが二度手間になり
+    # 悪化したため帯は3種に限る。帯は高さ54%で、ALL PERFECT
+    # バナーは上部にあるため帯内では通常検出されず黒塗りも
+    # 発生しない。全画面も成功記録のある範囲＋余裕1種の
+    # LABEL_RETRY_FULL_PARAM_LIMIT 種に限り、空振りの裾を削る。
     with timing_stage("label_detection_preprocess_retry"):
         y0, y1 = label_band_bounds(image.shape[0])
         perfects, misses = _extract_positions_retry(
@@ -688,7 +690,8 @@ def extract_perfect_miss_positions(image):
             return perfects, misses
         return _extract_positions_retry(
             image, detect_positions,
-            call_id=call_id, scope="full", y_offset=0)
+            call_id=call_id, scope="full", y_offset=0,
+            param_limit=LABEL_RETRY_FULL_PARAM_LIMIT)
 
 
 def _extract_positions_retry(image, detect_positions, *, call_id=None,
