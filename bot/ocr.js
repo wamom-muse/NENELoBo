@@ -22,6 +22,7 @@ import {
   handleSekaiSendInteraction,
 } from './sekai-send.js';
 import { classifyOCRResults, skippedImagesNote } from './result-classification.js';
+import { getEventDecorationProvider } from './announcement-ranking/event-hook.js';
 import {
   createHashCache,
   labelToPrediction,
@@ -357,8 +358,32 @@ async function processMultipleOCR(attachmentUrls, options = {}) {
  * 戻り値は { replyMsg, format }（.ocr.json 記録用。画像は single-card、
  * Embed フォールバック時は single-embed で labeling-app 同期対象になる）。
  */
+/**
+ * 開催中ランキング対象リザルトならイベント仕様カードの装飾を取る。
+ * 対象外・未登録・失敗時は null（従来カードのまま）。
+ * チーム結果は投稿者の行を特定できないため対象にしない。
+ */
+async function eventDecoration(message, kind, players) {
+  const provider = getEventDecorationProvider();
+  if (!provider || !message.guildId) return null;
+  try {
+    return await provider({
+      guildId: String(message.guildId),
+      channelId: String(message.channel.id),
+      userId: String(message.author.id),
+      postedMs: message.createdAt?.getTime?.() ?? Date.now(),
+      kind,
+      players,
+    });
+  } catch (e) {
+    console.error('イベント仕様カード装飾の取得に失敗:', e);
+    return null;
+  }
+}
+
 async function sendSinglePlayerResponse(message, player, isDebug = false, ocrResult = null, attachmentUrl = null, note = '') {
-  const card = await fetchResultCard(OCR_API_URL, 'single', [player]);
+  const event = await eventDecoration(message, 'single', [player]);
+  const card = await fetchResultCard(OCR_API_URL, 'single', [player], '100', event);
   // SEKAI rec トークン登録済みの投稿者にだけ送信ボタンを付ける
   const registered = await fetchSekaiRegistered(message.author.id);
   const replyMsg = card
@@ -376,7 +401,7 @@ async function sendSinglePlayerResponse(message, player, isDebug = false, ocrRes
   if (card) {
     await saveCardState(
       replyMsg.id,
-      buildCardPayload('single', [player]),
+      buildCardPayload('single', [player], '100', event),
       replyMsg.channel.id,
       { ...discordMeta(message, savedImageNames([attachmentUrl])),
         sekai_send_button: registered },
@@ -489,7 +514,8 @@ async function sendDebugImages(message, ocrResult) {
  * players は画像順の1人結果、attachmentUrls は対応する有効画像のみ。
  */
 async function handleMedleyCalculation(message, players, attachmentUrls = [], note = '') {
-  const card = await fetchResultCard(OCR_API_URL, 'medley', players);
+  const event = await eventDecoration(message, 'medley', players);
+  const card = await fetchResultCard(OCR_API_URL, 'medley', players, '100', event);
   const registered = await fetchSekaiRegistered(message.author.id);
   const heading = `<@${message.author.id}> の ${players.length}曲メドレースコア`
     + (note ? `\n${note}` : '');
@@ -501,7 +527,7 @@ async function handleMedleyCalculation(message, players, attachmentUrls = [], no
     });
     await saveCardState(
       replyMsg.id,
-      buildCardPayload('medley', players),
+      buildCardPayload('medley', players, '100', event),
       replyMsg.channel.id,
       { ...discordMeta(message, savedImageNames(attachmentUrls)),
         sekai_send_button: registered },
