@@ -32,7 +32,6 @@ from count_correction import (
     pair_label_positions,
 )
 from difficulty_resolve import (
-    DIFFICULTY_LABELS,
     custom_chart_suspected,
     load_total_notes_map,
     resolve_difficulties,
@@ -88,7 +87,6 @@ from ocr_speedup import (
     LABEL_RETRY_BAND_PARAM_LIMIT,
     offset_positions,
     select_fuzzy_label_pair,
-    select_tesseract_difficulty_labels,
     should_skip_unsharp,
 )
 from versus_check import classify_versus_tokens, scaled_strip_size
@@ -801,40 +799,6 @@ def try_tesseract_counts(right_half, totals):
         sum_match=result.get("sum_match"),
         adopt_path=result.get("adopt_path"))
     return result["values"]
-
-
-def try_tesseract_song_block_labels(block):
-    """曲ブロック下半分の難易度ラベルを tesseract で先行読みする。
-
-    簡易前処理＋英大文字 whitelist で読み、難易度ラベルへ完全一致し
-    confidence が閾値以上のトークンだけを返す
-    （select_tesseract_difficulty_labels）。1つも採用できない場合や
-    例外時は空リストを返し、呼び出し側は従来の EasyOCR en へ落ちる。
-    """
-    try:
-        preprocessed = preprocess_image_for_ocr_simple(block)
-        with timing_ocr_call(
-                "tesseract", "song_block_label",
-                shape=preprocessed.shape):
-            details = pytesseract.image_to_data(
-                preprocessed,
-                config=(
-                    "--psm 6 "
-                    "-c tessedit_char_whitelist="
-                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-                output_type=pytesseract.Output.DICT)
-        tokens = [
-            {"text": text, "confidence": conf, "left": left,
-             "top": top, "width": width, "height": height}
-            for text, conf, left, top, width, height in zip(
-                details["text"], details["conf"], details["left"],
-                details["top"], details["width"], details["height"])
-        ]
-        return select_tesseract_difficulty_labels(
-            tokens, DIFFICULTY_LABELS)
-    except Exception as e:
-        logging.warning(f"[song label tesseract] 先行読みで例外: {e}")
-        return []
 
 
 def extract_score_with_easyocr(image):
@@ -1866,19 +1830,10 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
     reader = get_easyocr_reader()
 
     def _read_song_block_labels():
-        # tesseract 先行で難易度ラベルが採用できれば EasyOCR en を
-        # 省略する。採用できなければ従来通り EasyOCR en で読む。
+        # 難易度ラベルは EasyOCR en で読む。tesseract 先行（#172）は
+        # 採用率ほぼ0で overhead だけ乗ったため撤去した（v8実測:
+        # 呼び出し約2回/件、中央値533ms→638ms）。
         # 戻り値は (ラベル, x_left, confidence 0-1, 下半分座標の box)。
-        tess_labels = try_tesseract_song_block_labels(
-            song_5top_under_block)
-        if tess_labels:
-            return [
-                (item["difficulty"], item["left"], item["confidence"],
-                 (item["left"], item["top"],
-                  item["left"] + item["width"],
-                  item["top"] + item["height"]))
-                for item in tess_labels
-            ]
         with timing_ocr_call(
                 "en", "song_block_label",
                 shape=song_5top_under_block.shape):
