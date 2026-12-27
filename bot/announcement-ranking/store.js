@@ -105,6 +105,8 @@ export function emptyState() {
     pendingSongs: [],
     guilds: {},
     rankings: {},
+    // `${guildId}:${channelId}` -> { guildId, channelId, messageId, lastHash, hasImage }
+    boards: {},
   };
 }
 
@@ -191,6 +193,9 @@ export class AnnouncementRankingStore {
       if (!Array.isArray(this.state.pendingSongs)) this.state.pendingSongs = [];
       if (!this.state.rankings || typeof this.state.rankings !== 'object') {
         this.state.rankings = {};
+      }
+      if (!this.state.boards || typeof this.state.boards !== 'object') {
+        this.state.boards = {};
       }
       const guilds = {};
       for (const [guildId, raw] of Object.entries(this.state.guilds ?? {})) {
