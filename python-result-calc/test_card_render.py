@@ -14,6 +14,8 @@ from io import BytesIO
 from PIL import Image
 
 from card_render import (
+    BG,
+    CARD,
     DIFFICULTY_COLORS,
     _segment_label,
     _difficulty_text,
@@ -245,6 +247,9 @@ class RenderCardTest(unittest.TestCase):
         self.assertGreater(height, 600)
         # 全APのバーは各セグメントが難易度カラーで満ちている
         img = Image.open(BytesIO(png)).convert("RGB")
+        # 外側背景は均一で、明るいパネルは置かない
+        self.assertEqual(img.getpixel((32, 32)), BG)
+        self.assertEqual(img.getpixel((64, 120)), BG)
         # ブロック開始104 + ヘッダ132 + 行内バー位置46 + バー中央17
         bar_y = 104 + 132 + 46 + 17
         slot_w = (1200 - 80) / 6
@@ -312,12 +317,22 @@ class RenderCardTest(unittest.TestCase):
                 "deadline": "2027/01/04 23:59 JST", "remaining": "あと3日",
             }],
         }
-        plain = png_size(render_card({"type": "single", "players": [SAMPLE]}))
-        decorated = png_size(render_card(
-            {"type": "single", "players": [SAMPLE], "event": event}))
+        plain_png = render_card({"type": "single", "players": [SAMPLE]})
+        plain = png_size(plain_png)
+        decorated_png = render_card(
+            {"type": "single", "players": [SAMPLE], "event": event})
+        decorated = png_size(decorated_png)
         self.assertEqual(plain, (1280, 720))
         self.assertEqual(decorated[0], 1280)
         self.assertGreater(decorated[1], 720)
+        # 明るいパネルは本体だけ。ヘッダーと下部帯は外側背景の上。
+        plain_img = Image.open(BytesIO(plain_png)).convert("RGB")
+        self.assertEqual(plain_img.getpixel((40, 40)), CARD)
+        decorated_img = Image.open(BytesIO(decorated_png)).convert("RGB")
+        self.assertEqual(decorated_img.getpixel((32, 32)), BG)
+        self.assertEqual(decorated_img.getpixel((40, 120)), CARD)
+        self.assertEqual(
+            decorated_img.getpixel((40, decorated[1] - 40)), BG)
 
         # メドレーで対象曲が複数なら帯が曲数分増える
         two_songs = {"name": "新曲チャレンジ",
