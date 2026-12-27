@@ -293,6 +293,69 @@ def should_skip_song_block_ocr(*, jacket_title, jacket_candidates,
     return is_jacket_very_strong(jacket_title, jacket_candidates)
 
 
+# ジャケット枠右端から曲ブロック切り抜き開始位置までの余白（画面幅比）。
+# 曲名・難易度ラベルは枠の右に左揃えで置かれるため、枠右端より
+# 少し左から切っても文字は欠けず、ジャケット絵柄の混入もほぼ無い。
+JACKET_FRAME_CROP_PAD_RATIO = 0.015
+
+# 枠として信頼できる検出方式。形状棄却（failure_reason 付き）の
+# frame_bbox は他のピンク要素の外接矩形の可能性があるため使わない。
+_JACKET_FRAME_METHODS = ("pink_frame_mask", "dim_frame_projection")
+
+
+def jacket_frame_song_block_crop_start(
+        *, jacket_title, jacket_candidates, jacket_crop_info,
+        image_width, image_height, is_portrait):
+    """下半分ラベルOCRを省略してよい場合の曲ブロック切り抜き開始x。
+
+    下半分ラベルOCR（song_block_label_ocr）の役割は、曲ブロック
+    全文OCRの切り抜き位置（難易度ラベル左端-50px）と、ジャケット
+    very strong 時の全文OCR省略判定に使う難易度候補の2つ。
+    very strong でない場合は全文OCRが必ず走り難易度もそこで読める
+    ため、切り抜き位置だけジャケット枠右端で代替できればラベルOCR
+    自体を省略できる（全文OCRでラベルを落とした場合は呼び出し側が
+    ラベルOCRへフォールバックする）。
+
+    省略できるのは次の全てを満たす場合だけ。満たさなければ None
+    （従来通りラベルOCRを実行する）:
+    - 非portrait（portraitは曲情報の配置が違い、既存挙動維持）
+    - ジャケットが very strong 帯でない（very strong では省略判定に
+      ラベル候補が要る）
+    - ジャケット枠が信頼できる方式で検出できている（照合の成否は
+      問わない。枠位置だけ使う）
+    - 枠が画面左上の想定範囲にあり、切り抜き後に曲ブロック幅が
+      十分残る
+    """
+    if is_portrait or not image_width or not image_height:
+        return None
+    if is_jacket_very_strong(jacket_title, jacket_candidates):
+        return None
+    info = jacket_crop_info if isinstance(jacket_crop_info, dict) else {}
+    if info.get("failure_reason"):
+        return None
+    if info.get("method") not in _JACKET_FRAME_METHODS:
+        return None
+    frame = info.get("frame_bbox")
+    if not frame or len(frame) != 4:
+        return None
+    try:
+        fx0, fy0, fx1, fy1 = [float(value) for value in frame]
+    except (TypeError, ValueError):
+        return None
+    width = float(image_width)
+    height = float(image_height)
+    if not (0 <= fx0 < fx1):
+        return None
+    if not (0.05 * width <= fx1 <= 0.30 * width):
+        return None
+    if fy0 > 0.10 * height or not (0.05 * height <= fy1 <= 0.35 * height):
+        return None
+    crop_start = max(0, int(fx1 - JACKET_FRAME_CROP_PAD_RATIO * width))
+    if int(image_width) // 2 - crop_start < 0.15 * width:
+        return None
+    return crop_start
+
+
 def arbitrate_title_candidates(*, jacket_title, jacket_candidates,
                                ocr_title, ocr_reason, ocr_candidates):
     """通常singleのジャケット/OCR競合を共同仲裁する。

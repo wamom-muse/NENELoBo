@@ -67,6 +67,7 @@ from trace_logic import (
     MAX_TOKEN_TEXT_LENGTH,
     TraceCollector,
     arbitrate_title_candidates,
+    jacket_frame_song_block_crop_start,
     normalized_box,
     normalized_xywh,
     record_blur_label_search,
@@ -1919,7 +1920,43 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
                     (min(xs), min(ys), max(xs), max(ys))))
         return entries
 
-    if collector is not None:
+    def _lower_label_candidate(text_up, conf, box):
+        x0, y0, x1, y1 = box
+        return {
+            "difficulty": text_up,
+            "confidence": conf,
+            "source": "song_block_lower_half",
+            "box": normalized_box(
+                (x0, y0 + song_4h_top_block // 2,
+                 x1, y1 + song_4h_top_block // 2),
+                original_w, original_h),
+        }
+
+    # ジャケット very strong でなく枠位置が信頼できる場合は、曲
+    # ブロックの切り抜きを枠右端で代替して下半分ラベルOCRを省略
+    # する（全文OCRで難易度ラベルを落とした場合だけ後段で
+    # フォールバックする）。very strong・portrait・枠不明では
+    # 従来通りラベルOCRを実行する。
+    frame_crop_start = jacket_frame_song_block_crop_start(
+        jacket_title=jacket_title,
+        jacket_candidates=(
+            jacket_analysis["candidates"] if jacket_analysis else []),
+        jacket_crop_info=(
+            jacket_analysis.get("crop") if jacket_analysis else None),
+        image_width=original_w,
+        image_height=original_h,
+        is_portrait=is_portrait_image(original_img),
+    )
+    if frame_crop_start is not None:
+        label_entries = []
+        song_block_x_offset = frame_crop_start
+        song_3top_block = song_3top_block[:, frame_crop_start:]
+        if collector is not None:
+            # 省略した事実だけを残す。曲名・OCR本文は記録しない。
+            collector.flag(
+                "song_block_label_ocr_skip_jacket_frame",
+                executed=True, adopted=True)
+    elif collector is not None:
         with collector.stage("song_block_label_ocr"):
             label_entries = _read_song_block_labels()
     else:
@@ -1931,17 +1968,10 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
     # candidates（trace記録と通常時の難易度選択用）は従来通り
     # trace 有効時だけにし、通常経路の挙動は変えない。
     lower_label_candidates = []
-    for text_up, x_left, conf, (x0, y0, x1, y1) in label_entries:
+    for text_up, x_left, conf, box in label_entries:
         found.append((text_up, x_left, conf))
-        lower_label_candidates.append({
-            "difficulty": text_up,
-            "confidence": conf,
-            "source": "song_block_lower_half",
-            "box": normalized_box(
-                (x0, y0 + song_4h_top_block // 2,
-                 x1, y1 + song_4h_top_block // 2),
-                original_w, original_h),
-        })
+        lower_label_candidates.append(
+            _lower_label_candidate(text_up, conf, box))
     difficulty_label_candidates = (
         list(lower_label_candidates) if collector is not None else [])
 
@@ -2048,14 +2078,39 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
     song_title = None
     target = None
 
+    # 枠切り抜きで下半分ラベルOCRを省略した場合、全文OCRで難易度
+    # ラベルを落としたときだけラベルOCRへフォールバックして候補を
+    # 補う（難易度の救済経路は従来通り残す）。
+    label_fallback_candidates = []
+    if frame_crop_start is not None and difficulty_info is None:
+        if collector is not None:
+            with collector.stage("song_block_label_ocr"):
+                fallback_entries = _read_song_block_labels()
+        else:
+            fallback_entries = _read_song_block_labels()
+        label_fallback_candidates = [
+            _lower_label_candidate(text_up, conf, box)
+            for text_up, _x_left, conf, box in fallback_entries
+        ]
+        lower_label_candidates.extend(label_fallback_candidates)
+        if collector is not None:
+            difficulty_label_candidates.extend(label_fallback_candidates)
+            collector.flag(
+                "song_block_label_ocr_fallback_after_frame_crop",
+                executed=True,
+                adopted=bool(label_fallback_candidates))
+
     # 全文OCRでラベルを落としても、下半分OCRの候補が一意に強ければ使う。
     # マルチでは resolve_difficulties がラベルを使わないため影響しない。
     # 全文OCR省略時は difficulty_info が無いので下半分候補を直接渡す
     # （trace無効時は difficulty_label_candidates が空のため）。
+    # フォールバック候補は trace 無効時も難易度選択に使う（trace
+    # 有効時は difficulty_label_candidates 側へ入っている）。
     label_difficulty = select_label_difficulty(
         difficulty_info[0] if difficulty_info else None,
         lower_label_candidates if skip_song_block_ocr
-        else difficulty_label_candidates,
+        else difficulty_label_candidates + (
+            [] if collector is not None else label_fallback_candidates),
     )
     if difficulty_info:
         _, diff_y, _ = difficulty_info
