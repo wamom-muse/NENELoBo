@@ -739,6 +739,35 @@ def blackout_positions(image, positions):
     return image
 
 
+def extract_all_label_positions(image):
+    """PERFECT / MISS 位置を黒塗りしながら最大5回まで集める。
+
+    片方だけ見つかった場合は見つけた側を黒塗りして残りを探す。
+    両方とも見つからなかった場合は黒塗り対象が無く画像が変わらない
+    ため、同じ画像への再検出（前処理再試行13回込み）は決定的に
+    同じ空結果しか返さない。繰り返さず打ち切る（等価）。
+    v9計測では再試行発火18件に対して再試行付き検出が79回走り、
+    うち76回が全試行空振りの同一画像繰り返しだった。
+    image は黒塗りで書き換えるため、呼び出し側で複製を渡すこと。
+    """
+    processed_img = image
+    all_perfect_positions, all_miss_positions = [], []
+    for _ in range(5):
+        perfect_positions, miss_positions = (
+            extract_perfect_miss_positions(processed_img))
+        all_perfect_positions.extend(perfect_positions)
+        all_miss_positions.extend(miss_positions)
+        if perfect_positions and miss_positions:
+            break
+        if not perfect_positions and not miss_positions:
+            break
+        processed_img = blackout_positions(
+            processed_img, perfect_positions)
+        processed_img = blackout_positions(
+            processed_img, miss_positions)
+    return all_perfect_positions, all_miss_positions
+
+
 def detect_label_positions_easyocr(image):
     """EasyOCR で PERFECT / MISS ラベル位置を検出する補完用。
 
@@ -2203,22 +2232,13 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
     processed_img = img.copy()
     if collector is not None:
         collector.end_stage("image_normalize_resize", _resize_started)
-    all_perfect_positions, all_miss_positions = [], []
     label_regions = []
     logging.info("perfect/miss 抽出処理開始")
     label_detection_started = (
         collector.begin_stage("label_detection")
         if collector is not None else None)
-    for _ in range(5):
-        perfect_positions, miss_positions = extract_perfect_miss_positions(
-            processed_img
-        )
-        all_perfect_positions.extend(perfect_positions)
-        all_miss_positions.extend(miss_positions)
-        if perfect_positions and miss_positions:
-            break
-        processed_img = blackout_positions(processed_img, perfect_positions)
-        processed_img = blackout_positions(processed_img, miss_positions)
+    all_perfect_positions, all_miss_positions = (
+        extract_all_label_positions(processed_img))
     # マルチなのに5人分に満たない場合、切断プレイヤーの薄いラベルを
     # tesseract が落とした可能性があるため EasyOCR で補完する
     # （切断者がカードから消えるのを防ぐ）
