@@ -54,6 +54,7 @@ from title_fallback import (
     apply_wide_fallback_screen_guard,
     is_portrait_image,
     maybe_run_title_fallback,
+    portrait_fallback_timing,
     run_portrait_title_fallback,
     run_title_wide_fallback,
 )
@@ -1358,12 +1359,17 @@ def find_label_boxes_fuzzy(img):
     return pair[0], pair[1]
 
 
-def handle_blur_fallback(img, song_title, trace=None):
+def handle_blur_fallback(img, song_title, trace=None, title_resolver=None):
     """ラベル領域が検出できなかった画像向けの最終フォールバック。
 
     ぼけで Tesseract が PERFECT/MISS を見つけられない場合に、曖昧一致で
     ラベル位置を推定し、候補読み取り＋総ノーツ数選別で数値を確定する。
     img は 1800x1080 リサイズ済み画像。結果 dict か None を返す。
+
+    title_resolver は、ラベルが見つかって判定数選別に曲名が要る
+    場合だけ呼ぶ遅延解決（portrait帯OCRの後回し用）。ラベルが
+    見つからなければ呼ばないので、結果が空になる画像で曲名探索の
+    コストを払わない。
     """
     found = find_label_boxes_fuzzy(img)
     if found is None:
@@ -1388,6 +1394,8 @@ def handle_blur_fallback(img, song_title, trace=None):
     crop = img[y_label : y_label + square_height, x_label : x_label + square_width]
     if crop.size == 0:
         return None
+    if title_resolver is not None:
+        song_title = title_resolver(song_title)
     right_half = crop[:, crop.shape[1] // 2 :]
     with timing_stage("counts_blur_fallback"):
         detailed_candidates = extract_counts_candidates_detailed(
@@ -2440,9 +2448,13 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
         song_title = jacket_title or ocr_title
     # portrait 追加フォールバックは multi でないことが確定してから。
     # 通常・広域で曲名が取れている画像と landscape には触らない。
-    if (not is_multi and not song_title
-            and is_portrait_image(original_img)
-            and title_fallback.get("executed")):
+    # ラベル領域がゼロの場合は曲名が blur フォールバックの判定数
+    # 選別でしか使われないため、blur でラベルが見つかるまで帯OCRを
+    # 遅らせる（portrait_fallback_timing）。見つからなければ結果は
+    # 空で、帯OCR分（v18中央値10.28秒）を払わずに済む。
+    def _apply_portrait_fallback():
+        nonlocal title_fallback, jacket_analysis, jacket_title
+        nonlocal title_analysis, ocr_title, label_difficulty, song_title
         try:
             if collector is not None:
                 with collector.stage("title_portrait_fallback"):
@@ -2489,75 +2501,108 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
             difficulty_label_candidates.append(item)
             known_candidates.add(key)
         song_title = jacket_title or ocr_title
-    if collector is not None:
-        # 有効候補を通常の jacket/title へ反映し、保存済みトレースの
-        # 既定再構成でも同じ曲名になるようにする。
-        if title_fallback.get("executed") and (
-                title_fallback.get("jacket_analysis") is not None):
-            collector.set("jacket", _trace_jacket(
-                jacket_analysis, original_w, original_h))
-        collector.set("title_fallback", _trace_title_fallback(
-            title_fallback.get("trace"), original_w, original_h))
-        collector.set("title", {
-            "target": target,
-            "ocr_selected": ocr_title,
-            "ocr_reason": (
-                title_analysis["reason"] if title_analysis
-                else "no_ocr_text"),
-            "candidates": (
-                title_analysis["candidates"] if title_analysis else []),
-            "candidate_total": (
-                title_analysis["candidate_total"] if title_analysis else 0),
-            "truncated": bool(
-                title_analysis and title_analysis.get("truncated")),
-            "ocr_tokens": capped_tokens,
-            "ocr_token_total": len(song_block_tokens),
-        })
-        candidate_titles = [jacket_title, ocr_title, song_title]
-        if jacket_analysis:
-            candidate_titles.extend(
-                c.get("title") for c in jacket_analysis["candidates"])
-        if title_analysis:
-            candidate_titles.extend(
-                c.get("title") for c in title_analysis["candidates"])
-        if primary_title_analysis:
-            candidate_titles.extend(
-                c.get("title")
-                for c in primary_title_analysis.get("candidates") or [])
-        collector.set(
-            "master_charts", _master_charts_for_titles(candidate_titles))
-        fallback_arbitration = (
-            (title_fallback.get("trace") or {}).get("arbitration") or {})
-        collector.update("arbitration", {
-            "jacket_title": jacket_title,
-            "jacket_reason": (
-                jacket_analysis["reason"] if jacket_analysis else None),
-            "ocr_title": ocr_title,
-            "ocr_reason": (
-                title_analysis["reason"] if title_analysis
-                else "no_ocr_text"),
-            "final_title": song_title,
-            "title_source": (
-                (primary_arbitration or {}).get("source")
-                if arbitration_conflict and not is_multi else
-                "jacket" if song_title and song_title == jacket_title else
-                "ocr" if song_title and song_title == ocr_title else None),
-            "title_null_reason": (
-                None if song_title else
-                ((primary_arbitration or {}).get("reason")
-                 if arbitration_conflict and not is_multi else None)
-                or fallback_arbitration.get("reason")
-                or "jacket_and_ocr_rejected"),
-            "primary_arbitration": primary_arbitration,
-            "title_fallback_executed": bool(
-                title_fallback.get("executed")),
-            "title_fallback_source": (
-                (title_fallback.get("trace") or {}).get("title_source")),
-            "title_fallback_guard_reason": fallback_arbitration.get(
-                "reason"),
-            "title_fallback_ocr_agreement": fallback_arbitration.get(
-                "ocr_agreement"),
-        })
+        return song_title
+
+    portrait_timing = portrait_fallback_timing(
+        is_multi=is_multi,
+        song_title=song_title,
+        is_portrait=is_portrait_image(original_img),
+        wide_executed=bool(title_fallback.get("executed")),
+        has_label_regions=bool(label_regions),
+    )
+    portrait_deferred = portrait_timing == "defer"
+    if portrait_timing == "now":
+        _apply_portrait_fallback()
+    elif portrait_deferred:
+        _deferred_trace = dict(title_fallback.get("trace") or {})
+        _deferred_trace["portrait"] = {
+            "executed": False,
+            "reason": "deferred_until_blur_labels",
+            "bands": [],
+            "errors": [],
+            "arbitration": None,
+        }
+        title_fallback = {**title_fallback, "trace": _deferred_trace}
+
+    def _resolve_deferred_portrait_title(current_title):
+        if not portrait_deferred:
+            return current_title
+        resolved = _apply_portrait_fallback()
+        _record_title_trace()
+        return resolved
+
+    def _record_title_trace():
+        if collector is not None:
+            # 有効候補を通常の jacket/title へ反映し、保存済みトレースの
+            # 既定再構成でも同じ曲名になるようにする。
+            if title_fallback.get("executed") and (
+                    title_fallback.get("jacket_analysis") is not None):
+                collector.set("jacket", _trace_jacket(
+                    jacket_analysis, original_w, original_h))
+            collector.set("title_fallback", _trace_title_fallback(
+                title_fallback.get("trace"), original_w, original_h))
+            collector.set("title", {
+                "target": target,
+                "ocr_selected": ocr_title,
+                "ocr_reason": (
+                    title_analysis["reason"] if title_analysis
+                    else "no_ocr_text"),
+                "candidates": (
+                    title_analysis["candidates"] if title_analysis else []),
+                "candidate_total": (
+                    title_analysis["candidate_total"] if title_analysis else 0),
+                "truncated": bool(
+                    title_analysis and title_analysis.get("truncated")),
+                "ocr_tokens": capped_tokens,
+                "ocr_token_total": len(song_block_tokens),
+            })
+            candidate_titles = [jacket_title, ocr_title, song_title]
+            if jacket_analysis:
+                candidate_titles.extend(
+                    c.get("title") for c in jacket_analysis["candidates"])
+            if title_analysis:
+                candidate_titles.extend(
+                    c.get("title") for c in title_analysis["candidates"])
+            if primary_title_analysis:
+                candidate_titles.extend(
+                    c.get("title")
+                    for c in primary_title_analysis.get("candidates") or [])
+            collector.set(
+                "master_charts", _master_charts_for_titles(candidate_titles))
+            fallback_arbitration = (
+                (title_fallback.get("trace") or {}).get("arbitration") or {})
+            collector.update("arbitration", {
+                "jacket_title": jacket_title,
+                "jacket_reason": (
+                    jacket_analysis["reason"] if jacket_analysis else None),
+                "ocr_title": ocr_title,
+                "ocr_reason": (
+                    title_analysis["reason"] if title_analysis
+                    else "no_ocr_text"),
+                "final_title": song_title,
+                "title_source": (
+                    (primary_arbitration or {}).get("source")
+                    if arbitration_conflict and not is_multi else
+                    "jacket" if song_title and song_title == jacket_title else
+                    "ocr" if song_title and song_title == ocr_title else None),
+                "title_null_reason": (
+                    None if song_title else
+                    ((primary_arbitration or {}).get("reason")
+                     if arbitration_conflict and not is_multi else None)
+                    or fallback_arbitration.get("reason")
+                    or "jacket_and_ocr_rejected"),
+                "primary_arbitration": primary_arbitration,
+                "title_fallback_executed": bool(
+                    title_fallback.get("executed")),
+                "title_fallback_source": (
+                    (title_fallback.get("trace") or {}).get("title_source")),
+                "title_fallback_guard_reason": fallback_arbitration.get(
+                    "reason"),
+                "title_fallback_ocr_agreement": fallback_arbitration.get(
+                    "ocr_agreement"),
+            })
+
+    _record_title_trace()
     counts_started = (
         collector.begin_stage("counts")
         if collector is not None else None)
@@ -2982,9 +3027,16 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
             if collector is not None:
                 with collector.stage("blur_fallback"):
                     blur_result = handle_blur_fallback(
-                        img, song_title, trace=collector)
+                        img, song_title, trace=collector,
+                        title_resolver=(
+                            _resolve_deferred_portrait_title
+                            if portrait_deferred else None))
             else:
-                blur_result = handle_blur_fallback(img, song_title)
+                blur_result = handle_blur_fallback(
+                    img, song_title,
+                    title_resolver=(
+                        _resolve_deferred_portrait_title
+                        if portrait_deferred else None))
         except Exception as e:
             logging.warning(f"ぼけフォールバックで例外: {e}")
             if collector is not None:
