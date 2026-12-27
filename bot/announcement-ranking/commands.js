@@ -1,5 +1,5 @@
-// /announce コマンド定義。ギルドコマンドとして和集合登録する
-// （bot/guild-commands.js）。全サブコマンド管理者用。
+// /announce（管理者用）と /notify（全メンバー用）コマンド定義。
+// ギルドコマンドとして和集合登録する（bot/guild-commands.js）。
 import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
 
 export function buildAnnouncementCommands() {
@@ -12,6 +12,9 @@ export function buildAnnouncementCommands() {
       .addSubcommand((sub) => sub
         .setName('settings')
         .setDescription('連動アクションのON/OFFと投稿先を設定します'))
+      .addSubcommand((sub) => sub
+        .setName('notify-panel')
+        .setDescription('DM購読パネルをお知らせチャンネルへ投稿します'))
       .addSubcommand((sub) => sub
         .setName('ranking')
         .setDescription('開催中の新曲ランキングを表示します'))
@@ -29,6 +32,11 @@ export function buildAnnouncementCommands() {
           .setName('message_id')
           .setDescription('戻すリザルト投稿のメッセージID')
           .setRequired(true)))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('notify')
+      .setDescription('お知らせDM通知の購読ON/OFFを切り替えます')
+      .setDMPermission(false)
       .toJSON(),
   ];
 }
