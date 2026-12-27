@@ -30,15 +30,21 @@ payload 形式:
 含めなくてよい。player に "first_phrase" 文字列があればそれを優先し、
 空文字列なら表示しない（公開 API 利用者向けの上書き口）。
 
+新曲ランキングボードは type="ranking-board" で、songs に開催中の曲
+（曲名・期限ラベル・参加者数・全AP達成者数・ジャケットの
+assetbundleName・上位行）を持つ。ジャケットは assets/jackets 配下から
+読む。表示名は呼び出し側（bot）が解決して渡す。
+
 不正な payload は ValueError を投げる（呼び出し側で 400 にする）。
 """
 
 import os
+import re
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 
-from difficulty_resolve import load_first_phrase_map, load_level_map
+from difficulty_resolve import assets_dir, load_first_phrase_map, load_level_map
 
 # フォント候補（上から順に探す）。本番コンテナには M PLUS 1 の
 # 可変フォント（wght 100-900）を Dockerfile で取得して入れる。
@@ -572,14 +578,235 @@ def _render_medley(players, rate_mode="100"):
     return img
 
 
+# ---- 新曲ランキングボード -------------------------------------------------
+
+MAX_BOARD_SONGS = 8
+MAX_BOARD_ROWS = 10
+_JACKET_BUNDLE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _board_number(value, field, minimum=0):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a number")
+    if value < minimum:
+        raise ValueError(f"{field} must not be less than {minimum}")
+    return value
+
+
+def _board_text(value, field, max_length=200):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    return value[:max_length]
+
+
+def _validate_board_payload(payload):
+    songs = payload.get("songs")
+    if not isinstance(songs, list):
+        raise ValueError("songs must be a list")
+    if len(songs) > MAX_BOARD_SONGS:
+        raise ValueError(f"songs must be at most {MAX_BOARD_SONGS}")
+    omitted = payload.get("omitted_songs", 0)
+    _board_number(omitted, "omitted_songs")
+    normalized = []
+    for song in songs:
+        if not isinstance(song, dict):
+            raise ValueError("each song must be an object")
+        rows = song.get("rows", [])
+        if not isinstance(rows, list) or len(rows) > MAX_BOARD_ROWS:
+            raise ValueError(f"rows must be a list of at most {MAX_BOARD_ROWS}")
+        normalized_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("each row must be an object")
+            normalized_rows.append({
+                "rank": int(_board_number(row.get("rank"), "rank", 1)),
+                "name": _board_text(row.get("name"), "name", 100) or "参加者",
+                "points": float(_board_number(row.get("points"), "points")),
+                "ap_count": int(_board_number(row.get("ap_count", 0), "ap_count")),
+                "fc_count": int(_board_number(row.get("fc_count", 0), "fc_count")),
+                "breakdown": _board_text(row.get("breakdown"), "breakdown", 120),
+            })
+        jacket = song.get("jacket")
+        if jacket is not None and not isinstance(jacket, str):
+            raise ValueError("jacket must be a string or null")
+        normalized.append({
+            "title": _board_text(song.get("title"), "title") or "曲名不明",
+            "deadline": _board_text(song.get("deadline"), "deadline", 80),
+            "participants": int(_board_number(
+                song.get("participants", 0), "participants")),
+            "all_ap_count": int(_board_number(
+                song.get("all_ap_count", 0), "all_ap_count")),
+            "max_points": float(_board_number(
+                song.get("max_points", 0), "max_points")),
+            "jacket": jacket,
+            "rows": normalized_rows,
+        })
+    return normalized, int(omitted)
+
+
+def _load_jacket(bundle, size):
+    """assets/jackets/<bundle>.png を正方形に切り抜いて返す。無ければ None。"""
+    if not bundle or not _JACKET_BUNDLE_RE.match(bundle):
+        return None
+    path = os.path.join(assets_dir(), "jackets", f"{bundle}.png")
+    try:
+        with Image.open(path) as source:
+            img = source.convert("RGB")
+    except (OSError, ValueError):
+        return None
+    side = min(img.size)
+    left = (img.width - side) // 2
+    top = (img.height - side) // 2
+    img = img.crop((left, top, left + side, top + side))
+    img = img.resize((size, size), Image.LANCZOS)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, size, size], max(8, size // 10), fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask)
+    return out
+
+
+def _paste_jacket(img, draw, bundle, x, y, size):
+    jacket = _load_jacket(bundle, size)
+    if jacket is None:
+        draw.rounded_rectangle(
+            [x, y, x + size, y + size], max(8, size // 10), fill=TRACK)
+        _draw_text(draw, (x + size // 2, y + size // 2), "♪",
+                   max(24, size // 2), MUTED, bold=True, anchor="mm")
+        return
+    img.paste(jacket, (x, y), jacket)
+
+
+def _board_row(draw, x, y, width, row, compact=False):
+    rank_color = GOLD if row["rank"] == 1 else TEXT
+    _draw_text(draw, (x, y), f"{row['rank']}位", 24 if compact else 27,
+               rank_color, bold=True)
+    name_x = x + (72 if compact else 84)
+    points_text = f"{row['points']:.2f}点"
+    detail_text = f"AP×{row['ap_count']} FC×{row['fc_count']}"
+    right_width = 250 if compact else 300
+    name_width = width - (name_x - x) - right_width
+    if row["breakdown"] and not compact:
+        name_width = min(name_width, 330)
+    _draw_text(draw, (name_x, y), row["name"], 24 if compact else 27,
+               TEXT, bold=True, max_width=name_width)
+    _draw_text(draw, (x + width, y), f"{points_text}  {detail_text}",
+               23 if compact else 25, GOLD if row["rank"] == 1 else MUTED,
+               bold=True, anchor="ra")
+    if row["breakdown"] and not compact:
+        _draw_text(draw, (name_x + 348, y + 5), row["breakdown"], 21,
+                   PHRASE, max_width=width - (name_x - x) - 348 - right_width)
+
+
+def _render_ranking_board(payload):
+    songs, omitted = _validate_board_payload(payload)
+    if not songs:
+        img, draw = _base(420, "新曲ランキングボード")
+        _draw_text(draw, (LEFT, 150), "開催中のランキングはないよ。",
+                   34, TEXT, bold=True)
+        _draw_text(draw, (LEFT, 214),
+                   "新曲が追加されたら、このチャンネルへリザルトを投稿しよう！",
+                   27, MUTED, max_width=RIGHT - LEFT)
+        _draw_text(draw, (LEFT, 286),
+                   "ソロ・メドレー内のソロ・対戦リザルトが対象だよ。",
+                   25, PHRASE, max_width=RIGHT - LEFT)
+        return img
+
+    if len(songs) == 1:
+        song = songs[0]
+        img, draw = _base(780, "新曲ランキングボード")
+        _paste_jacket(img, draw, song["jacket"], LEFT, 104, 132)
+        draw = ImageDraw.Draw(img)
+        text_x = LEFT + 156
+        _draw_text(draw, (text_x, 104), song["title"], 36, TEXT, bold=True,
+                   max_width=RIGHT - text_x)
+        meta = []
+        if song["deadline"]:
+            meta.append(f"期限 {song['deadline']}")
+        meta.append(f"参加者 {song['participants']}人")
+        meta.append(f"全AP {song['all_ap_count']}人")
+        if song["max_points"]:
+            meta.append(f"{song['max_points']:.0f}点満点")
+        _draw_text(draw, (text_x, 156), "　".join(meta), 25, MUTED,
+                   max_width=RIGHT - text_x)
+        _draw_text(
+            draw, (text_x, 198),
+            "あとこれを投稿しよう！ 難易度ごとの自己ベストで競うよ。",
+            24, PHRASE, max_width=RIGHT - text_x)
+        draw.line([(LEFT, 258), (RIGHT, 258)], fill=TRACK, width=2)
+        y = 278
+        if not song["rows"]:
+            _draw_text(draw, (LEFT, y + 20),
+                       "まだエントリーがないよ。最初の投稿を待ってるね。",
+                       30, TEXT, bold=True, max_width=RIGHT - LEFT)
+        for row in song["rows"][:10]:
+            _board_row(draw, LEFT, y, RIGHT - LEFT, row)
+            y += 42
+        if song["participants"] > len(song["rows"]):
+            _draw_text(
+                draw, (LEFT, 716),
+                f"ほか{song['participants'] - len(song['rows'])}人"
+                "（自分の順位はボードのボタンで確認できるよ）",
+                23, MUTED, max_width=RIGHT - LEFT)
+        return img
+
+    columns = 2
+    card_w = (RIGHT - LEFT - 20) // columns
+    card_h = 238
+    card_rows = (len(songs) + columns - 1) // columns
+    height = 140 + card_rows * (card_h + 18) + 44
+    img, draw = _base(height, "新曲ランキングボード")
+    _draw_text(
+        draw, (LEFT, 96),
+        f"開催中 {len(songs) + omitted}曲　あとこれを投稿しよう！",
+        26, MUTED, max_width=RIGHT - LEFT)
+    for index, song in enumerate(songs):
+        x = LEFT + (index % columns) * (card_w + 20)
+        y = 140 + (index // columns) * (card_h + 18)
+        draw.rounded_rectangle(
+            [x, y, x + card_w, y + card_h], 18, fill=BG)
+        _paste_jacket(img, draw, song["jacket"], x + 18, y + 18, 76)
+        draw = ImageDraw.Draw(img)
+        text_x = x + 110
+        _draw_text(draw, (text_x, y + 18), song["title"], 27, TEXT,
+                   bold=True, max_width=x + card_w - text_x - 18)
+        meta = []
+        if song["deadline"]:
+            meta.append(f"期限 {song['deadline']}")
+        meta.append(f"参加者 {song['participants']}人")
+        meta.append(f"全AP {song['all_ap_count']}人")
+        _draw_text(draw, (text_x, y + 58), "　".join(meta), 22, MUTED,
+                   max_width=x + card_w - text_x - 18)
+        row_y = y + 112
+        if not song["rows"]:
+            _draw_text(draw, (x + 18, row_y),
+                       "まだエントリーがないよ", 24, MUTED,
+                       max_width=card_w - 36)
+        for row in song["rows"][:3]:
+            _board_row(draw, x + 18, row_y, card_w - 36, row, compact=True)
+            row_y += 40
+    if omitted:
+        _draw_text(draw, (LEFT, height - 38), f"ほか{omitted}曲開催中",
+                   23, MUTED)
+    return img
+
+
 def render_card(payload):
     """payload を検証して PNG バイト列を返す。不正なら ValueError。"""
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
     card_type = payload.get("type")
+    if card_type == "ranking-board":
+        img = _render_ranking_board(payload)
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
     players = payload.get("players")
     if card_type not in ("single", "team", "medley"):
-        raise ValueError("type must be single, team or medley")
+        raise ValueError("type must be single, team, medley or ranking-board")
     if not isinstance(players, list) or not players:
         raise ValueError("players must be a non-empty list")
     if len(players) > MAX_PLAYERS:
