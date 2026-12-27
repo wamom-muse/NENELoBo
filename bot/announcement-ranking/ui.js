@@ -10,7 +10,7 @@ import {
   RoleSelectMenuBuilder,
   StringSelectMenuBuilder,
 } from 'discord.js';
-import { ACTION_KEYS, ACTION_LABELS } from './logic.js';
+import { ACTION_KEYS, ACTION_LABELS, EVENT_NAME } from './logic.js';
 
 export const TARGETS = {
   announcementChannel: {
@@ -40,7 +40,7 @@ export const TARGETS = {
     channelTypes: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
   },
   rankingChannel: {
-    label: 'ランキング投稿先チャンネル',
+    label: `${EVENT_NAME}投稿先チャンネル`,
     kind: 'channel',
     channelTypes: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
   },
