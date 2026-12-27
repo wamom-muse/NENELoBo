@@ -43,27 +43,23 @@ import {
 import { loadSongIndex, resolveSong } from './master.js';
 import { ocrApiKeyHeaders, renderCardUrl } from '../result-card.js';
 import { AnnouncementRankingStore, canEnableAction } from './store.js';
-import { TARGETS, buildSettingsPanel } from './ui.js';
+import {
+  TARGETS,
+  buildDmSubscribePanel,
+  buildNotifyPanel,
+  buildSettingsPanel,
+} from './ui.js';
 
 const MAX_ACTION_ATTEMPTS = 10;
 const PENDING_SONG_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const RANKING_FETCH_INTERVAL_MS = 2 * 60 * 1000;
 const REMINDER_BEFORE_MS = 24 * 60 * 60 * 1000;
 
-function mentionText(settings) {
-  const mention = settings.announcement.mention;
-  if (mention?.type === 'role' && mention.roleId) return `<@&${mention.roleId}>`;
-  if (mention?.type === 'none') return '';
-  return '@here';
-}
-
-function announcementPostText(announcement, settings) {
+function announcementPostText(announcement) {
   const title = plainAnnouncementTitle(announcement.title);
-  const body = announcement.browseType === 'external' && announcement.path
+  return announcement.browseType === 'external' && announcement.path
     ? `[${title}](${announcement.path})`
     : title;
-  const mention = mentionText(settings);
-  return mention ? `${body}\n\n${mention}` : body;
 }
 
 export function createAnnouncementRankingService(client, config, deps = {}) {
@@ -82,6 +78,12 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   let pollInFlight = null;
   let tickInFlight = null;
   let interval = null;
+  const sleepFn = deps.sleepFn
+    || ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); }));
+  const dmIntervalMs = Number.isFinite(config.dmIntervalMs)
+    ? Math.max(0, config.dmIntervalMs)
+    : 1000;
+  let dmQueueInFlight = null;
   const rankingLastFetchedAt = new Map();
   const rankingRowsCache = new Map(); // rankingId -> rows
   const fetchBoardImageFn = deps.fetchBoardImageFn || null;
@@ -128,10 +130,18 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   async function runAnnouncementPost(guildId, settings, announcement) {
     const channel = await fetchChannel(settings.announcement.channelId);
     if (!channel) throw new Error(`投稿先チャンネルが見つかりません: ${settings.announcement.channelId}`);
-    await channel.send({
-      content: announcementPostText(announcement, settings),
-      allowedMentions: { parse: ['everyone', 'roles'] },
+    const dmEnabled = settings.dm?.enabled !== false;
+    const message = await channel.send({
+      content: announcementPostText(announcement),
+      components: dmEnabled ? [dmToggleRow()] : [],
+      allowedMentions: { parse: [] },
     });
+    if (dmEnabled) {
+      await trackDmButtonMessage(
+        guildId, settings.announcement.channelId, message, 'announcement');
+    } else {
+      await clearDmButton(guildId, settings.announcement.channelId);
+    }
   }
 
   async function runBroadcast(guildId, settings, announcement, broadcast) {
@@ -141,7 +151,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       jstYear, broadcast.month - 1, broadcast.day,
       broadcast.hour - 9, broadcast.minute,
     );
-    if (startMs <= nowFn()) return; // 過ぎた放送は作らない
+    if (startMs <= nowFn()) return null; // 過ぎた放送は作らない
     const guild = await client.guilds.fetch(guildId);
     // 作成後の投稿失敗で再試行してもイベントを重複作成しない
     const existing = await guild.scheduledEvents.fetch()
@@ -161,15 +171,296 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     if (settings.announcement.enabled && settings.announcement.channelId) {
       const channel = await fetchChannel(settings.announcement.channelId);
       if (channel) {
-        const mention = mentionText(settings);
-        await channel.send({
-          content: `📢 Discordイベントを作成しました！\n${event.url}`
-            + (mention ? `\n\n${mention}` : ''),
-          allowedMentions: { parse: ['everyone', 'roles'] },
+        const dmEnabled = settings.dm?.enabled !== false;
+        const message = await channel.send({
+          content: `📢 Discordイベントを作成しました！\n${event.url}`,
+          components: dmEnabled ? [dmToggleRow()] : [],
+          allowedMentions: { parse: [] },
         });
+        if (dmEnabled) {
+          await trackDmButtonMessage(
+            guildId, settings.announcement.channelId, message, 'broadcast');
+        } else {
+          await clearDmButton(guildId, settings.announcement.channelId);
+        }
+      }
+    }
+    return event.url ?? null;
+  }
+
+  // ---- DM購読ボタン（最新投稿だけに付ける） ----
+
+  function dmToggleRow() {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('annrank:dm-toggle')
+        .setLabel('🔔 DM通知を受け取る / 解除する')
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
+
+  function dmButtonKey(guildId, channelId) {
+    return `${guildId}:${channelId}`;
+  }
+
+  /** 旧ボタン投稿からボタンを外す。パネルは投稿ごと削除する。 */
+  async function removeDmButton(ref) {
+    const channel = await fetchChannel(ref.channelId);
+    if (!channel) return true; // チャンネル自体が無ければ完了扱い
+    const message = await channel.messages?.fetch?.(ref.messageId)
+      .catch(() => null);
+    if (!message) return true; // 削除済み
+    if (ref.kind === 'panel' && message.delete) {
+      await message.delete();
+    } else {
+      await message.edit({ components: [], allowedMentions: { parse: [] } });
+    }
+    return true;
+  }
+
+  async function cleanupStaleDmButtons() {
+    const state = ensureLoaded();
+    if (!state.dmButtonStale?.length) return;
+    const remaining = [];
+    for (const ref of state.dmButtonStale) {
+      try {
+        await removeDmButton(ref);
+      } catch (err) {
+        logger.error('[announcement-ranking] 旧購読ボタンの除去に失敗:', err);
+        remaining.push(ref);
+      }
+    }
+    state.dmButtonStale = remaining;
+    store.save();
+  }
+
+  /**
+   * ボタン付き投稿を最新として記録し、前回投稿のボタンを外す。
+   * 記録は永続化するので再起動後も次回投稿時に外せる。
+   */
+  async function trackDmButtonMessage(guildId, channelId, message, kind) {
+    const state = ensureLoaded();
+    state.dmButtonMessages ??= {};
+    state.dmButtonStale ??= [];
+    const key = dmButtonKey(guildId, channelId);
+    const previous = state.dmButtonMessages[key];
+    if (previous && previous.messageId !== message.id) {
+      state.dmButtonStale.push(previous);
+    }
+    state.dmButtonMessages[key] = {
+      guildId: String(guildId),
+      channelId: String(channelId),
+      messageId: String(message.id),
+      kind,
+      updatedAt: new Date(nowFn()).toISOString(),
+    };
+    store.save();
+    await cleanupStaleDmButtons();
+  }
+
+  /** DM通知OFF時は最新投稿にもボタンを付けず、旧ボタンも外す。 */
+  async function clearDmButton(guildId, channelId) {
+    const state = ensureLoaded();
+    state.dmButtonMessages ??= {};
+    state.dmButtonStale ??= [];
+    const key = dmButtonKey(guildId, channelId);
+    const previous = state.dmButtonMessages[key];
+    if (previous) {
+      state.dmButtonStale.push(previous);
+      delete state.dmButtonMessages[key];
+      store.save();
+    }
+    await cleanupStaleDmButtons();
+  }
+
+  // ---- DM送信キュー ----
+
+  function dmDeliveryKey(announcementId, guildId) {
+    return `${announcementId}:${guildId}`;
+  }
+
+  function dmContent(delivery) {
+    const title = plainAnnouncementTitle(delivery.title);
+    const lines = ['🔔 お知らせだよ'];
+    lines.push(delivery.browseType === 'external' && delivery.path
+      ? `[${title}](${delivery.path})`
+      : title);
+    if (delivery.eventUrl) {
+      lines.push(`📢 Discordイベント: ${delivery.eventUrl}`);
+    }
+    if (delivery.channelId) {
+      lines.push(
+        `投稿先: https://discord.com/channels/${delivery.guildId}/${delivery.channelId}`);
+    }
+    lines.push('通知を止めたいときは下のボタンで解除できるよ。');
+    return lines.join('\n');
+  }
+
+  function dmUnsubscribeRow(guildId) {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`annrank:dm-unsubscribe:${guildId}`)
+        .setLabel('DM通知を解除する')
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
+
+  function pruneDmDeliveries() {
+    const state = ensureLoaded();
+    const entries = Object.entries(state.dmDeliveries ?? {});
+    const completed = entries
+      .filter(([, d]) => d.completedAt)
+      .sort((a, b) => String(b[1].completedAt).localeCompare(String(a[1].completedAt)));
+    const keep = new Set(completed.slice(0, 500).map(([key]) => key));
+    state.dmDeliveries = Object.fromEntries(
+      entries.filter(([key, d]) => !d.completedAt || keep.has(key)));
+  }
+
+  /**
+   * 購読者へのDM送信記録を作ってキューを起動する。
+   * 送信自体は非同期で進み、お知らせ処理はブロックしない。
+   * 記録が永続化されるため、再起動後は未送信分だけ再開する。
+   */
+  function queueDmDelivery(guildId, settings, announcement, eventUrl) {
+    const state = ensureLoaded();
+    state.dmDeliveries ??= {};
+    const key = dmDeliveryKey(announcement.id, guildId);
+    if (!state.dmDeliveries[key]) {
+      const recipients = {};
+      for (const userId of store.dmSubscribers(guildId)) {
+        recipients[userId] = { status: 'pending', attempts: 0, updatedAt: null };
+      }
+      state.dmDeliveries[key] = {
+        announcementId: announcement.id,
+        guildId: String(guildId),
+        title: announcement.title,
+        browseType: announcement.browseType ?? null,
+        path: announcement.path ?? null,
+        channelId: settings.announcement.channelId ?? null,
+        eventUrl: eventUrl ?? null,
+        recipients,
+        createdAt: new Date(nowFn()).toISOString(),
+        completedAt: Object.keys(recipients).length
+          ? null
+          : new Date(nowFn()).toISOString(),
+      };
+      pruneDmDeliveries();
+      store.save();
+    }
+    processDmQueue().catch((err) => {
+      logger.error('[announcement-ranking] DM送信キューに失敗:', err);
+    });
+  }
+
+  function retryAfterMs(err) {
+    const raw = err?.rawError?.retry_after ?? err?.data?.retry_after;
+    if (Number.isFinite(raw)) return Math.min(60000, Math.max(0, raw * 1000));
+    if (Number.isFinite(err?.retryAfter)) {
+      return Math.min(60000, Math.max(0, err.retryAfter));
+    }
+    return dmIntervalMs;
+  }
+
+  function isRateLimitError(err) {
+    return err?.status === 429 || err?.code === 429
+      || err?.rawError?.retry_after != null;
+  }
+
+  const PERMANENT_DM_ERROR_CODES = new Set([
+    50007, // Cannot send messages to this user（DM閉鎖等）
+    10013, // Unknown User
+    50001, // Missing Access
+    10003, // Unknown Channel
+  ]);
+
+  async function sendDmToRecipient(delivery, userId, record) {
+    let rateLimitRetries = 0;
+    let transientRetries = 0;
+    for (;;) {
+      // 送信直前に購読状態を見る。解除済みなら送らない
+      if (!store.isDmSubscribed(delivery.guildId, userId)) {
+        record.status = 'skipped';
+        record.updatedAt = new Date(nowFn()).toISOString();
+        store.save();
+        return;
+      }
+      try {
+        record.attempts += 1;
+        const user = client.users?.cache?.get?.(userId)
+          ?? await client.users.fetch(userId);
+        await user.send({
+          content: dmContent(delivery),
+          components: [dmUnsubscribeRow(delivery.guildId)],
+          allowedMentions: { parse: [] },
+        });
+        record.status = 'sent';
+        record.updatedAt = new Date(nowFn()).toISOString();
+        store.save();
+        return;
+      } catch (err) {
+        if (isRateLimitError(err) && rateLimitRetries < 5) {
+          rateLimitRetries += 1;
+          store.save();
+          await sleepFn(retryAfterMs(err));
+          continue;
+        }
+        if (!PERMANENT_DM_ERROR_CODES.has(err?.code)
+            && !isRateLimitError(err) && transientRetries < 2) {
+          transientRetries += 1;
+          store.save();
+          await sleepFn(dmIntervalMs * transientRetries);
+          continue;
+        }
+        record.status = 'failed';
+        record.errorCode = err?.code ?? err?.status ?? null;
+        record.updatedAt = new Date(nowFn()).toISOString();
+        store.save();
+        logger.error(
+          `[announcement-ranking] DM送信に失敗（guild=${delivery.guildId}, user=${userId}）:`,
+          err,
+        );
+        return;
       }
     }
   }
+
+  /** 未送信DMを1人ずつ順番に送る。再起動後の再開もここを通る。 */
+  async function processDmQueue() {
+    if (dmQueueInFlight) return dmQueueInFlight;
+    dmQueueInFlight = (async () => {
+      ensureLoaded();
+      for (;;) {
+        const deliveries = Object.values(store.state.dmDeliveries ?? {})
+          .filter((d) => !d.completedAt)
+          .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+        let progressed = false;
+        for (const delivery of deliveries) {
+          const pending = Object.entries(delivery.recipients ?? {})
+            .filter(([, r]) => r.status === 'pending');
+          for (const [userId, record] of pending) {
+            progressed = true;
+            await sendDmToRecipient(delivery, userId, record);
+            const morePending = Object.values(store.state.dmDeliveries ?? {})
+              .some((d) => !d.completedAt
+                && Object.values(d.recipients ?? {})
+                  .some((r) => r.status === 'pending'));
+            if (morePending && dmIntervalMs > 0) await sleepFn(dmIntervalMs);
+          }
+          if (!Object.values(delivery.recipients ?? {})
+            .some((r) => r.status === 'pending')) {
+            delivery.completedAt = new Date(nowFn()).toISOString();
+            pruneDmDeliveries();
+            store.save();
+          }
+        }
+        if (!progressed) break;
+      }
+    })().finally(() => {
+      dmQueueInFlight = null;
+    });
+    return dmQueueInFlight;
+  }
+
 
   function queuePendingSong(announcement, songTitle) {
     const state = ensureLoaded();
@@ -247,8 +538,23 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
 
       await run('announcement', settings.announcement.enabled,
         () => runAnnouncementPost(guildId, settings, announcement));
+      record.broadcastEventUrls ??= {};
       await run('broadcast', settings.broadcast.enabled && Boolean(broadcast),
-        () => runBroadcast(guildId, settings, announcement, broadcast));
+        async () => {
+          record.broadcastEventUrls[guildId] = await runBroadcast(
+            guildId, settings, announcement, broadcast);
+        });
+      // DMは放送局イベントURLを含められるよう、放送局アクションの
+      // 完了を待ってからキューへ入れる（失敗時は次回再試行で送る）
+      if (settings.dm?.enabled && broadcast && settings.broadcast.enabled
+          && !done.broadcast) {
+        allDone = false;
+      } else {
+        await run('dm', settings.dm?.enabled !== false,
+          async () => queueDmDelivery(
+            guildId, settings, announcement,
+            record.broadcastEventUrls[guildId] ?? null));
+      }
       await run('spoiler', settings.spoiler.enabled && Boolean(eventName),
         () => resetSpoilerRoleAndChannel(client, eventName, {
           guildId,
@@ -722,9 +1028,6 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       case 'announcementChannel':
         settings.announcement.channelId = id;
         break;
-      case 'mentionRole':
-        settings.announcement.mention = { type: 'role', roleId: id };
-        break;
       case 'broadcastVoice':
         settings.broadcast.voiceChannelId = id;
         break;
@@ -791,20 +1094,76 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         }, interaction.user.id);
         note = `${TARGETS[selectedTarget].label}を設定したよ。`;
       }
-    } else if (action === 'mention') {
-      selectedTarget = 'mentionRole';
-      store.updateGuildSettings(guildId, (s) => {
-        s.announcement.mention = arg === 'none'
-          ? { type: 'none', roleId: null }
-          : { type: 'here', roleId: null };
-      }, interaction.user.id);
-      note = arg === 'none' ? 'メンションなしにしたよ。' : '@here にしたよ。';
+    } else if (action === 'dm-panel') {
+      const result = await postDmSubscribePanel(guildId);
+      note = result.ok
+        ? 'DM購読パネルをお知らせチャンネルへ投稿したよ。'
+        : `⚠️ ${result.reason}`;
     } else {
       return;
     }
     await interaction.update(
       buildSettingsPanel(store.guildSettings(guildId), selectedTarget, note));
   }
+
+  /**
+   * DM購読パネルをお知らせチャンネルへ投稿する。
+   * ボタン付き投稿は常に最新1つだけになるよう、旧ボタンは
+   * trackDmButtonMessage 経由で外れる（旧パネルは削除される）。
+   * お知らせ投稿OFFでもパネルと /notify の導線は使える。
+   */
+  async function postDmSubscribePanel(guildId) {
+    const settings = store.guildSettings(guildId);
+    const channelId = settings.announcement.channelId;
+    if (!channelId) {
+      return { ok: false, reason: 'お知らせ投稿先チャンネルが未設定だよ。/notify でも購読できるよ。' };
+    }
+    const channel = await fetchChannel(channelId);
+    if (!channel) {
+      return { ok: false, reason: 'お知らせ投稿先チャンネルが見つからないよ。' };
+    }
+    const message = await channel.send(buildDmSubscribePanel());
+    await trackDmButtonMessage(guildId, channelId, message, 'panel');
+    return { ok: true, message };
+  }
+
+  async function handleDmToggle(interaction) {
+    if (!interaction.guildId) {
+      await replyEphemeral(interaction, 'サーバー内で操作してね。');
+      return;
+    }
+    ensureLoaded();
+    const guildId = String(interaction.guildId);
+    const enabled = !store.isDmSubscribed(guildId, interaction.user.id);
+    store.setDmSubscription(guildId, interaction.user.id, enabled);
+    await replyEphemeral(
+      interaction,
+      enabled
+        ? '🔔 お知らせDM通知をONにしたよ。次のお知らせからDMで送るね。'
+        : '🔕 お知らせDM通知をOFFにしたよ。',
+    );
+  }
+
+  async function handleDmSet(interaction, enabled) {
+    if (!interaction.guildId) {
+      await replyEphemeral(interaction, 'サーバー内で操作してね。');
+      return;
+    }
+    ensureLoaded();
+    store.setDmSubscription(
+      String(interaction.guildId), interaction.user.id, enabled);
+    await interaction.update(buildNotifyPanel(enabled));
+  }
+
+  async function handleDmUnsubscribe(interaction, guildId) {
+    ensureLoaded();
+    store.setDmSubscription(guildId, interaction.user.id, false);
+    await replyEphemeral(
+      interaction,
+      '🔕 お知らせDM通知を解除したよ。また受け取りたくなったら /notify でONにしてね。',
+    );
+  }
+
 
   async function handleExclude(interaction, exclude) {
     const guildId = String(interaction.guildId);
@@ -869,6 +1228,24 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         });
         return;
       }
+      if (isComponent && interaction.customId === 'annrank:dm-toggle') {
+        await handleDmToggle(interaction);
+        return;
+      }
+      if (isComponent && interaction.customId === 'annrank:dm-on') {
+        await handleDmSet(interaction, true);
+        return;
+      }
+      if (isComponent && interaction.customId === 'annrank:dm-off') {
+        await handleDmSet(interaction, false);
+        return;
+      }
+      if (isComponent
+          && interaction.customId?.startsWith('annrank:dm-unsubscribe:')) {
+        await handleDmUnsubscribe(
+          interaction, interaction.customId.split(':')[2]);
+        return;
+      }
       if (isComponent && interaction.customId?.startsWith('annrank:')) {
         if (!interaction.guildId || !isAdmin(interaction)) {
           await replyEphemeral(interaction, 'この操作は管理者のみだよ。');
@@ -878,10 +1255,21 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         await handleSettingsComponent(interaction);
         return;
       }
-      if (!interaction.isChatInputCommand?.()
-          || interaction.commandName !== 'announce') {
+      if (!interaction.isChatInputCommand?.()) return;
+      if (interaction.commandName === 'notify') {
+        if (!interaction.guildId) {
+          await replyEphemeral(interaction, 'サーバー内で操作してね。');
+          return;
+        }
+        ensureLoaded();
+        await interaction.reply({
+          ...buildNotifyPanel(store.isDmSubscribed(
+            String(interaction.guildId), interaction.user.id)),
+          flags: [MessageFlags.Ephemeral],
+        });
         return;
       }
+      if (interaction.commandName !== 'announce') return;
       if (!interaction.guildId || !isAdmin(interaction)) {
         await replyEphemeral(interaction, 'このコマンドは管理者のみだよ。');
         return;
@@ -893,6 +1281,14 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
           ...buildSettingsPanel(store.guildSettings(String(interaction.guildId))),
           flags: [MessageFlags.Ephemeral],
         });
+      } else if (subcommand === 'notify-panel') {
+        const result = await postDmSubscribePanel(String(interaction.guildId));
+        await replyEphemeral(
+          interaction,
+          result.ok
+            ? 'DM購読パネルをお知らせチャンネルへ投稿したよ。'
+            : `⚠️ ${result.reason}`,
+        );
       } else if (subcommand === 'ranking') {
         const guildId = String(interaction.guildId);
         const active = Object.values(ensureLoaded().rankings)
@@ -955,6 +1351,13 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       tick().catch((err) => {
         logger.error('[announcement-ranking] ランキング更新に失敗:', err);
       });
+      // 再起動前に残ったDM送信と旧ボタン除去を再開する
+      processDmQueue().catch((err) => {
+        logger.error('[announcement-ranking] DM送信キューに失敗:', err);
+      });
+      cleanupStaleDmButtons().catch((err) => {
+        logger.error('[announcement-ranking] 旧購読ボタンの除去に失敗:', err);
+      });
     };
     if (client.isReady?.()) {
       onReady();
@@ -990,6 +1393,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     handleInteraction,
     handleAnnouncement,
     pollAnnouncements,
+    processDmQueue,
     tick,
     store,
   };
