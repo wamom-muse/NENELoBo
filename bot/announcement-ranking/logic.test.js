@@ -159,3 +159,75 @@ test('ランキング表示は2000文字以内で内訳を含む', () => {
   assert.match(text, /M:AP/);
   assert.match(text, /ほか10人/);
 });
+
+import {
+  boardDescription,
+  buildBoardPayload,
+  formatBoardFallback,
+  formatMyRank,
+  formatReminderNotice,
+  formatStartNotice,
+} from './logic.js';
+
+test('ボードpayloadは複数曲で各上位3人、1曲で上位10人へ圧縮する', () => {
+  const ranking = makeRanking();
+  const entries = [];
+  for (let i = 0; i < 12; i += 1) {
+    entries.push(entry(`user-${i}`, 'MASTER', AP, 2000 + i));
+  }
+  const rows = aggregateRanking(entries, ranking);
+  const names = new Map(rows.map((r) => [r.userId, `名前${r.userId}`]));
+
+  const single = buildBoardPayload([{ ranking, rows }], names);
+  assert.equal(single.songs[0].rows.length, 10);
+  assert.equal(single.songs[0].participants, 12);
+  assert.match(single.songs[0].rows[0].name, /名前user-/);
+  assert.match(single.songs[0].rows[0].breakdown, /M:AP/);
+
+  const many = buildBoardPayload(
+    Array.from({ length: 9 }, (_, i) => ({
+      ranking: { ...ranking, songTitle: `曲${i}`, endMs: 100000 + i },
+      rows,
+    })),
+    names,
+  );
+  assert.equal(many.songs.length, 8);
+  assert.equal(many.omitted_songs, 1);
+  assert.equal(many.songs[0].rows.length, 3);
+});
+
+test('ボードのテキストフォールバックとalt textに順位要約が入る', () => {
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const items = [{ ranking, rows }];
+  assert.match(formatBoardFallback(items), /1位 <@user-1> 103\.00点/);
+  assert.match(boardDescription(items), /参加者1人/);
+  assert.match(boardDescription([]), /開催中のランキングはありません/);
+});
+
+test('開始・リマインド通知は複数曲を1投稿へ集約できる', () => {
+  const rankings = [
+    { songTitle: '曲A', endMs: 100000 },
+    { songTitle: '曲B', endMs: 100000 },
+  ];
+  const start = formatStartNotice(rankings, 'https://example.com/board');
+  assert.match(start, /新曲「曲A」追加/);
+  assert.match(start, /新曲「曲B」追加/);
+  assert.match(start, /投稿しよう/);
+  const reminder = formatReminderNotice(rankings);
+  assert.match(reminder, /「曲A」.*残り1日/);
+  assert.match(reminder, /「曲B」.*残り1日/);
+});
+
+test('自分の順位は未投稿難易度と未参加曲が分かる', () => {
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const other = { ...ranking, songTitle: '別の曲' };
+  const text = formatMyRank(
+    [{ ranking, rows }, { ranking: other, rows: [] }], 'user-1');
+  assert.match(text, /「テスト曲」: 1位 103\.00点/);
+  assert.match(text, /未投稿: EASY, NORMAL, HARD, EXPERT, APPEND/);
+  assert.match(text, /「別の曲」: 未参加/);
+});
