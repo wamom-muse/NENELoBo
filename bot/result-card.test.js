@@ -226,3 +226,16 @@ test('旧stateの song_level は読み飛ばし、再保存でファイルから
     join(process.env.CARD_STATE_DIR, '77777.json'), 'utf8');
   assert.doesNotMatch(raw, /song_level/);
 });
+
+test('buildCardPayload はイベント装飾を付け、無ければ従来通り', () => {
+  const event = {
+    name: '新曲チャレンジ',
+    songs: [{ title: 'BOSS', rank: 3, points: 612.06, provisional: false }],
+  };
+  const withEvent = buildCardPayload('single', [player], '100', event);
+  assert.deepEqual(withEvent.event, event);
+  const without = buildCardPayload('single', [player]);
+  assert.equal('event' in without, false);
+  const text = cardDescription('single', withEvent.players, event);
+  assert.match(text, /新曲チャレンジ開催中「BOSS」 現在3位 612\.06点/);
+});
