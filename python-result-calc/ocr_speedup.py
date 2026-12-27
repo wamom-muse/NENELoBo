@@ -66,6 +66,21 @@ LABEL_RETRY_FULL_PARAM_LIMIT = 5
 COUNTS_FIXED_MAX_RESIZE_RATIO = 1.0
 
 
+# blur ラベル探索の検出キャンバス上限。探索画像は 1800x1080
+# 正規化後の左60%×ラベル帯で常に 1080x583。EasyOCR 既定
+# （canvas 2560・mag_ratio 1.5）では検出側が 1620x875 まで
+# 拡大される。v18（dev+validation）では blur_fallback 発火13件・
+# 中央値4.18秒・最大7.10秒で、結果なし7件（実行中央値25.3秒）
+# でも中央値約4.9秒を占める裾の主因の1つ。ラベル文字は帯の中で
+# 大きく、曖昧一致（編集距離2以内＋位置関係）で受けるため、
+# 検出側だけ1280（面積比約0.62）へ落としても文字高は十分残る
+# 想定。素の画像・アンシャープ側の2回とも同じ上限にし、追加の
+# 再確認OCRは入れない（結果なしケースの裾を悪化させないため）。
+# 採用が落ちれば300件リプレイの changed 0件・blur採用6件
+# ゲートで検出して戻す。
+BLUR_LABEL_OCR_CANVAS_SIZE = 1280
+
+
 def cap_counts_resize_ratio(resize_ratio):
     """判定数 fixed 前処理の拡大率を上限で頭打ちにして返す。"""
     return min(float(resize_ratio), COUNTS_FIXED_MAX_RESIZE_RATIO)

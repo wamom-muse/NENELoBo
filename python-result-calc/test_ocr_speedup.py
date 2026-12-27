@@ -3,6 +3,7 @@
 import unittest
 
 from ocr_speedup import (
+    BLUR_LABEL_OCR_CANVAS_SIZE,
     cap_counts_resize_ratio,
     evaluate_tesseract_counts,
     label_band_bounds,
@@ -155,6 +156,16 @@ class FuzzyLabelPairTest(unittest.TestCase):
         self.assertIsNotNone(pair)
         self.assertFalse(should_skip_unsharp(pair))
 
+
+
+class BlurLabelCanvasSizeTest(unittest.TestCase):
+    def test_canvas_caps_default_magnification(self):
+        # 探索画像は常に幅1080（1800の左60%）。既定 mag_ratio 1.5
+        # では検出幅1620になるため、上限はそれ未満で、かつ元画像幅
+        # 以上（縮小はしない）に保つ。
+        self.assertEqual(BLUR_LABEL_OCR_CANVAS_SIZE, 1280)
+        self.assertGreaterEqual(BLUR_LABEL_OCR_CANVAS_SIZE, 1080)
+        self.assertLess(BLUR_LABEL_OCR_CANVAS_SIZE, 1080 * 1.5)
 
 
 class StopLenientRecipesTest(unittest.TestCase):

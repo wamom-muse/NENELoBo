@@ -84,6 +84,7 @@ from trace_logic import (
     validate_ocr_title_total_notes,
 )
 from ocr_speedup import (
+    BLUR_LABEL_OCR_CANVAS_SIZE,
     COUNTS_TESSERACT_THRESHOLDS,
     cap_counts_resize_ratio,
     evaluate_tesseract_counts,
@@ -1329,7 +1330,11 @@ def find_label_boxes_fuzzy(img):
         searches += 1
         with timing_ocr_call(
                 "en", "blur_label_search", shape=image.shape):
-            blur_results = reader.readtext(image, detail=1)
+            # 検出キャンバスだけ上限を付け、既定拡大（1620幅）の
+            # ピクセル数を削る。根拠は ocr_speedup の定数コメント。
+            blur_results = reader.readtext(
+                image, detail=1,
+                canvas_size=BLUR_LABEL_OCR_CANVAS_SIZE)
         for bbox, text, conf in blur_results:
             letters = re.sub(r"[^A-Z]", "", text.upper())
             if len(letters) < 4:
