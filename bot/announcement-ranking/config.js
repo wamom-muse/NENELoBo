@@ -34,6 +34,8 @@ export function resolveAnnouncementRankingConfig(env = process.env) {
     clientId: env.CLIENT_ID || '',
     // 空なら参加中の全ギルド。絞る場合だけ指定する。
     guildIds: parseIdList(env.ANNOUNCEMENT_RANKING_GUILD_IDS),
+    // ランキングボード画像の描画先（python-result-calc /render-card）
+    ocrApiUrl: env.OCR_API_URL || 'http://python-result-calc:53744/ocr',
     env,
   };
 }
