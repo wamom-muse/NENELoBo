@@ -29,6 +29,19 @@ COUNTS_TESSERACT_ALL_HIGH_CONFIDENCE = 80.0
 # 記録は1・2番目だけだったため、帯は最初の3種に限る。
 LABEL_RETRY_BAND_PARAM_LIMIT = 3
 
+# 判定数 fixed 前処理の拡大率上限。固定パラメータは resize_ratio
+# 1.0〜1.5 だが、EasyOCR 検出側でも既定で拡大されるため二重拡大に
+# なっており、ピクセル数が面積比で最大2.25倍に膨らむ。判定数字は
+# ラベル文字より大きく、ラベル再試行でも拡大率1.0頭打ちで救済を
+# 維持できた（#168）ため、counts 側も1.0で頭打ちにする。
+# 精度影響は300件リプレイの changed 0件ゲートで検出する。
+COUNTS_FIXED_MAX_RESIZE_RATIO = 1.0
+
+
+def cap_counts_resize_ratio(resize_ratio):
+    """判定数 fixed 前処理の拡大率を上限で頭打ちにして返す。"""
+    return min(float(resize_ratio), COUNTS_FIXED_MAX_RESIZE_RATIO)
+
 
 def label_band_bounds(height):
     """ラベル帯の (y0, y1) を返す。高さが小さくても空にならない。"""
