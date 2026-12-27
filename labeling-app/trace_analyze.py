@@ -2427,6 +2427,8 @@ def _counts_tesseract_scope(views):
     low_confidence_sum_match = 0
     retry_attempted = 0
     retry_adopted = 0
+    versus_executed = 0
+    versus_adopted = 0
     records_with = 0
     for view in views:
         performance = view["trace"].get("performance")
@@ -2437,6 +2439,14 @@ def _counts_tesseract_scope(views):
             continue
         counted = False
         for entry in entries:
+            if isinstance(entry, dict) \
+                    and entry.get("context") == "versus" \
+                    and entry.get("reason") in reasons:
+                # 対戦画面の先行読みは通常経路の分母に混ぜず別集計
+                versus_executed += 1
+                if entry["reason"] == "adopted":
+                    versus_adopted += 1
+                continue
             if isinstance(entry, dict) \
                     and entry.get("reason") in reasons:
                 reasons[entry["reason"]] += 1
@@ -2497,6 +2507,8 @@ def _counts_tesseract_scope(views):
         "low_confidence_sum_match": low_confidence_sum_match,
         "retry_attempted": retry_attempted,
         "retry_adopted": retry_adopted,
+        "versus_executed": versus_executed,
+        "versus_adopted": versus_adopted,
     }
 
 
@@ -3225,7 +3237,9 @@ def render_text(result):
                 f"sum_mismatch:{reasons['sum_mismatch']},"
                 f"error:{reasons['error']} "
                 f"retry_attempted={counts_tess.get('retry_attempted', 0)} "
-                f"retry_adopted={counts_tess.get('retry_adopted', 0)}")
+                f"retry_adopted={counts_tess.get('retry_adopted', 0)} "
+                f"versus_executed={counts_tess.get('versus_executed', 0)} "
+                f"versus_adopted={counts_tess.get('versus_adopted', 0)}")
             buckets = counts_tess.get("min_confidence_buckets") or {}
             lines.append(
                 "  min_confidence分布: " + (",".join(
