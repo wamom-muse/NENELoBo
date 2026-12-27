@@ -1000,7 +1000,7 @@ def _render_ranking_board(payload):
 # ---- イベント仕様リザルトカード -------------------------------------------
 #
 # 開催中ランキング対象のリザルト（single / medley）に event が付いた
-# ときだけ、上部ストリップ（イベント名＋開催中バッジ）と下部の順位帯
+# ときだけ、本体パネルの下にイベント名＋開催中バッジの行と順位帯
 # （現在順位・点数・AP/FC数・積み上げバー・未投稿難易度）を足し、
 # 全体を外枠で囲む。event が無いカードは従来通りの描画になる。
 
@@ -1103,29 +1103,30 @@ def _draw_event_band(img, song, y):
 def _apply_event_decoration(img, event):
     """通常カード画像へイベント仕様の装飾を足して返す。
 
-    外側の背景は均一な BG にし、ヘッダー（イベント名＋開催中バッジ）と
-    下部の順位帯は明るいパネルなしで直接置く。比較的明るい CARD
-    パネルは「スコア・達成率」の本体部分だけにするため、通常カード
-    画像からは本体パネルの範囲（_base が描く [24, 24, WIDTH-24,
-    height-24]）だけを切り取って貼る。
+    構成は上から「スコア・達成率パネル」→「イベント名＋開催中
+    バッジの行」→「順位帯」の順。外側の背景は均一な BG にし、
+    イベント名の行と順位帯は明るいパネルなしで直接置く（イベント名の
+    下に区切り線は引かない）。比較的明るい CARD パネルは
+    「スコア・達成率」の本体部分だけにするため、通常カード画像からは
+    本体パネルの範囲（_base が描く [24, 24, WIDTH-24, height-24]）
+    だけを切り取って最上部へ貼る。
     """
     body = img.crop((24, 24, WIDTH - 24, img.height - 24))
-    strip_h = 88  # ヘッダー（イベント名＋バッジ＋区切り線）の高さ
-    band_gap = 24  # 本体パネルと順位帯の間隔
+    top = 24  # 本体パネルの上余白
+    event_gap = 24  # 本体パネルとイベント名の行の間隔
+    event_h = 64  # イベント名＋バッジの行の高さ
     bands_h = sum(_event_band_height(song) for song in event["songs"]) \
         + 16 * (len(event["songs"]) - 1)
-    height = strip_h + body.height + band_gap + bands_h + 24
+    height = top + body.height + event_gap + event_h + bands_h + 24
     out = Image.new("RGB", (WIDTH, height), BG)
-    out.paste(body, (24, strip_h))
+    out.paste(body, (24, top))
     draw = ImageDraw.Draw(out)
-    # ヘッダー: 左にイベント名、右上に開催中バッジ。区切り線は
-    # 順位帯と同じ LEFT〜RIGHT の幅に揃える。
-    _draw_text(draw, (LEFT, 36), event["name"], 32, TEXT, bold=True,
+    # イベント名の行: 左にイベント名、右に開催中バッジ。区切り線なし。
+    event_y = top + body.height + event_gap
+    _draw_text(draw, (LEFT, event_y), event["name"], 32, TEXT, bold=True,
                max_width=RIGHT - LEFT - 180)
-    _board_badge(draw, RIGHT, 32, "active")
-    draw.line([(LEFT, strip_h - 12), (RIGHT, strip_h - 12)],
-              fill=TRACK, width=2)
-    y = strip_h + body.height + band_gap
+    _board_badge(draw, RIGHT, event_y, "active")
+    y = event_y + event_h
     for index, song in enumerate(event["songs"]):
         if index > 0:
             draw = ImageDraw.Draw(out)
