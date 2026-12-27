@@ -910,6 +910,16 @@ def _sync_payload_card(discord_info, payload, tokens=None):
     rate_mode = state.get("rate_mode") \
         if state.get("rate_mode") in ("100", "101") else "100"
     payload = {**payload, "rate_mode": rate_mode}
+    # イベント仕様カードの装飾は、修正後も対象曲が残っている間だけ引き継ぐ
+    # （順位・バーは投稿時点の暫定値のまま。正式集計はボード側）
+    if "event" not in payload and isinstance(state.get("event"), dict):
+        event = state["event"]
+        titles = {pl.get("song_title") for pl in payload.get("players") or []
+                  if isinstance(pl, dict)}
+        songs = [song for song in event.get("songs") or []
+                 if isinstance(song, dict) and song.get("title") in titles]
+        if songs and payload.get("type") in ("single", "medley"):
+            payload = {**payload, "event": {**event, "songs": songs}}
     png = render_card_png(payload)
     if not png:
         return False, "card render failed", None
