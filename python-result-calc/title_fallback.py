@@ -44,9 +44,18 @@ TITLE_OCR_Y_RANGE = (0.0, 0.35)
 # dev 423ms・validation 401ms、発火19件で中央値約4.1秒）。
 # 曲名・難易度ラベルは帯の中で大きい文字のため、検出側だけ1920へ
 # 落としても文字高は十分残る想定。採用が落ちれば300件リプレイの
-# changed 0件ゲートで検出する。portrait帯OCRは小さい帯を拡大して
-# 読む経路のため対象外（既定のまま）。
+# changed 0件ゲートで検出する。
 TITLE_WIDE_OCR_CANVAS_SIZE = 1920
+
+# portrait帯OCRの検出キャンバス上限。帯は高さ900px以上へ拡大済みで
+# （_upscale_for_ocr）、長辺はおおむね1500〜2200pxある。EasyOCR既定
+# 2560では検出側でさらに拡大されるため、広域OCRと同じ1920で頭打ち
+# にしても元帯に対しては約1.8〜2.5倍の文字高が残る。v16では
+# title_portrait_fallback発火6件・中央値約10.6秒・採用0件で裾の
+# 主因のため、発火条件・帯・採用条件は変えず検出解像度だけ落とす。
+# 採用0件のためchangedゲートでは弱化を検出できない点に注意し、
+# これ以上の削減は実採用ケースが観測できてからにする。
+TITLE_PORTRAIT_OCR_CANVAS_SIZE = 1920
 
 # portrait 追加フォールバック。実データ（dev+validation）では
 # ジャケット枠が x0.49〜0.67 / y0.26〜0.32 付近、曲情報が右寄り・
@@ -972,7 +981,9 @@ def run_portrait_title_fallback(img, fallback, *, analyze_title,
                     with timing_ocr_call(
                             "jp_en", "title_portrait_band",
                             shape=ocr_img.shape):
-                        results = reader.readtext(ocr_img)
+                        results = reader.readtext(
+                            ocr_img,
+                            canvas_size=TITLE_PORTRAIT_OCR_CANVAS_SIZE)
             except Exception as e:
                 portrait_trace["errors"].append({
                     "stage": "portrait_title_ocr",

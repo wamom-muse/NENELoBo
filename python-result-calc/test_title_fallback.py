@@ -474,6 +474,50 @@ class TitleFallbackTest(unittest.TestCase):
         self.assertEqual(result["trace"]["portrait"]["bands"][0]["variant"],
                          "right_band")
 
+    def test_portrait_band_ocr_limits_detection_canvas_size(self):
+        # portrait帯OCRだけ検出キャンバスを1920へ落とす（裾対策）。
+        # 帯の切り出し・採用条件は変えない。2本目まで走るよう
+        # 強い採用も共同仲裁も成立しない読み取りにする。
+        seen = []
+        img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
+        fallback = {
+            "executed": True, "selected": None, "jacket_title": None,
+            "ocr_title": None, "jacket_analysis": None,
+            "title_analysis": None, "label_difficulty": None,
+            "difficulty_label_candidates": [],
+            "trace": {"executed": True, "selected": None},
+        }
+
+        class Reader:
+            def readtext(self, _img, **kwargs):
+                seen.append(kwargs)
+                return [([[100, 100], [700, 100], [700, 160], [100, 160]],
+                         "Portrait Song", 0.95)]
+
+        result = title_fallback.run_portrait_title_fallback(
+            img, fallback,
+            analyze_title=lambda *_args: {
+                "selected": "Portrait Song",
+                "reason": "levenshtein_threshold",
+                "candidates": [
+                    {"title": "Portrait Song", "method": "levenshtein",
+                     "distance": 2},
+                    {"title": "Other Song", "method": "levenshtein",
+                     "distance": 6},
+                ],
+                "candidate_total": 2, "truncated": False,
+            },
+            reader_factory=lambda: Reader())
+        self.assertIsNone(result["selected"])
+        self.assertEqual(len(seen), 2)
+        for kwargs in seen:
+            self.assertEqual(
+                kwargs,
+                {"canvas_size":
+                 title_fallback.TITLE_PORTRAIT_OCR_CANVAS_SIZE})
+        self.assertEqual(
+            title_fallback.TITLE_PORTRAIT_OCR_CANVAS_SIZE, 1920)
+
     def _portrait_ocr_only(self, reason, *, jacket_analysis=None):
         img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
         fallback = {
