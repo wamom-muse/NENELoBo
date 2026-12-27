@@ -14,6 +14,7 @@ from io import BytesIO
 from PIL import Image
 
 from card_render import (
+    DIFFICULTY_COLORS,
     _difficulty_text,
     _first_phrase,
     _ranked,
@@ -176,54 +177,131 @@ class RenderCardTest(unittest.TestCase):
         self.assertEqual(width, 1280)
         self.assertGreater(height, 720)
 
-    def test_ranking_board_empty_single_and_many(self):
+    def test_ranking_board_empty_single_and_my_rank(self):
         self.assertEqual(
             png_size(render_card({"type": "ranking-board", "songs": []})),
             (1280, 420))
 
-        def song(index, row_count):
+        diffs = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
+
+        def segments(specs):
+            out = []
+            for diff, spec in zip(diffs, specs):
+                status = spec[0]
+                if status == "ap":
+                    out.append({"difficulty": diff, "points": 103.0,
+                                "status": "ap", "rate": 101.0})
+                elif status == "fc":
+                    out.append({"difficulty": diff, "points": spec[1] + 1,
+                                "status": "fc", "rate": spec[1]})
+                elif status == "posted":
+                    out.append({"difficulty": diff, "points": spec[1],
+                                "status": "posted", "rate": spec[1]})
+                else:
+                    out.append({"difficulty": diff, "points": 0.0,
+                                "status": "missing", "rate": None})
+            return out
+
+        def row(rank, name, specs, size="large"):
+            segs = segments(specs)
             return {
-                "title": f"サンプル楽曲{index}",
-                "deadline": "1/5 23:59 JST",
-                "participants": 18,
-                "all_ap_count": 2,
-                "max_points": 618,
-                "jacket": None,
-                "rows": [
-                    {
-                        "rank": rank,
-                        "name": f"プレイヤー{rank}",
-                        "points": 618 - rank,
-                        "ap_count": max(0, 6 - rank),
-                        "fc_count": min(6, rank - 1),
-                        "breakdown": "E:AP N:AP H:AP EX:AP M:AP APD:FC",
-                    }
-                    for rank in range(1, row_count + 1)
-                ],
+                "rank": rank,
+                "name": name,
+                "points": round(sum(s["points"] for s in segs), 2),
+                "ap_count": sum(1 for s in segs if s["status"] == "ap"),
+                "fc_count": sum(1 for s in segs if s["status"] == "fc"),
+                "size": size,
+                "segments": segs,
             }
 
+        ap = ("ap",)
+        song = {
+            "title": "BOSS",
+            "deadline": "2027/01/04 23:59 JST",
+            "remaining": "あと3日",
+            "phase": "active",
+            "participants": 18,
+            "all_ap_count": 2,
+            "max_points": 618,
+            "jacket": None,
+            "omitted_rows": 13,
+            "rows": [
+                row(1, "わも", [ap] * 6),
+                row(1, "ねねこ", [ap] * 6),
+                row(3, "doL", [ap, ap, ap, ap, ("fc", 100.64),
+                               ("posted", 98.42)]),
+                row(4, "そら", [ap, ap, ap, ("fc", 100.21),
+                                ("posted", 96.85), ("missing",)],
+                    size="small"),
+                row(5, "ゆき", [ap, ap, ("fc", 100.5), ("posted", 95.3),
+                                ("posted", 92.14), ("missing",)],
+                    size="small"),
+            ],
+        }
+        png = render_card({"type": "ranking-board", "songs": [song]})
+        width, height = png_size(png)
+        self.assertEqual(width, 1280)
+        self.assertGreater(height, 600)
+        # 全APのバーは各セグメントが難易度カラーで満ちている
+        img = Image.open(BytesIO(png)).convert("RGB")
+        # ブロック開始132 + ヘッダ148 + 行内バー位置46 + バー中央17
+        bar_y = 132 + 148 + 46 + 17
+        slot_w = (1200 - 80) / 6
+        for i, diff in enumerate(diffs):
+            x = int(80 + slot_w * i + 24)
+            self.assertEqual(img.getpixel((x, bar_y)),
+                             DIFFICULTY_COLORS[diff], diff)
+
+        # 最終結果（phase=final）も描ける
+        final_song = dict(song, phase="final", remaining="終了")
         self.assertEqual(
             png_size(render_card(
-                {"type": "ranking-board", "songs": [song(1, 10)]})),
-            (1280, 780))
-        width, height = png_size(render_card({
-            "type": "ranking-board",
-            "songs": [song(i, 3) for i in range(1, 9)],
-            "omitted_songs": 1,
-        }))
-        self.assertEqual(width, 1280)
-        self.assertGreater(height, 1000)
+                {"type": "ranking-board", "songs": [final_song]}))[0], 1280)
+
+        # 自分の順位（参加済み・未参加）
+        my_song = dict(song, rows=[song["rows"][2]], missing=[])
+        self.assertEqual(
+            png_size(render_card({
+                "type": "ranking-board", "mode": "my-rank",
+                "songs": [my_song]}))[0], 1280)
+        empty_row = {
+            "rank": None, "name": "わも", "points": 0.0,
+            "ap_count": 0, "fc_count": 0, "size": "large",
+            "segments": segments([("missing",)] * 6),
+        }
+        empty_song = dict(song, rows=[empty_row], missing=diffs)
+        self.assertEqual(
+            png_size(render_card({
+                "type": "ranking-board", "mode": "my-rank",
+                "songs": [empty_song]}))[0], 1280)
 
     def test_ranking_board_invalid_payloads(self):
         bad_payloads = [
             {"type": "ranking-board", "songs": {}},
             {"type": "ranking-board", "songs": [{}] * 9},
-            {"type": "ranking-board", "songs": [{"rows": [{}] * 11}]},
+            {"type": "ranking-board", "songs": [{"rows": [{}] * 9}]},
             {"type": "ranking-board",
              "songs": [{"rows": [{"rank": 0, "points": 1}]}]},
             {"type": "ranking-board",
              "songs": [{"rows": [{"rank": 1, "points": -1}]}]},
             {"type": "ranking-board", "songs": [{"jacket": 123}]},
+            {"type": "ranking-board", "mode": "unknown", "songs": []},
+            {"type": "ranking-board", "songs": [{"phase": "unknown"}]},
+            {"type": "ranking-board",
+             "songs": [{"rows": [{"rank": 1, "points": 1,
+                                  "size": "huge"}]}]},
+            {"type": "ranking-board",
+             "songs": [{"rows": [{"rank": 1, "points": 1, "segments": [
+                 {"difficulty": "EASY", "points": 104,
+                  "status": "ap"}]}]}]},
+            {"type": "ranking-board",
+             "songs": [{"rows": [{"rank": 1, "points": 1, "segments": [
+                 {"difficulty": "ULTRA", "points": 1,
+                  "status": "ap"}]}]}]},
+            {"type": "ranking-board",
+             "songs": [{"rows": [{"rank": 1, "points": 1, "segments": [
+                 {"difficulty": "EASY", "points": 1,
+                  "status": "unknown"}]}]}]},
         ]
         for payload in bad_payloads:
             with self.assertRaises(ValueError, msg=str(payload)):
