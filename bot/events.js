@@ -3,11 +3,23 @@ import {
   mysekai_guildId, mysekai_titleChannelId
 } from './config.js';
 
-export async function resetSpoilerRoleAndChannel(client, eventName) {
-  const guild = await client.guilds.fetch(spoilerGuildId);
-  const spoilerNoticeChannel = guild.channels.cache.get(spoilerNoticeChannelId);
-  const spoilerChannel = guild.channels.cache.get(spoilerChannelId);
-  const role = guild.roles.cache.get(spoilerRoleId);
+// 手動コマンド（/event set・mysekai）は従来通り .env の宛先を使う。
+// お知らせ連動の自動実行は、サーバーごとの設定宛先を target で渡す。
+
+export async function resetSpoilerRoleAndChannel(client, eventName, target = null) {
+  const guildId = target?.guildId ?? spoilerGuildId;
+  const noticeChannelId = target?.noticeChannelId ?? spoilerNoticeChannelId;
+  const channelId = target?.channelId ?? spoilerChannelId;
+  const roleId = target?.roleId ?? spoilerRoleId;
+
+  const guild = await client.guilds.fetch(guildId);
+  const spoilerNoticeChannel = noticeChannelId
+    ? guild.channels.cache.get(noticeChannelId)
+    : null;
+  const spoilerChannel = channelId
+    ? guild.channels.cache.get(channelId)
+    : null;
+  const role = roleId ? guild.roles.cache.get(roleId) : null;
 
   if (spoilerNoticeChannel) {
     await spoilerNoticeChannel.send("ネタバレロールをリセットします");
@@ -38,13 +50,14 @@ export async function resetSpoilerRoleAndChannel(client, eventName) {
   }
 }
 
-export async function setMysekaiChannel(client, eventName) {
-  const mysekai_eventName = eventName;
+export async function setMysekaiChannel(client, eventName, target = null) {
+  const guildId = target?.guildId ?? mysekai_guildId;
+  const channelId = target?.channelId ?? mysekai_titleChannelId;
 
-  const mysekai_guild = await client.guilds.fetch(mysekai_guildId);
-  const mysekai_titleChannel = mysekai_guild.channels.cache.get(mysekai_titleChannelId);
+  const guild = await client.guilds.fetch(guildId);
+  const channel = channelId ? guild.channels.cache.get(channelId) : null;
 
-  if (mysekai_titleChannel) {
-    await mysekai_titleChannel.send(`--- ${mysekai_eventName} ---`);
+  if (channel) {
+    await channel.send(`--- ${eventName} ---`);
   }
 }
