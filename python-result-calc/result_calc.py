@@ -83,8 +83,10 @@ from trace_logic import (
     validate_ocr_title_total_notes,
 )
 from ocr_speedup import (
+    COUNTS_TESSERACT_THRESHOLDS,
     cap_counts_resize_ratio,
     evaluate_tesseract_counts,
+    should_retry_tesseract_counts,
     label_band_bounds,
     LABEL_RETRY_BAND_PARAM_LIMIT,
     offset_positions,
@@ -611,9 +613,10 @@ def preprocess_image_for_ocr(
     return blurred
 
 
-def preprocess_image_for_ocr_simple(image):
+def preprocess_image_for_ocr_simple(image, threshold=180):
     gray_result = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    _, thresh = cv2.threshold(gray_result, 180, 255, cv2.THRESH_BINARY_INV)
+    _, thresh = cv2.threshold(
+        gray_result, threshold, 255, cv2.THRESH_BINARY_INV)
     blurred = cv2.GaussianBlur(thresh, (5, 5), 0)
     return blurred
 
@@ -804,32 +807,42 @@ def try_tesseract_counts(right_half, totals):
     """判定数を tesseract で先行読みし、裏が取れた場合だけ値を返す。
 
     合計が総ノーツ数に一致し5トークン中4つ以上が高信頼の場合だけ
-    採用する（evaluate_tesseract_counts）。条件を満たさなければ
-    None を返し、
+    採用する（evaluate_tesseract_counts）。1回目（二値化閾値180）が
+    合計不一致で落ちた場合だけ、閾値140で1回再試行する。採用
+    ゲートは同一で、再試行でも条件を満たさなければ None を返し、
     呼び出し側は従来の EasyOCR 前処理ループへそのまま落ちる。
     """
+    attempts = 0
+    result = None
     try:
-        with timing_stage("counts_tesseract"):
-            preprocessed = preprocess_image_for_ocr_simple(right_half)
-            with timing_ocr_call(
-                    "tesseract", "counts_tesseract",
-                    shape=preprocessed.shape):
-                details = pytesseract.image_to_data(
-                    preprocessed,
-                    config=(
-                        "--psm 6 "
-                        "-c tessedit_char_whitelist=0123456789"),
-                    output_type=pytesseract.Output.DICT)
-        tokens = list(zip(details["text"], details["conf"]))
-        result = evaluate_tesseract_counts(tokens, totals)
+        for threshold in COUNTS_TESSERACT_THRESHOLDS:
+            attempts += 1
+            with timing_stage("counts_tesseract"):
+                preprocessed = preprocess_image_for_ocr_simple(
+                    right_half, threshold=threshold)
+                with timing_ocr_call(
+                        "tesseract", "counts_tesseract",
+                        shape=preprocessed.shape):
+                    details = pytesseract.image_to_data(
+                        preprocessed,
+                        config=(
+                            "--psm 6 "
+                            "-c tessedit_char_whitelist=0123456789"),
+                        output_type=pytesseract.Output.DICT)
+            tokens = list(zip(details["text"], details["conf"]))
+            result = evaluate_tesseract_counts(tokens, totals)
+            if not should_retry_tesseract_counts(result["reason"]):
+                break
     except Exception as e:
         logging.warning(f"[counts tesseract] 先行読みで例外: {e}")
-        record_counts_tesseract("error")
+        record_counts_tesseract("error", attempts=attempts)
         return None
     record_counts_tesseract(
         result["reason"], min_confidence=result["min_confidence"],
         sum_match=result.get("sum_match"),
-        adopt_path=result.get("adopt_path"))
+        adopt_path=result.get("adopt_path"),
+        attempts=attempts,
+        retry_adopted=attempts > 1 and result["values"] is not None)
     return result["values"]
 
 

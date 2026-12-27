@@ -23,6 +23,25 @@ COUNTS_TESSERACT_MIN_CONFIDENT_TOKENS = 4
 # 閾値。緩和で新たに採用された件数を数える判断材料。
 COUNTS_TESSERACT_ALL_HIGH_CONFIDENCE = 80.0
 
+# tesseract 先行の二値化閾値。1回目は従来の180、合計不一致
+# （sum_mismatch）で落ちた場合だけ140で1回再試行する。採用ゲート
+# （合計一致＋5トークン中4つconfidence70以上）は変えないため、
+# 採用が増えれば counts_fixed_attempts を丸ごと省略できる。
+# v13時点で不採用は sum_mismatch 96/190人が大半で、再試行1回は
+# 約0.28秒、省略できる fixed ループは1人あたり約1.7秒のため、
+# 損益分岐は再試行対象の約16%救済。全滅でも追加は約27秒。
+COUNTS_TESSERACT_THRESHOLDS = (180, 140)
+
+
+def should_retry_tesseract_counts(reason):
+    """閾値バリアントで再試行してよい不採用理由か。
+
+    5トークン読めて合計だけ合わない sum_mismatch に限る。
+    fewer_than_5 / low_confidence / invalid_values は二値化閾値を
+    下げても改善見込みが薄く、overhead だけ増えるため再試行しない。
+    """
+    return reason == "sum_mismatch"
+
 
 # ラベル再試行で帯を試す前処理パラメータ数。v5計測では帯10種を
 # 空振りして全画面へ落ちる二度手間で再試行が悪化し、帯で成功した

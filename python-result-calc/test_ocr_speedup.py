@@ -8,6 +8,7 @@ from ocr_speedup import (
     label_band_bounds,
     offset_positions,
     select_fuzzy_label_pair,
+    should_retry_tesseract_counts,
     should_skip_unsharp,
     should_stop_lenient_recipes,
 )
@@ -117,6 +118,14 @@ class EvaluateTesseractCountsTest(unittest.TestCase):
         tokens = [("", 95)] + self.tokens([900, 50, 10, 5, 5])
         result = evaluate_tesseract_counts(tokens, {970})
         self.assertEqual(result["reason"], "adopted")
+
+
+class RetryTesseractCountsTest(unittest.TestCase):
+    def test_retry_only_on_sum_mismatch(self):
+        self.assertTrue(should_retry_tesseract_counts("sum_mismatch"))
+        for reason in ("adopted", "fewer_than_5", "invalid_values",
+                       "low_confidence", "error"):
+            self.assertFalse(should_retry_tesseract_counts(reason))
 
 
 class FuzzyLabelPairTest(unittest.TestCase):

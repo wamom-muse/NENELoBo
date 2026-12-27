@@ -1004,14 +1004,15 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
             ])
         trace_a["performance"]["counts_tesseract"] = [
             {"reason": "adopted", "adopt_path": "relaxed",
-             "min_confidence": 3.0, "sum_match": True},
+             "min_confidence": 3.0, "sum_match": True,
+             "attempts": 2, "retry_adopted": True},
             {"reason": "adopted", "adopt_path": "all_high_confidence",
              "min_confidence": 92.0, "sum_match": True},
             # 旧trace形式（adopt_path記録なし）の採用は absent に数える
             {"reason": "adopted", "min_confidence": 88.0,
              "sum_match": True},
             {"reason": "sum_mismatch", "min_confidence": 95.0,
-             "sum_match": False},
+             "sum_match": False, "attempts": 2, "retry_adopted": False},
         ]
         trace_a["performance"]["blur_label_search"] = {
             "searches": 1, "early_exit": True}
@@ -1058,6 +1059,8 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         self.assertEqual(cross["90-99"]["sum_match"], 1)
         self.assertEqual(cross["90-99"]["sum_mismatch"], 1)
         self.assertEqual(counts_tess["low_confidence_sum_match"], 1)
+        self.assertEqual(counts_tess["retry_attempted"], 2)
+        self.assertEqual(counts_tess["retry_adopted"], 1)
         blur = speedup["blur_label_search"]["dev_validation"]
         self.assertEqual(blur["fired"], 2)
         self.assertEqual(blur["early_exit"], 1)
