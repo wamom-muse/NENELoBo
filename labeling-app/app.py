@@ -750,11 +750,15 @@ def api_titles():
     except Exception:
         readings = {}
     notes = total_notes_map()
-    return jsonify({"titles": [
+    resp = jsonify({"titles": [
         {"title": title, "reading": readings.get(title, ""),
          "notes": notes.get(title, {})}
         for title in titles
     ]})
+    # 曲マスターは日単位でしか変わらない。初回読み込みを軽くするため
+    # ブラウザに1時間キャッシュさせる（新曲は最大1時間遅れて候補に出る）
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
 
 
 @app.route("/api/predictions/<name>")
@@ -1679,14 +1683,8 @@ async function refresh(opts = {}) {
     queueItems = data.queue || [];
     setProgress(data.labeled || 0, data.total || 0,
       ` / 未入力 ${data.total_unlabeled} 件`);
-    document.getElementById('pending').innerHTML = queueItems.map(i => `
-      <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}" title="${i.name}">
-        <img src="${BASE}thumbs/${encodeURIComponent(i.name)}" loading="lazy">
-        <div class="meta"><div class="nm">${displayDate(i.name)}</div>
-        <span class="badge pred">${i.reason}</span></div>
-      </div>`).join('') || '<div class="nm">（なし）</div>';
-    document.querySelectorAll('#pending .thumb').forEach(
-      el => el.onclick = () => withBusy(() => select(el.dataset.name)));
+    // リストは非表示（開いたら先頭画像を即表示）なので描画しない。
+    // サムネイル100件分の取得を初回から省ける
     return data;
   }
   const [data, queueData] = await Promise.all([
@@ -2095,9 +2093,11 @@ document.getElementById('replay').onclick = async () => {
 };
 async function init() {
   syncOrderToggle();
+  const mePromise = api('/api/me').then(r => r.json()).catch(() => null);
   await loadCsrf();
   try {
-    const me = await (await api('/api/me')).json();
+    const me = await mePromise;
+    if (!me) throw new Error('me failed');
     myRole = me.role || 'owner';
     const roleLabel = myRole === 'owner' ? 'オーナー' : '鯖民';
     document.getElementById('whoami').textContent =
@@ -2123,8 +2123,13 @@ async function init() {
     document.getElementById('headerRanking').style.display = '';
   }
   const data = await refresh({ light: true });
-  // 曲名候補・ランキング・申告・対象外・精度は初回描画の後で読み込む
-  setTimeout(() => { loadTitles(); refresh().catch(() => {}); }, 0);
+  // 曲名候補・ランキング・申告・精度は初回描画の後で読み込む。
+  // 以前はここでフルrefreshしてキュー・一覧を二重取得していた
+  setTimeout(() => {
+    loadTitles();
+    loadRanking();
+    if (myRole === 'owner') { loadNotResult(); loadStats(); }
+  }, 0);
   if (myRole !== 'owner' && queueItems.length > 0) select(queueItems[0].name);
 }
 init();
