@@ -356,3 +356,162 @@ export function formatRankingMessage(ranking, rows, phase = 'active') {
   }
   return text;
 }
+
+// ---- ランキングボード集約 ----
+
+export function difficultyCountOf(ranking) {
+  return DIFFICULTIES.filter((d) => ranking.difficulties?.[d]).length;
+}
+
+export function allApCount(rows, ranking) {
+  const count = difficultyCountOf(ranking);
+  return (rows ?? []).filter((row) => row.apCount >= count).length;
+}
+
+/**
+ * 開催中ランキング群からボード描画 payload を作る。
+ * items: [{ ranking, rows }]、displayNames: Map<userId, string>
+ * 期限の近い順に最大8曲、1曲だけなら上位10人、複数曲なら各上位3人。
+ */
+export function buildBoardPayload(items, displayNames = new Map()) {
+  const sorted = [...(items ?? [])]
+    .sort((a, b) => a.ranking.endMs - b.ranking.endMs
+      || a.ranking.songTitle.localeCompare(b.ranking.songTitle));
+  const shown = sorted.slice(0, 8);
+  const rowLimit = shown.length <= 1 ? 10 : 3;
+  return {
+    type: 'ranking-board',
+    omitted_songs: Math.max(0, sorted.length - shown.length),
+    songs: shown.map(({ ranking, rows }) => ({
+      title: ranking.songTitle,
+      deadline: `${formatJst(ranking.endMs)} JST`,
+      participants: rows.length,
+      all_ap_count: allApCount(rows, ranking),
+      max_points: maxPoints(difficultyCountOf(ranking)),
+      jacket: ranking.jacket ?? null,
+      rows: rows.slice(0, rowLimit).map((row) => ({
+        rank: row.rank,
+        name: displayNames.get(row.userId) ?? '参加者',
+        points: Number(row.points.toFixed(2)),
+        ap_count: row.apCount,
+        fc_count: row.fcCount,
+        breakdown: breakdownText(row, ranking),
+      })),
+    })),
+  };
+}
+
+/** ボード投稿本文（画像ありの短い版）。 */
+export function formatBoardContent(items) {
+  const sorted = [...(items ?? [])]
+    .sort((a, b) => a.ranking.endMs - b.ranking.endMs);
+  if (!sorted.length) {
+    return '🎵 新曲ランキングボード\n'
+      + '開催中のランキングはないよ。新曲が追加されたら、'
+      + 'このチャンネルへリザルトを投稿しよう！';
+  }
+  const next = sorted[0].ranking;
+  return `🎵 新曲ランキングボード（開催中${sorted.length}曲）\n`
+    + `次の期限は「${next.songTitle}」${formatJst(next.endMs)} JST だよ。\n`
+    + 'あとこれを投稿しよう！ このチャンネルへ対象曲のリザルトを投稿すると'
+    + '自動でエントリーされるよ（ソロ・メドレー内のソロ・対戦リザルト）。';
+}
+
+/** 画像描画に失敗したときのテキスト版ボード。 */
+export function formatBoardFallback(items) {
+  const sorted = [...(items ?? [])]
+    .sort((a, b) => a.ranking.endMs - b.ranking.endMs);
+  if (!sorted.length) return formatBoardContent(items);
+  const lines = [formatBoardContent(items), ''];
+  const rowLimit = sorted.length <= 1 ? 10 : 3;
+  for (const { ranking, rows } of sorted.slice(0, 8)) {
+    lines.push(
+      `「${ranking.songTitle}」期限 ${formatJst(ranking.endMs)} JST`
+      + `／参加者${rows.length}人／全AP ${allApCount(rows, ranking)}人`,
+    );
+    if (!rows.length) {
+      lines.push('　まだエントリーがないよ。');
+    }
+    for (const row of rows.slice(0, rowLimit)) {
+      lines.push(
+        `　${row.rank}位 <@${row.userId}> ${row.points.toFixed(2)}点`
+        + `（AP×${row.apCount} FC×${row.fcCount}）`,
+      );
+    }
+  }
+  if (sorted.length > 8) lines.push(`…ほか${sorted.length - 8}曲開催中`);
+  let text = lines.join('\n');
+  if (text.length > 1950) text = `${text.slice(0, 1940)}\n…`;
+  return text;
+}
+
+/** ボード添付画像の alt text（要約）。 */
+export function boardDescription(items) {
+  const sorted = [...(items ?? [])]
+    .sort((a, b) => a.ranking.endMs - b.ranking.endMs);
+  if (!sorted.length) return '新曲ランキングボード: 開催中のランキングはありません';
+  const parts = sorted.slice(0, 8).map(({ ranking, rows }) => {
+    const top = rows[0]
+      ? `1位${rows[0].points.toFixed(2)}点`
+      : 'エントリーなし';
+    return `「${ranking.songTitle}」期限${formatJst(ranking.endMs)} JST `
+      + `参加者${rows.length}人 全AP ${allApCount(rows, ranking)}人 ${top}`;
+  });
+  let text = `新曲ランキングボード: ${parts.join(' / ')}`;
+  if (sorted.length > 8) text += ` / ほか${sorted.length - 8}曲`;
+  return text.length > 1024 ? `${text.slice(0, 1023)}…` : text;
+}
+
+/** 新曲開始の短い通知（複数曲同時開始は1投稿へ集約）。 */
+export function formatStartNotice(rankings, boardUrl = null) {
+  const lines = rankings.map((ranking) => (
+    `🎵 新曲「${ranking.songTitle}」追加！ `
+    + `${formatJst(ranking.endMs)} JST までに、このチャンネルへ`
+    + 'リザルトを投稿しよう！'
+  ));
+  lines.push(
+    '難易度ごとの自己ベスト達成率の合計＋AP×2点＋FC×1点で競うよ。'
+    + '全難易度APは全員1位だよ。',
+  );
+  if (boardUrl) lines.push(`現在の順位はこちら: ${boardUrl}`);
+  return lines.join('\n');
+}
+
+/** 残り1日リマインド（同期限の複数曲は1投稿へ集約）。 */
+export function formatReminderNotice(rankings, boardUrl = null) {
+  const lines = rankings.map((ranking) => (
+    `⏰ 「${ranking.songTitle}」のランキングは残り1日だよ`
+    + `（期限 ${formatJst(ranking.endMs)} JST）。`
+  ));
+  lines.push('あとこれを投稿しよう！ このチャンネルへリザルトを投稿してね。');
+  if (boardUrl) lines.push(`現在の順位はこちら: ${boardUrl}`);
+  return lines.join('\n');
+}
+
+/** 「自分の順位」ボタンへの本人だけの返信。 */
+export function formatMyRank(items, userId) {
+  const sorted = [...(items ?? [])]
+    .sort((a, b) => a.ranking.endMs - b.ranking.endMs);
+  if (!sorted.length) return '開催中のランキングはないよ。';
+  const lines = ['🎵 あなたの順位'];
+  for (const { ranking, rows } of sorted) {
+    const row = rows.find((r) => r.userId === String(userId));
+    if (!row) {
+      lines.push(
+        `「${ranking.songTitle}」: 未参加だよ。`
+        + `${formatJst(ranking.endMs)} JST までにリザルトを投稿しよう！`,
+      );
+      continue;
+    }
+    const missing = DIFFICULTIES
+      .filter((d) => ranking.difficulties?.[d] && !row.best[d]);
+    lines.push(
+      `「${ranking.songTitle}」: ${row.rank}位 ${row.points.toFixed(2)}点`
+      + `（AP×${row.apCount} FC×${row.fcCount}） ${breakdownText(row, ranking)}`
+      + (missing.length ? `／未投稿: ${missing.join(', ')}` : '／全難易度投稿済み'),
+    );
+  }
+  let text = lines.join('\n');
+  if (text.length > 1950) text = `${text.slice(0, 1940)}\n…`;
+  return text;
+}
