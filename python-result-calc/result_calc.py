@@ -87,8 +87,11 @@ from trace_logic import (
 from ocr_speedup import (
     BLUR_LABEL_OCR_CANVAS_SIZE,
     COUNTS_TESSERACT_THRESHOLDS,
+    VERSUS_LABEL_OCR_CANVAS_SIZE,
     cap_counts_resize_ratio,
     evaluate_tesseract_counts,
+    extract_versus_label_boxes,
+    should_fallback_versus_labels,
     should_retry_tesseract_counts,
     label_band_bounds,
     LABEL_RETRY_BAND_PARAM_LIMIT,
@@ -1140,18 +1143,22 @@ def handle_versus_screen(img, trace=None):
     cx0, cx1 = int(w * 0.25), int(w * 0.75)
     cy0, cy1 = int(h * 0.25), int(h * 0.80)
     center = img[cy0:cy1, cx0:cx1]
-    perfect_box = miss_box = None
+    # ラベル探索は検出キャンバス上限付きで先に試す（versus 11件・
+    # 中央値約7.2秒のうちラベルOCRが約3.5秒/件）。両ラベルが
+    # 揃わなければ見逃しの可能性があるため従来解像度で再確認し、
+    # そちらを正とする。
     with timing_ocr_call("en", "versus_labels", shape=center.shape):
-        versus_results = reader.readtext(center, detail=1)
-    for bbox, text, conf in versus_results:
-        up = text.upper()
-        xs = [p[0] + cx0 for p in bbox]
-        ys = [p[1] + cy0 for p in bbox]
-        box = (min(xs), min(ys), max(xs), max(ys))
-        if "PERFECT" in up and perfect_box is None:
-            perfect_box = box
-        elif "MISS" in up and miss_box is None:
-            miss_box = box
+        versus_results = reader.readtext(
+            center, detail=1,
+            canvas_size=VERSUS_LABEL_OCR_CANVAS_SIZE)
+    perfect_box, miss_box = extract_versus_label_boxes(
+        versus_results, cx0, cy0)
+    if should_fallback_versus_labels(perfect_box, miss_box):
+        with timing_ocr_call(
+                "en", "versus_labels_fallback", shape=center.shape):
+            versus_results = reader.readtext(center, detail=1)
+        perfect_box, miss_box = extract_versus_label_boxes(
+            versus_results, cx0, cy0)
     if trace is not None:
         trace.update("regions", {
             "versus_center_search": normalized_box(
