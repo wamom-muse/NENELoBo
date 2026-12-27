@@ -50,7 +50,7 @@ def run_fallback_with_ocr(ocr_title, *, existing_title_analysis=None):
     draw_frame(img, 120, 60, 279, 219, BRIGHT_FRAME_BGR)
 
     class Reader:
-        def readtext(self, _img):
+        def readtext(self, _img, **_kwargs):
             return [
                 ([[400, 80], [800, 80], [800, 120], [400, 120]],
                  ocr_title or "Unreadable", 0.95),
@@ -100,6 +100,39 @@ class TitleFallbackTest(unittest.TestCase):
         self.assertFalse(result["executed"])
         self.assertEqual(result["selected"], "Known Song")
         self.assertEqual(calls, [])
+
+    def test_wide_ocr_limits_detection_canvas_size(self):
+        # 広域OCRだけ検出キャンバスを1920へ落とす（速度対策）。
+        # 帯の切り出し範囲と選別は変えない。
+        seen = {}
+
+        class Reader:
+            def readtext(self, _img, **kwargs):
+                seen.update(kwargs)
+                return [
+                    ([[400, 80], [800, 80], [800, 120], [400, 120]],
+                     "Wide Song", 0.95),
+                    ([[400, 140], [600, 140], [600, 170], [400, 170]],
+                     "EXPERT", 0.9),
+                ]
+
+        img = np.full((1080, 1920, 3), (70, 70, 70), dtype=np.uint8)
+        analysis, selected, _trace = title_fallback.run_wide_title_ocr(
+            img,
+            reader=Reader(),
+            analyze_title=lambda _target, _fragments: {
+                "selected": "Wide Song",
+                "reason": "levenshtein_close",
+                "candidates": [],
+                "candidate_total": 0,
+                "truncated": False,
+            },
+        )
+        self.assertEqual(
+            seen, {"canvas_size": title_fallback.TITLE_WIDE_OCR_CANVAS_SIZE})
+        self.assertEqual(title_fallback.TITLE_WIDE_OCR_CANVAS_SIZE, 1920)
+        self.assertEqual(analysis["selected"], "Wide Song")
+        self.assertEqual(selected["label_difficulty"], "EXPERT")
 
     def test_portrait_margin_frame_is_found_by_wide_search(self):
         # portrait: コンテンツが上27%付近から始まり、通常の
@@ -204,7 +237,7 @@ class TitleFallbackTest(unittest.TestCase):
         img = np.full((1080, 1920, 3), (70, 70, 70), dtype=np.uint8)
 
         class BrokenReader:
-            def readtext(self, _img):
+            def readtext(self, _img, **_kwargs):
                 raise RuntimeError("ocr failed")
 
         result = title_fallback.run_title_wide_fallback(
@@ -226,7 +259,7 @@ class TitleFallbackTest(unittest.TestCase):
         draw_frame(img, 120, 60, 279, 219, BRIGHT_FRAME_BGR)
 
         class Reader:
-            def readtext(self, _img):
+            def readtext(self, _img, **_kwargs):
                 return [
                     ([[400, 80], [800, 80], [800, 120], [400, 120]],
                      "OCR Song", 0.95),
@@ -354,7 +387,7 @@ class TitleFallbackTest(unittest.TestCase):
         }
 
         class Reader:
-            def readtext(self, _img):
+            def readtext(self, _img, **_kwargs):
                 return [
                     ([[100, 100], [700, 100], [700, 160], [100, 160]],
                      "Portrait Song", 0.95),
@@ -422,7 +455,7 @@ class TitleFallbackTest(unittest.TestCase):
         }
 
         class Reader:
-            def readtext(self, _img):
+            def readtext(self, _img, **_kwargs):
                 return [([[100, 100], [700, 100], [700, 160], [100, 160]],
                          "Portrait Song", 0.95)]
 
@@ -452,7 +485,7 @@ class TitleFallbackTest(unittest.TestCase):
         }
 
         class Reader:
-            def readtext(self, _img):
+            def readtext(self, _img, **_kwargs):
                 return [([[100, 100], [700, 100], [700, 160], [100, 160]],
                          "Portrait Song", 0.95)]
 
