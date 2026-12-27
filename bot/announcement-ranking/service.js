@@ -1,9 +1,9 @@
-// お知らせ連動アクションと新曲ランキングの実行サービス。
+// お知らせ連動アクションと新曲チャレンジの実行サービス。
 //
 // - お知らせは announce-fetcher から JSON で取得し、処理済み記録と
 //   カーソルで冪等に処理する（再取得しても二重投稿しない）。
 // - 連動アクションはサーバーごとの設定で ON/OFF できる。
-// - 新曲ランキングは dashboard 統一エントリを内部APIで参照し、
+// - 新曲チャレンジは dashboard 統一エントリを内部APIで参照し、
 //   修正・ラベル反映込みで集計する。
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -23,8 +23,16 @@ import { registerGuildCommandProvider } from '../guild-commands.js';
 import { buildAnnouncementCommands } from './commands.js';
 import { fetchRankingEntries } from './dashboard-client.js';
 import {
+  clearEventDecorationProvider,
+  setEventDecorationProvider,
+} from './event-hook.js';
+import {
   ACTION_LABELS,
+  EVENT_NAME,
   aggregateRanking,
+  applyEventCandidates,
+  buildEventSongDecoration,
+  eventCandidateForPlayer,
   boardDescription,
   boardDisplayRows,
   buildBoardPayload,
@@ -670,7 +678,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     return new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId('annrank:myrank')
-        .setLabel('自分の順位')
+        .setLabel('あなたの順位')
         .setStyle(ButtonStyle.Secondary),
     );
   }
@@ -980,6 +988,56 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         logger.error('[announcement-ranking] リマインドに失敗:', err);
       }
     }
+  }
+
+  /**
+   * リザルト投稿直後のイベント仕様カード装飾。
+   * 開催中ランキングの対象曲でエントリー対象になる結果
+   * （ソロ／メドレー内ソロ／対戦、ランキング用チャンネル、
+   * 曲・難易度特定、判定数一致）のときだけ装飾 payload を返す。
+   * 順位は dashboard 集計へ今回の候補を仮反映した暫定値で、
+   * 正式集計はボード更新周期で dashboard 統一エントリから行う。
+   * 集計が取れない場合はキャッシュ＋候補で出し、provisional を付ける。
+   */
+  async function eventDecorationForResult({
+    guildId, channelId, userId, postedMs, kind, players,
+  } = {}) {
+    if (!guildId || !channelId || !userId) return null;
+    if (!['single', 'medley'].includes(kind)) return null;
+    if (!Array.isArray(players) || !players.length) return null;
+    const settings = store.guildSettings(String(guildId));
+    if (!settings.ranking.enabled) return null;
+    if (String(settings.ranking.channelId) !== String(channelId)) return null;
+    const posted = Number(postedMs) || nowFn();
+    const songs = [];
+    for (const ranking of activeRankings(String(guildId), String(channelId))) {
+      if (posted < ranking.startMs || posted > ranking.endMs) continue;
+      const candidates = players
+        .map((player) => eventCandidateForPlayer(player, ranking, posted))
+        .filter(Boolean);
+      if (!candidates.length) continue;
+      let rows = null;
+      let provisional = false;
+      try {
+        rows = await aggregateForRanking(ranking);
+      } catch (err) {
+        logger.error(
+          `[announcement-ranking] イベントカード集計に失敗（${ranking.id}）:`,
+          err);
+      }
+      if (!rows) {
+        rows = rankingRowsCache.get(ranking.id) ?? [];
+        provisional = true;
+      }
+      const applied = applyEventCandidates(rows, String(userId), candidates);
+      songs.push(buildEventSongDecoration(ranking, applied.row, {
+        improved: applied.improved,
+        provisional,
+        nowMs: nowFn(),
+      }));
+    }
+    if (!songs.length) return null;
+    return { name: EVENT_NAME, songs };
   }
 
   async function tick() {
@@ -1336,6 +1394,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     if (started) return;
     started = true;
     ensureLoaded();
+    setEventDecorationProvider(eventDecorationForResult);
     client.on('interactionCreate', handleInteraction);
     client.on('guildCreate', (guild) => {
       registerCommandsForGuild(guild.id).catch((err) => {
@@ -1387,6 +1446,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     if (interval) clearInterval(interval);
     interval = null;
     client.off?.('interactionCreate', handleInteraction);
+    clearEventDecorationProvider(eventDecorationForResult);
     started = false;
   }
 
@@ -1397,6 +1457,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     handleAnnouncement,
     pollAnnouncements,
     processDmQueue,
+    eventDecorationForResult,
     tick,
     store,
   };
