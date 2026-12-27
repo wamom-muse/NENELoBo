@@ -4,11 +4,14 @@ import unittest
 
 from ocr_speedup import (
     BLUR_LABEL_OCR_CANVAS_SIZE,
+    VERSUS_LABEL_OCR_CANVAS_SIZE,
     cap_counts_resize_ratio,
     evaluate_tesseract_counts,
+    extract_versus_label_boxes,
     label_band_bounds,
     offset_positions,
     select_fuzzy_label_pair,
+    should_fallback_versus_labels,
     should_retry_tesseract_counts,
     should_skip_unsharp,
     should_stop_lenient_recipes,
@@ -166,6 +169,37 @@ class BlurLabelCanvasSizeTest(unittest.TestCase):
         self.assertEqual(BLUR_LABEL_OCR_CANVAS_SIZE, 1280)
         self.assertGreaterEqual(BLUR_LABEL_OCR_CANVAS_SIZE, 1080)
         self.assertLess(BLUR_LABEL_OCR_CANVAS_SIZE, 1080 * 1.5)
+
+
+class VersusLabelCanvasSizeTest(unittest.TestCase):
+    def test_canvas_caps_default_magnification(self):
+        # 探索範囲は1800の中央50%で幅900。既定 mag_ratio 1.5
+        # では検出幅1350になるため、上限はそれ未満で、かつ元画像
+        # 幅以上（縮小はしない）に保つ。
+        self.assertEqual(VERSUS_LABEL_OCR_CANVAS_SIZE, 1280)
+        self.assertGreaterEqual(VERSUS_LABEL_OCR_CANVAS_SIZE, 900)
+        self.assertLess(VERSUS_LABEL_OCR_CANVAS_SIZE, 900 * 1.5)
+
+    def test_extract_boxes_with_offset(self):
+        results = [
+            ([[10, 20], [110, 20], [110, 50], [10, 50]],
+             "PERFECT", 0.9),
+            ([[10, 200], [80, 200], [80, 230], [10, 230]],
+             "miss", 0.8),
+            ([[10, 300], [80, 300], [80, 330], [10, 330]],
+             "MISS", 0.7),
+        ]
+        perfect, miss = extract_versus_label_boxes(results, 450, 270)
+        self.assertEqual(perfect, (460, 290, 560, 320))
+        # 最初の MISS を採用する
+        self.assertEqual(miss, (460, 470, 530, 500))
+
+    def test_fallback_unless_both_labels_found(self):
+        box = (0, 0, 10, 10)
+        self.assertFalse(should_fallback_versus_labels(box, box))
+        self.assertTrue(should_fallback_versus_labels(box, None))
+        self.assertTrue(should_fallback_versus_labels(None, box))
+        self.assertTrue(should_fallback_versus_labels(None, None))
 
 
 class StopLenientRecipesTest(unittest.TestCase):

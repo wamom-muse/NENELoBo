@@ -80,6 +80,50 @@ COUNTS_FIXED_MAX_RESIZE_RATIO = 1.0
 # ゲートで検出して戻す。
 BLUR_LABEL_OCR_CANVAS_SIZE = 1280
 
+# 対戦画面ラベル探索の検出キャンバス上限。探索範囲は中央
+# （幅50%×高さ55%）で、1800x1080正規化後なら900x594。
+# EasyOCR既定（canvas 2560・mag_ratio 1.5）では検出側が
+# 1350x891まで拡大される。v21集計では versus_screen 発火
+# 11件・中央値約7.2秒で、うち versus_labels OCR が合計
+# 約39秒（1件あたり約3.5秒）を占める裾だった。PERFECT/MISS
+# ラベルは探索範囲の中で大きく、上限1280でも文字高は十分
+# 残る想定。ただしラベルを見逃すと標準経路へ落ちて相手側の
+# 数値を返しかねないため、上限側で両ラベルが揃わなければ
+# 従来解像度で再確認する（空振り時のみ従来通りで、追加は
+# 上限側OCR1回分だけ）。採用経路の弱化は300件リプレイの
+# changed 0件ゲートで検出して戻す。
+VERSUS_LABEL_OCR_CANVAS_SIZE = 1280
+
+
+def extract_versus_label_boxes(results, x_offset, y_offset):
+    """対戦画面OCR結果から PERFECT / MISS の最初の box を返す。
+
+    results は EasyOCR detail=1 形式（bbox, text, conf）の列。
+    box は元画像座標へ戻した (x0, y0, x1, y1)。見つからなければ
+    その側は None。テキスト本文は戻り値に含めない。
+    """
+    perfect_box = miss_box = None
+    for bbox, text, _conf in results or []:
+        up = str(text or "").upper()
+        if "PERFECT" in up and perfect_box is None:
+            xs = [p[0] + x_offset for p in bbox]
+            ys = [p[1] + y_offset for p in bbox]
+            perfect_box = (min(xs), min(ys), max(xs), max(ys))
+        elif "MISS" in up and miss_box is None:
+            xs = [p[0] + x_offset for p in bbox]
+            ys = [p[1] + y_offset for p in bbox]
+            miss_box = (min(xs), min(ys), max(xs), max(ys))
+    return perfect_box, miss_box
+
+
+def should_fallback_versus_labels(perfect_box, miss_box):
+    """上限キャンバス側の結果を捨てて従来解像度で再確認するか。
+
+    両ラベルが揃った場合だけ上限側を採用する。片方でも欠ければ
+    見逃しの可能性があるため従来通り全解像度で読み直す。
+    """
+    return perfect_box is None or miss_box is None
+
 
 def cap_counts_resize_ratio(resize_ratio):
     """判定数 fixed 前処理の拡大率を上限で頭打ちにして返す。"""
