@@ -18,7 +18,6 @@ export const TARGETS = {
     kind: 'channel',
     channelTypes: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
   },
-  mentionRole: { label: 'お知らせメンション先', kind: 'role' },
   broadcastVoice: {
     label: '放送局イベント開催VC',
     kind: 'channel',
@@ -55,12 +54,6 @@ function roleText(id) {
   return id ? `<@&${id}>` : '未設定';
 }
 
-function mentionText(mention) {
-  if (mention?.type === 'role') return roleText(mention.roleId);
-  if (mention?.type === 'none') return 'なし';
-  return '@here';
-}
-
 function onOff(enabled) {
   return enabled ? 'ON' : 'OFF';
 }
@@ -76,7 +69,11 @@ export function buildSettingsPanel(settings, selectedTarget = null, note = null)
     .addFields(
       {
         name: `${ACTION_LABELS.announcement}: ${onOff(settings.announcement.enabled)}`,
-        value: `投稿先 ${channelText(settings.announcement.channelId)} / メンション ${mentionText(settings.announcement.mention)}`,
+        value: `投稿先 ${channelText(settings.announcement.channelId)}（メンションなし）`,
+      },
+      {
+        name: `${ACTION_LABELS.dm}: ${onOff(settings.dm?.enabled !== false)}`,
+        value: '購読したメンバーへDMで送る（/notify または購読パネルで各自ON/OFF）',
       },
       {
         name: `${ACTION_LABELS.broadcast}: ${onOff(settings.broadcast.enabled)}`,
@@ -102,12 +99,12 @@ export function buildSettingsPanel(settings, selectedTarget = null, note = null)
     .addOptions(ACTION_KEYS.map((key) => ({
       label: ACTION_LABELS[key],
       value: key,
-      description: `現在 ${onOff(settings[key].enabled)}`,
+      description: `現在 ${onOff(key === 'dm' ? settings.dm?.enabled !== false : settings[key]?.enabled)}`,
     })));
 
   const targetSelect = new StringSelectMenuBuilder()
     .setCustomId('annrank:target')
-    .setPlaceholder('投稿先・メンション先を変更する項目を選ぶ')
+    .setPlaceholder('投稿先を変更する項目を選ぶ')
     .addOptions(Object.entries(TARGETS).map(([key, target]) => ({
       label: target.label,
       value: key,
@@ -133,19 +130,52 @@ export function buildSettingsPanel(settings, selectedTarget = null, note = null)
         .setCustomId(`annrank:role:${selectedTarget}`)
         .setPlaceholder(`${target.label}を選ぶ`),
     ));
-    if (selectedTarget === 'mentionRole') {
-      components.push(new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId('annrank:mention:here')
-          .setLabel('@here にする')
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId('annrank:mention:none')
-          .setLabel('メンションなしにする')
-          .setStyle(ButtonStyle.Secondary),
-      ));
-    }
   }
 
+  components.push(new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('annrank:dm-panel')
+      .setLabel('DM購読パネルをお知らせチャンネルへ投稿')
+      .setStyle(ButtonStyle.Secondary),
+  ));
+
   return { embeds: [embed], components };
+}
+
+/** お知らせチャンネルへ置くDM購読パネル。再投稿しても同じボタンで動く。 */
+export function buildDmSubscribePanel() {
+  return {
+    content: '🔔 お知らせDM通知\n'
+      + 'ゲーム内お知らせをDMで受け取りたい人は下のボタンで購読できるよ。'
+      + 'もう一度押すと解除される。ロールは付かないよ。',
+    components: [new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('annrank:dm-toggle')
+        .setLabel('DM通知を受け取る / 解除する')
+        .setStyle(ButtonStyle.Primary),
+    )],
+    allowedMentions: { parse: [] },
+  };
+}
+
+/** /notify の本人向け表示。現在の状態とON/OFFボタン。 */
+export function buildNotifyPanel(enabled) {
+  return {
+    content: enabled
+      ? '🔔 お知らせDM通知は **ON** だよ。新しいお知らせをDMで送るね。'
+      : '🔕 お知らせDM通知は **OFF** だよ。受け取りたいときはONにしてね。',
+    components: [new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('annrank:dm-on')
+        .setLabel('ONにする')
+        .setStyle(ButtonStyle.Success)
+        .setDisabled(enabled),
+      new ButtonBuilder()
+        .setCustomId('annrank:dm-off')
+        .setLabel('OFFにする')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(!enabled),
+    )],
+    allowedMentions: { parse: [] },
+  };
 }
