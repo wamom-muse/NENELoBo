@@ -30,12 +30,19 @@ payload 形式:
 含めなくてよい。player に "first_phrase" 文字列があればそれを優先し、
 空文字列なら表示しない（公開 API 利用者向けの上書き口）。
 
-新曲ランキングボードは type="ranking-board" で、songs に開催中の曲
+新曲チャレンジ（仮称）のボードは type="ranking-board" で、songs に開催中の曲
 （曲名・期限ラベル・残り表示・phase・参加者数・全AP達成者数・
 ジャケットの assetbundleName・上位行）を持つ。曲ブロックを縦積みし、
 開催中は外枠＋「開催中」バッジ、1〜3位は難易度別カラーの
 積み上げ横棒グラフ付き大きい行、4〜5位は小さい行で描く。
-mode="my-rank" は「自分の順位」用で、各曲に本人の行だけを持つ。
+mode="my-rank" は「あなたの順位」用で、各曲に本人の行だけを持つ。
+イベント名は payload の event_name（bot 側の EVENT_NAME 定数）で渡す。
+
+開催中ランキング対象のリザルトカードは、single / medley payload に
+event={name, songs:[{title, rank, points, ap_count, fc_count,
+max_points, segments, missing, improved, provisional, deadline,
+remaining}]} を付けるとイベント仕様（外枠＋開催中バッジ＋順位帯）
+で描く。event が無いカードは従来通り。
 ジャケットは assets/jackets 配下から読む。表示名と難易度別点数は
 呼び出し側（bot）が解決して渡す。
 
@@ -582,7 +589,7 @@ def _render_medley(players, rate_mode="100"):
     return img
 
 
-# ---- 新曲ランキングボード -------------------------------------------------
+# ---- 新曲チャレンジ ボード -------------------------------------------------
 #
 # 曲ごとに1ブロックを縦積みする。開催中のブロックは外枠＋右上に
 # 「開催中」バッジ。1〜3位は大きい行で難易度別カラーの積み上げ
@@ -608,6 +615,9 @@ DIFFICULTY_SHORT = {
 }
 SEGMENT_STATUSES = {"ap", "fc", "posted", "missing"}
 BOARD_ACCENT = (0x57, 0xC7, 0x85)
+# イベント名の既定値。正は bot 側 logic.js の EVENT_NAME で、
+# payload の event_name / event.name があればそちらを使う。
+EVENT_NAME_DEFAULT = "新曲チャレンジ"
 BOARD_FINAL_FRAME = (120, 128, 160)
 BAR_TEXT_DARK = (24, 28, 44)
 
@@ -723,7 +733,9 @@ def _validate_board_payload(payload):
             "missing": missing,
             "rows": normalized_rows,
         })
-    return mode, normalized, int(omitted)
+    event_name = _board_text(
+        payload.get("event_name"), "event_name", 60) or EVENT_NAME_DEFAULT
+    return mode, normalized, int(omitted), event_name
 
 
 def _load_jacket(bundle, size):
@@ -765,15 +777,14 @@ def _blend(color, base, ratio):
 
 
 def _segment_label(seg):
+    """バー内表示。APのときだけ「AP」、それ以外は達成率を小数4桁で出す。"""
     short = DIFFICULTY_SHORT[seg["difficulty"]]
     if seg["status"] == "missing":
         return f"{short} —"
     if seg["status"] == "ap":
         return f"{short} AP"
-    if seg["status"] == "fc":
-        return f"{short} FC"
     if seg["rate"] is not None:
-        return f"{short} {seg['rate']:.1f}"
+        return f"{short} {seg['rate']:.4f}"
     return short
 
 
@@ -868,7 +879,7 @@ def _board_small_row(draw, x, y, width, row):
 
 
 def _board_block_height(song, mode):
-    height = 148  # ジャケット＋曲名＋メタ情報
+    height = 132  # ジャケット＋曲名＋メタ情報
     if mode == "my-rank":
         return height + 96 + 40 + 24
     if not song["rows"]:
@@ -892,11 +903,11 @@ def _draw_board_block(img, song, mode, y):
         width=4 if active else 3)
     inner_x = x + 24
     inner_w = width - 48
-    _paste_jacket(img, draw, song["jacket"], inner_x, y + 22, 104)
+    _paste_jacket(img, draw, song["jacket"], inner_x, y + 20, 92)
     draw = ImageDraw.Draw(img)
-    badge_w = _board_badge(draw, x + width - 24, y + 22, song["phase"])
-    text_x = inner_x + 128
-    _draw_text(draw, (text_x, y + 24), song["title"], 34, TEXT, bold=True,
+    badge_w = _board_badge(draw, x + width - 24, y + 20, song["phase"])
+    text_x = inner_x + 116
+    _draw_text(draw, (text_x, y + 22), song["title"], 34, TEXT, bold=True,
                max_width=x + width - 24 - badge_w - 16 - text_x)
     meta = []
     if song["deadline"]:
@@ -907,14 +918,9 @@ def _draw_board_block(img, song, mode, y):
     meta.append(f"全AP {song['all_ap_count']}人")
     if song["max_points"]:
         meta.append(f"{song['max_points']:.0f}点満点")
-    _draw_text(draw, (text_x, y + 72), "　".join(meta), 24, MUTED,
+    _draw_text(draw, (text_x, y + 70), "　".join(meta), 24, MUTED,
                max_width=x + width - 24 - text_x)
-    _draw_text(
-        draw, (text_x, y + 106),
-        "あとこれを投稿しよう！ 難易度ごとの自己ベストで競うよ。"
-        if active else "最終結果だよ。全難易度APは全員1位だよ。",
-        23, PHRASE, max_width=x + width - 24 - text_x)
-    row_y = y + 148
+    row_y = y + 132
     if mode == "my-rank":
         row = song["rows"][0] if song["rows"] else {
             "rank": None, "name": "あなた", "points": 0,
@@ -947,43 +953,36 @@ def _draw_board_block(img, song, mode, y):
     if song["omitted_rows"] > 0:
         _draw_text(
             draw, (inner_x, row_y + 4),
-            f"ほか{song['omitted_rows']}人"
-            "（自分の順位はボードのボタンで確認できるよ）",
+            f"ほか{song['omitted_rows']}人",
             22, MUTED, max_width=inner_w)
     return y + height
 
 
 def _render_ranking_board(payload):
-    mode, songs, omitted = _validate_board_payload(payload)
+    mode, songs, omitted, event_name = _validate_board_payload(payload)
     if not songs:
-        img, draw = _base(420, "新曲ランキングボード")
-        _draw_text(draw, (LEFT, 150), "開催中のランキングはないよ。",
+        img, draw = _base(340, event_name)
+        _draw_text(draw, (LEFT, 140), "開催中はないよ。",
                    34, TEXT, bold=True)
-        _draw_text(draw, (LEFT, 214),
+        _draw_text(draw, (LEFT, 204),
                    "新曲が追加されたら、このチャンネルへリザルトを投稿しよう！",
                    27, MUTED, max_width=RIGHT - LEFT)
-        _draw_text(draw, (LEFT, 286),
+        _draw_text(draw, (LEFT, 252),
                    "ソロ・メドレー内のソロ・対戦リザルトが対象だよ。",
                    25, PHRASE, max_width=RIGHT - LEFT)
         return img
 
     if mode == "my-rank":
         title = "あなたの順位"
-        subtitle = "自分の記録だよ"
     elif all(song["phase"] == "final" for song in songs):
-        title = "新曲ランキング最終結果"
-        subtitle = "おつかれさま！ 全難易度APは全員1位だよ"
+        title = f"{event_name} 最終結果"
     else:
-        title = "新曲ランキングボード"
-        subtitle = ("難易度ごとの自己ベストで競うよ" if len(songs) == 1 and not omitted
-                    else f"開催中 {len(songs) + omitted}曲　あとこれを投稿しよう！")
-    header_h = 132
+        title = event_name
+    header_h = 104
     blocks_h = sum(_board_block_height(song, mode) + 20 for song in songs)
     footer_h = 44 if omitted else 24
     height = header_h + blocks_h + footer_h
     img, draw = _base(height, title)
-    _draw_text(draw, (LEFT, 92), subtitle, 26, MUTED,
-               max_width=RIGHT - LEFT)
     y = header_h
     for song in songs:
         y = _draw_board_block(img, song, mode, y) + 20
@@ -992,6 +991,139 @@ def _render_ranking_board(payload):
         _draw_text(draw, (LEFT, height - 40), f"ほか{omitted}曲開催中",
                    23, MUTED)
     return img
+
+
+# ---- イベント仕様リザルトカード -------------------------------------------
+#
+# 開催中ランキング対象のリザルト（single / medley）に event が付いた
+# ときだけ、上部ストリップ（イベント名＋開催中バッジ）と下部の順位帯
+# （現在順位・点数・AP/FC数・積み上げバー・未投稿難易度）を足し、
+# 全体を外枠で囲む。event が無いカードは従来通りの描画になる。
+
+MAX_EVENT_SONGS = 8
+
+
+def _validate_event_payload(raw):
+    """event payload を検証して正規化する。無効なら ValueError。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("event must be an object")
+    songs = raw.get("songs")
+    if not isinstance(songs, list) or not songs:
+        raise ValueError("event songs must be a non-empty list")
+    if len(songs) > MAX_EVENT_SONGS:
+        raise ValueError(f"event songs must be at most {MAX_EVENT_SONGS}")
+    normalized = []
+    for song in songs:
+        if not isinstance(song, dict):
+            raise ValueError("each event song must be an object")
+        rank = song.get("rank")
+        if rank is not None:
+            rank = int(_board_number(rank, "event rank", 1))
+        missing = song.get("missing", [])
+        if not isinstance(missing, list) or any(
+                m not in DIFFICULTY_COLORS for m in missing):
+            raise ValueError("event missing must be a list of difficulties")
+        improved = song.get("improved", [])
+        if not isinstance(improved, list) or any(
+                m not in DIFFICULTY_COLORS for m in improved):
+            raise ValueError("event improved must be a list of difficulties")
+        normalized.append({
+            "title": _board_text(song.get("title"), "event title")
+                     or "曲名不明",
+            "deadline": _board_text(song.get("deadline"), "event deadline", 80),
+            "remaining": _board_text(song.get("remaining"), "event remaining", 40),
+            "rank": rank,
+            "points": float(_board_number(song.get("points"), "event points")),
+            "ap_count": int(_board_number(
+                song.get("ap_count", 0), "event ap_count")),
+            "fc_count": int(_board_number(
+                song.get("fc_count", 0), "event fc_count")),
+            "max_points": float(_board_number(
+                song.get("max_points", 0), "event max_points")),
+            "segments": _validate_segments(song.get("segments")),
+            "missing": missing,
+            "improved": improved,
+            "provisional": bool(song.get("provisional")),
+        })
+    name = _board_text(raw.get("name"), "event name", 60) \
+        or EVENT_NAME_DEFAULT
+    return {"name": name, "songs": normalized}
+
+
+def _event_band_height(song):
+    return 152
+
+
+def _draw_event_band(img, song, y):
+    """順位帯1曲分。y から _event_band_height 分を描く。"""
+    draw = ImageDraw.Draw(img)
+    x = LEFT
+    width = RIGHT - LEFT
+    rank_text = f"現在{song['rank']}位" if song["rank"] is not None else "集計中"
+    detail = (f"{song['points']:.2f}点  "
+              f"AP×{song['ap_count']} FC×{song['fc_count']}")
+    if song["provisional"]:
+        detail += "（暫定）"
+    font, stroke = _font(27, True)
+    detail_w = _text_width(draw, detail, font, stroke)
+    heading = f"「{song['title']}」 {rank_text}"
+    if song["improved"]:
+        heading += "　自己ベスト更新！"
+    _draw_text(draw, (x, y), heading, 29, TEXT, bold=True,
+               max_width=width - detail_w - 24)
+    _draw_text(draw, (x + width, y + 2), detail, 27,
+               GOLD if song["rank"] == 1 else MUTED, bold=True, anchor="ra")
+    _draw_stacked_bar(img, x, y + 46, width, 34,
+                      song["segments"], song["max_points"])
+    draw = ImageDraw.Draw(img)
+    if song["missing"]:
+        note = "未投稿: " + ", ".join(song["missing"])
+    elif song["segments"] and all(
+            seg["status"] == "ap" for seg in song["segments"]):
+        note = "全難易度AP達成！"
+    else:
+        note = "全難易度投稿済み"
+    meta = []
+    if song["deadline"]:
+        meta.append(f"期限 {song['deadline']}")
+    if song["remaining"]:
+        meta.append(song["remaining"])
+    _draw_text(draw, (x, y + 92), note, 23, MUTED, max_width=width // 2)
+    if meta:
+        _draw_text(draw, (x + width, y + 92), "　".join(meta), 23, PHRASE,
+                   anchor="ra", max_width=width // 2)
+
+
+def _apply_event_decoration(img, event):
+    """通常カード画像へイベント仕様の装飾を足して返す。"""
+    strip_h = 72
+    bands_h = sum(_event_band_height(song) + 16 for song in event["songs"])
+    height = strip_h + img.height + bands_h + 16
+    out = Image.new("RGB", (WIDTH, height), BG)
+    draw = ImageDraw.Draw(out)
+    draw.rounded_rectangle([24, 24, WIDTH - 24, height - 24], 24, fill=CARD)
+    out.paste(img, (0, strip_h))
+    draw = ImageDraw.Draw(out)
+    # 上部ストリップ: 左にイベント名、右上に開催中バッジ
+    _draw_text(draw, (LEFT, 38), event["name"], 32, TEXT, bold=True,
+               max_width=RIGHT - LEFT - 180)
+    badge_w = _board_badge(draw, RIGHT, 34, "active")
+    del badge_w
+    draw.line([(LEFT, strip_h + 8), (RIGHT, strip_h + 8)],
+              fill=TRACK, width=2)
+    y = strip_h + img.height + 8
+    for song in event["songs"]:
+        draw.line([(LEFT, y), (RIGHT, y)], fill=TRACK, width=2)
+        _draw_event_band(out, song, y + 16)
+        y += _event_band_height(song) + 16
+    draw = ImageDraw.Draw(out)
+    draw.rounded_rectangle(
+        [12, 12, WIDTH - 12, height - 12], 28,
+        outline=BOARD_ACCENT, width=4)
+    return out
+
 
 def render_card(payload):
     """payload を検証して PNG バイト列を返す。不正なら ValueError。"""
@@ -1015,6 +1147,11 @@ def render_card(payload):
     rate_mode = payload.get("rate_mode", "100")
     if rate_mode not in ("100", "101"):
         raise ValueError('rate_mode must be "100" or "101"')
+    # イベント仕様装飾は single / medley のみ。team に付いていても
+    # 対象外として従来通り描く（投稿者の行を特定できないため）。
+    event = None
+    if card_type in ("single", "medley"):
+        event = _validate_event_payload(payload.get("event"))
     if card_type == "single":
         if len(players) != 1:
             raise ValueError("single card needs exactly one player")
@@ -1023,6 +1160,8 @@ def render_card(payload):
         img = _render_team(players, rate_mode)
     else:
         img = _render_medley(players, rate_mode)
+    if event:
+        img = _apply_event_decoration(img, event)
     buf = BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
