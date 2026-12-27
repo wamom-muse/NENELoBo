@@ -518,6 +518,107 @@ class TitleFallbackTest(unittest.TestCase):
         self.assertEqual(
             title_fallback.TITLE_PORTRAIT_OCR_CANVAS_SIZE, 1920)
 
+    def _portrait_band_sequence(self, band_results, analyses):
+        # band_results / analyses は帯ごとの読み取り結果と解析結果。
+        # 解析は断片が取れた帯でだけ順に消費される。
+        shapes = []
+        img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
+        fallback = {
+            "executed": True, "selected": None, "jacket_title": None,
+            "ocr_title": None, "jacket_analysis": None,
+            "title_analysis": None, "label_difficulty": None,
+            "difficulty_label_candidates": [],
+            "trace": {"executed": True, "selected": None},
+        }
+        results_iter = iter(band_results)
+        analyses_iter = iter(analyses)
+
+        class Reader:
+            def readtext(self, ocr_img, **_kwargs):
+                shapes.append(ocr_img.shape)
+                return next(results_iter)
+
+        result = title_fallback.run_portrait_title_fallback(
+            img, fallback,
+            analyze_title=lambda *_args: next(analyses_iter),
+            reader_factory=lambda: Reader())
+        return result, shapes
+
+    @staticmethod
+    def _portrait_fragment():
+        return [([[100, 100], [700, 100], [700, 160], [100, 160]],
+                 "Portrait Song", 0.95)]
+
+    @staticmethod
+    def _portrait_analysis(reason, selected="Portrait Song"):
+        return {
+            "selected": selected,
+            "reason": reason,
+            "candidates": [
+                {"title": "Portrait Song", "method": "levenshtein",
+                 "distance": 2},
+                {"title": "Other Song", "method": "levenshtein",
+                 "distance": 6},
+            ],
+            "candidate_total": 2, "truncated": False,
+        }
+
+    def test_portrait_second_band_reduced_when_first_has_no_fragments(
+            self):
+        result, shapes = self._portrait_band_sequence([[], []], [])
+        self.assertIsNone(result["selected"])
+        self.assertEqual(len(shapes), 2)
+        bands = result["trace"]["portrait"]["bands"]
+        self.assertEqual(bands[1]["variant"], "content_contrast_reduced")
+        self.assertTrue(bands[1]["reduced"])
+        self.assertEqual(
+            bands[1]["input_max_size"],
+            title_fallback.TITLE_PORTRAIT_REDUCED_BAND_MAX_SIZE)
+        self.assertLessEqual(
+            max(shapes[1][:2]),
+            title_fallback.TITLE_PORTRAIT_REDUCED_BAND_MAX_SIZE)
+
+    def test_portrait_reduced_band_evidence_escalates_to_full(self):
+        # 縮小側で弱い証拠が出たら従来解像度で再確認し、
+        # そちらで強い読み取りになれば採用する。
+        result, shapes = self._portrait_band_sequence(
+            [[], self._portrait_fragment(), self._portrait_fragment()],
+            [self._portrait_analysis("levenshtein_threshold"),
+             self._portrait_analysis("levenshtein_close")])
+        self.assertEqual(result["selected"], "Portrait Song")
+        self.assertEqual(len(shapes), 3)
+        bands = result["trace"]["portrait"]["bands"]
+        self.assertEqual(
+            [band["variant"] for band in bands],
+            ["right_band", "content_contrast_reduced",
+             "content_contrast"])
+        self.assertFalse(bands[2]["reduced"])
+        self.assertEqual(
+            bands[2]["input_max_size"],
+            title_fallback.TITLE_PORTRAIT_BAND_MAX_SIZE)
+        self.assertGreater(max(shapes[2][:2]), max(shapes[1][:2]))
+
+    def test_portrait_reduced_band_strong_ocr_is_accepted(self):
+        result, shapes = self._portrait_band_sequence(
+            [[], self._portrait_fragment()],
+            [self._portrait_analysis("levenshtein_close")])
+        self.assertEqual(result["selected"], "Portrait Song")
+        self.assertEqual(len(shapes), 2)
+
+    def test_portrait_second_band_full_when_first_has_fragments(self):
+        result, shapes = self._portrait_band_sequence(
+            [self._portrait_fragment(), self._portrait_fragment()],
+            [self._portrait_analysis("levenshtein_threshold"),
+             self._portrait_analysis("levenshtein_threshold")])
+        self.assertIsNone(result["selected"])
+        self.assertEqual(len(shapes), 2)
+        bands = result["trace"]["portrait"]["bands"]
+        self.assertEqual(bands[1]["variant"], "content_contrast")
+        self.assertFalse(bands[1]["reduced"])
+        self.assertGreater(
+            max(shapes[1][:2]),
+            title_fallback.TITLE_PORTRAIT_REDUCED_BAND_MAX_SIZE)
+
     def _portrait_ocr_only(self, reason, *, jacket_analysis=None):
         img = np.full((3000, 2250, 3), (80, 80, 80), dtype=np.uint8)
         fallback = {
