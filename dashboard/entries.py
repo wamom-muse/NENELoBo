@@ -251,7 +251,7 @@ def _discord_records(prediction):
     """現在の discord 情報と discord_history（再投稿前の記録）を返す。
 
     同じ画像の再投稿では discord が最新へ上書きされ、旧記録は
-    discord_history へ退避される。新曲ランキングのように
+    discord_history へ退避される。新曲チャレンジのように
     「期間内の最初の投稿」で判定したい側のために両方を渡す。
     """
     records = []
