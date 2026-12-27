@@ -215,5 +215,69 @@ class DetectPositionsTest(unittest.TestCase):
             [("band", 0), ("band", 1), ("band", 2), ("full", 0)])
 
 
+class ExtractAllLabelPositionsTest(unittest.TestCase):
+    """黒塗りループの打ち切り（同一画像の再検出省略）を確認する。"""
+
+    def setUp(self):
+        self.image = np.zeros((1080, 1920), dtype=np.uint8)
+        self.original = result_calc.extract_perfect_miss_positions
+        self.calls = 0
+
+    def tearDown(self):
+        result_calc.extract_perfect_miss_positions = self.original
+
+    def _stub_extract(self, results):
+        queue = list(results)
+
+        def fake_extract(image):
+            self.calls += 1
+            return queue.pop(0)
+
+        result_calc.extract_perfect_miss_positions = fake_extract
+
+    def test_both_empty_stops_after_first_call(self):
+        # 両方空なら黒塗り対象が無く画像不変。再検出は同一結果のため
+        # 1回で打ち切る（従来は最大5回、前処理再試行込みで繰り返した）。
+        self._stub_extract([([], [])])
+        perfects, misses = result_calc.extract_all_label_positions(
+            self.image)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(perfects, [])
+        self.assertEqual(misses, [])
+
+    def test_partial_then_empty_keeps_found_and_stops(self):
+        self._stub_extract([
+            ([(118, 582, 100, 30)], []),
+            ([], []),
+        ])
+        perfects, misses = result_calc.extract_all_label_positions(
+            self.image)
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(perfects, [(118, 582, 100, 30)])
+        self.assertEqual(misses, [])
+
+    def test_partial_then_both_collects_all(self):
+        self._stub_extract([
+            ([(118, 582, 100, 30)], []),
+            ([(400, 582, 100, 30)], [(118, 786, 100, 30)]),
+        ])
+        perfects, misses = result_calc.extract_all_label_positions(
+            self.image)
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(
+            perfects, [(118, 582, 100, 30), (400, 582, 100, 30)])
+        self.assertEqual(misses, [(118, 786, 100, 30)])
+
+    def test_both_found_first_call_stops(self):
+        self._stub_extract([
+            ([(118, 582, 100, 30)], [(118, 786, 100, 30)]),
+        ])
+        perfects, misses = result_calc.extract_all_label_positions(
+            self.image)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(perfects, [(118, 582, 100, 30)])
+        self.assertEqual(misses, [(118, 786, 100, 30)])
+
+
 if __name__ == "__main__":
     unittest.main()
