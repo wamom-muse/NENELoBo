@@ -2425,6 +2425,8 @@ def _counts_tesseract_scope(views):
     confidence_buckets = {}
     sum_match_by_bucket = {}
     low_confidence_sum_match = 0
+    retry_attempted = 0
+    retry_adopted = 0
     records_with = 0
     for view in views:
         performance = view["trace"].get("performance")
@@ -2439,6 +2441,13 @@ def _counts_tesseract_scope(views):
                     and entry.get("reason") in reasons:
                 reasons[entry["reason"]] += 1
                 counted = True
+                attempts = entry.get("attempts")
+                if isinstance(attempts, int) \
+                        and not isinstance(attempts, bool) \
+                        and attempts > 1:
+                    retry_attempted += 1
+                    if entry.get("retry_adopted") is True:
+                        retry_adopted += 1
                 if entry["reason"] == "adopted":
                     adopt_path = entry.get("adopt_path")
                     adopt_paths[
@@ -2486,6 +2495,8 @@ def _counts_tesseract_scope(views):
             sum_match_by_bucket.items(),
             key=lambda item: _bucket_key(item[0]))),
         "low_confidence_sum_match": low_confidence_sum_match,
+        "retry_attempted": retry_attempted,
+        "retry_adopted": retry_adopted,
     }
 
 
@@ -3212,7 +3223,9 @@ def render_text(result):
                 f"invalid_values:{reasons['invalid_values']},"
                 f"low_confidence:{reasons['low_confidence']},"
                 f"sum_mismatch:{reasons['sum_mismatch']},"
-                f"error:{reasons['error']}")
+                f"error:{reasons['error']} "
+                f"retry_attempted={counts_tess.get('retry_attempted', 0)} "
+                f"retry_adopted={counts_tess.get('retry_adopted', 0)}")
             buckets = counts_tess.get("min_confidence_buckets") or {}
             lines.append(
                 "  min_confidence分布: " + (",".join(
