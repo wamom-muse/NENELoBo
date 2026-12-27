@@ -1,4 +1,4 @@
-// お知らせ連動・新曲ランキング機能の入口。bot.js から
+// お知らせ連動・新曲チャレンジ機能の入口。bot.js から
 // initAnnouncementRanking(client) で呼ぶ。初期化に失敗しても
 // 本体は落とさない（fail-safe）。
 import { resolveAnnouncementRankingConfig } from './config.js';
