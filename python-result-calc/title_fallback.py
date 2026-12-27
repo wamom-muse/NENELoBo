@@ -693,6 +693,28 @@ def is_portrait_image(img):
     return bool(h and w and w < h)
 
 
+def portrait_fallback_timing(
+        *, is_multi, song_title, is_portrait, wide_executed,
+        has_label_regions):
+    """portrait追加フォールバックをいつ走らせるか返す。
+
+    戻り値は "now"（判定数読み取りの前に実行）/ "defer"（blur
+    フォールバックでラベルが見つかった場合だけ実行）/ "skip"。
+
+    ラベル領域が1つも無い画像では、曲名は blur フォールバックの
+    判定数選別（総ノーツ数）でしか使われない。blur でもラベルが
+    見つからなければ結果は空で曲名は使われないため、帯OCRを
+    先に払う必要が無い。v18（dev+validation）では
+    title_portrait_fallback 発火6件・中央値10.28秒・採用0件で、
+    うち結果なし7件中4件でも走っていた（寄与5.87秒/件）。
+    結果なしの実行中央値25.3秒の裾を、採用経路を弱めずに削る
+    ため、ラベル領域ゼロのときだけ blur のラベル検出後へ遅らせる。
+    """
+    if is_multi or song_title or not is_portrait or not wide_executed:
+        return "skip"
+    return "now" if has_label_regions else "defer"
+
+
 def _contrast_stretch(img):
     """numpyだけでグレースケール化＋コントラスト伸張する。"""
     if img.ndim == 3 and img.shape[2] >= 3:
