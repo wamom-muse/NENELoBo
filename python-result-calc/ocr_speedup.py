@@ -23,6 +23,14 @@ COUNTS_TESSERACT_MIN_CONFIDENT_TOKENS = 4
 # 閾値。緩和で新たに採用された件数を数える判断材料。
 COUNTS_TESSERACT_ALL_HIGH_CONFIDENCE = 80.0
 
+# 曲ブロック下半分の難易度ラベル tesseract 先行の confidence 閾値。
+# 判定数のような合計一致の裏取りが無い代わり、英大文字 whitelist で
+# 読んだトークンが難易度ラベル6種のいずれかへ完全一致すること自体を
+# 条件にし、confidence は判定数の高信頼ラインと同じ70以上を要求する。
+# 採用できなければ従来の EasyOCR en へ落ちる。誤ったラベル・位置の
+# 採用は300件リプレイの changed 0件ゲートで検出する。
+SONG_LABEL_TESSERACT_MIN_CONFIDENCE = 70.0
+
 # ラベル再試行で帯を試す前処理パラメータ数。v5計測では帯10種を
 # 空振りして全画面へ落ちる二度手間で再試行が悪化し、帯で成功した
 # 記録は1・2番目だけだったため、帯は最初の3種に限る。
@@ -112,6 +120,51 @@ def evaluate_tesseract_counts(
     return {"values": values, "reason": "adopted",
             "adopt_path": adopt_path,
             "min_confidence": min_conf, "sum_match": sum_match}
+
+
+def select_tesseract_difficulty_labels(
+        tokens, labels,
+        min_confidence=SONG_LABEL_TESSERACT_MIN_CONFIDENCE):
+    """tesseract トークンから採用できる難易度ラベルだけを選ぶ。
+
+    tokens は text / confidence / left / top / width / height を持つ
+    dict の列（image_to_data の並びを呼び出し側で束ねたもの）。
+    大文字化後に labels へ完全一致し、confidence が閾値以上で、
+    位置・サイズが正しく取れたトークンだけを採用する。confidence は
+    EasyOCR と同じ 0-1 へ正規化して返す。戻り値は入力順の
+    {"difficulty", "confidence", "left", "top", "width", "height"}
+    リストで、複数採用時の選択（confidence 最大）は呼び出し側の
+    既存ロジックに任せる。1つも無ければ空リスト。
+    """
+    label_set = {str(label).upper() for label in labels}
+    adopted = []
+    for token in tokens or []:
+        if not isinstance(token, dict):
+            continue
+        text_up = str(token.get("text") or "").strip().upper()
+        if text_up not in label_set:
+            continue
+        confidence = _parse_confidence(token.get("confidence"))
+        if confidence is None or confidence < min_confidence:
+            continue
+        try:
+            left = int(token["left"])
+            top = int(token["top"])
+            width = int(token["width"])
+            height = int(token["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        adopted.append({
+            "difficulty": text_up,
+            "confidence": min(confidence, 100.0) / 100.0,
+            "left": left,
+            "top": top,
+            "width": width,
+            "height": height,
+        })
+    return adopted
 
 
 def select_fuzzy_label_pair(
