@@ -1134,7 +1134,7 @@ def create_app(config=None):
 
     @app.route("/internal/ranking-entries", methods=["POST"])
     def internal_ranking_entries():
-        """新曲ランキング集計用。設定チャンネル・期間・対象曲の
+        """新曲チャレンジ集計用。設定チャンネル・期間・対象曲の
         統一エントリ（修正・ラベル反映済み）を返す。
 
         走査はファイル名/snowflake 時刻の window で期間近辺に絞り、
