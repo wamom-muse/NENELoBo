@@ -248,7 +248,7 @@ test('新曲お知らせでランキングが開始し、再処理しても増�
   assert.equal(Object.keys(store.state.rankings).length, 1);
   // ボード投稿自体が開始通知を兼ねる（1曲1ボード）
   assert.equal(channels['ranking-ch'].sent.length, 1);
-  assert.match(channels['ranking-ch'].sent[0].content, /新曲ランキング「新曲テスト」/);
+  assert.match(channels['ranking-ch'].sent[0].content, /新曲チャレンジ「新曲テスト」/);
   assert.match(channels['ranking-ch'].sent[0].content, /投稿しよう/);
   const rankingId = Object.keys(store.state.rankings)[0];
   assert.ok(store.state.boards[rankingId].messageId);
@@ -436,8 +436,8 @@ test('複数曲は曲ごとに独立したボード投稿を持つ', async (t) =
   await ctx.service.tick();
   const sent = ctx.channels['ranking-ch'].sent;
   assert.equal(sent.length, 2); // 曲Aボード + 曲Bボード（開始通知は兼ねる）
-  assert.match(sent[0].content, /新曲ランキング「曲A」/);
-  assert.match(sent[1].content, /新曲ランキング「曲B」/);
+  assert.match(sent[0].content, /新曲チャレンジ「曲A」/);
+  assert.match(sent[1].content, /新曲チャレンジ「曲B」/);
   assert.equal(ctx.boardPayloads.length, 2);
   assert.ok(ctx.boardPayloads.every((payload) => payload.songs.length === 1));
   assert.equal(ctx.boardPayloads[0].songs[0].jacket, 'jacket_a');
@@ -477,7 +477,7 @@ test('旧集約ボードは最初の曲のボードとして引き継がれる',
   await ctx.service.tick();
   // 旧ボードが曲A用に編集され、新規は曲B分だけ
   assert.equal(channel.sent.length, 2);
-  assert.match(legacy.content, /新曲ランキング「曲A」/);
+  assert.match(legacy.content, /新曲チャレンジ「曲A」/);
   assert.equal(ctx.store.state.boards['g1:ranking-ch'], undefined);
   assert.equal(Object.keys(ctx.store.state.boards).length, 2);
 });
@@ -507,8 +507,8 @@ test('リマインドは集約され、終了時は各ボードが最終結果�
   // 最終結果は新規投稿ではなく各ボードの編集
   assert.equal(sent.length, sentBeforeFinal);
   assert.ok(rankings.every((r) => r.phase === 'final'));
-  assert.match(sent[0].content, /新曲ランキング終了「曲A」/);
-  assert.match(sent[1].content, /新曲ランキング終了「曲B」/);
+  assert.match(sent[0].content, /新曲チャレンジ終了「曲A」/);
+  assert.match(sent[1].content, /新曲チャレンジ終了「曲B」/);
   const finalPayloads = ctx.boardPayloads.filter(
     (payload) => payload.songs[0].phase === 'final');
   assert.equal(finalPayloads.length, 2);
@@ -925,4 +925,74 @@ test('放送局イベントURLがDMに含まれ、通知投稿にもメンショ
     .filter((m) => m.components.length > 0);
   assert.equal(withButton.length, 1);
   assert.match(withButton[0].content, /Discordイベントを作成しました/);
+});
+
+test('イベント仕様カード装飾は対象リザルトだけに付く', async (t) => {
+  const channels = { 'ranking-ch': fakeChannel('ranking-ch') };
+  let entriesResult = [];
+  const { service, store } = makeService(t, {
+    env: ENV,
+    channels,
+    deps: { fetchRankingEntriesFn: async () => entriesResult },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.channelId = 'ranking-ch';
+    s.ranking.enabled = true;
+  });
+  const now = Date.now();
+  const difficulties = {};
+  for (const d of ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'MASTER', 'APPEND']) {
+    difficulties[d] = { level: 30, totalNotes: 100 };
+  }
+  store.state.rankings.r1 = {
+    id: 'r1', guildId: 'g1', channelId: 'ranking-ch',
+    songTitle: '新曲テスト', jacket: null, difficulties,
+    startMs: now - 1000, endMs: now + 7 * 24 * 60 * 60 * 1000,
+    phase: 'active', exclusions: { keys: [], messageIds: [] },
+  };
+  const player = {
+    song_title: '新曲テスト', song_difficulty: 'MASTER',
+    perfect: 100, great: 0, good: 0, bad: 0, miss: 0,
+  };
+  const base = {
+    guildId: 'g1', channelId: 'ranking-ch', userId: 'user-1',
+    postedMs: now, kind: 'single', players: [player],
+  };
+  const decoration = await service.eventDecorationForResult(base);
+  assert.equal(decoration.name, '新曲チャレンジ');
+  assert.equal(decoration.songs.length, 1);
+  assert.equal(decoration.songs[0].rank, 1);
+  assert.equal(decoration.songs[0].points, 103);
+  assert.deepEqual(decoration.songs[0].improved, ['MASTER']);
+  assert.equal(decoration.songs[0].provisional, false);
+
+  // 対象外: チーム / 別チャンネル / DM（guildなし）/ 別曲 / 判定数不一致
+  assert.equal(await service.eventDecorationForResult(
+    { ...base, kind: 'team' }), null);
+  assert.equal(await service.eventDecorationForResult(
+    { ...base, channelId: 'other-ch' }), null);
+  assert.equal(await service.eventDecorationForResult(
+    { ...base, guildId: null }), null);
+  assert.equal(await service.eventDecorationForResult(
+    { ...base, players: [{ ...player, song_title: '別の曲' }] }), null);
+  assert.equal(await service.eventDecorationForResult(
+    { ...base, players: [{ ...player, perfect: 99 }] }), null);
+
+  // メドレーで対象曲が複数なら曲ごとに帯が並ぶ
+  store.state.rankings.r2 = {
+    ...store.state.rankings.r1, id: 'r2', songTitle: 'もう一曲',
+  };
+  const medley = await service.eventDecorationForResult({
+    ...base,
+    kind: 'medley',
+    players: [player, { ...player, song_title: 'もう一曲' }],
+  });
+  assert.equal(medley.songs.length, 2);
+
+  // dashboard集計が取れない場合は暫定表示になる
+  entriesResult = null;
+  const provisional = await service.eventDecorationForResult(base);
+  assert.equal(provisional.songs[0].provisional, true);
+  assert.equal(provisional.songs[0].rank, 1);
 });
