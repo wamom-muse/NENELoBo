@@ -32,6 +32,7 @@ from count_correction import (
     pair_label_positions,
 )
 from difficulty_resolve import (
+    DIFFICULTY_LABELS,
     custom_chart_suspected,
     load_total_notes_map,
     resolve_difficulties,
@@ -86,6 +87,7 @@ from ocr_speedup import (
     LABEL_RETRY_BAND_PARAM_LIMIT,
     offset_positions,
     select_fuzzy_label_pair,
+    select_tesseract_difficulty_labels,
     should_skip_unsharp,
 )
 from versus_check import classify_versus_tokens, scaled_strip_size
@@ -798,6 +800,40 @@ def try_tesseract_counts(right_half, totals):
         sum_match=result.get("sum_match"),
         adopt_path=result.get("adopt_path"))
     return result["values"]
+
+
+def try_tesseract_song_block_labels(block):
+    """曲ブロック下半分の難易度ラベルを tesseract で先行読みする。
+
+    簡易前処理＋英大文字 whitelist で読み、難易度ラベルへ完全一致し
+    confidence が閾値以上のトークンだけを返す
+    （select_tesseract_difficulty_labels）。1つも採用できない場合や
+    例外時は空リストを返し、呼び出し側は従来の EasyOCR en へ落ちる。
+    """
+    try:
+        preprocessed = preprocess_image_for_ocr_simple(block)
+        with timing_ocr_call(
+                "tesseract", "song_block_label",
+                shape=preprocessed.shape):
+            details = pytesseract.image_to_data(
+                preprocessed,
+                config=(
+                    "--psm 6 "
+                    "-c tessedit_char_whitelist="
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+                output_type=pytesseract.Output.DICT)
+        tokens = [
+            {"text": text, "confidence": conf, "left": left,
+             "top": top, "width": width, "height": height}
+            for text, conf, left, top, width, height in zip(
+                details["text"], details["conf"], details["left"],
+                details["top"], details["width"], details["height"])
+        ]
+        return select_tesseract_difficulty_labels(
+            tokens, DIFFICULTY_LABELS)
+    except Exception as e:
+        logging.warning(f"[song label tesseract] 先行読みで例外: {e}")
+        return []
 
 
 def extract_score_with_easyocr(image):
@@ -1828,34 +1864,56 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
     labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
     reader = get_easyocr_reader()
 
+    def _read_song_block_labels():
+        # tesseract 先行で難易度ラベルが採用できれば EasyOCR en を
+        # 省略する。採用できなければ従来通り EasyOCR en で読む。
+        # 戻り値は (ラベル, x_left, confidence 0-1, 下半分座標の box)。
+        tess_labels = try_tesseract_song_block_labels(
+            song_5top_under_block)
+        if tess_labels:
+            return [
+                (item["difficulty"], item["left"], item["confidence"],
+                 (item["left"], item["top"],
+                  item["left"] + item["width"],
+                  item["top"] + item["height"]))
+                for item in tess_labels
+            ]
+        with timing_ocr_call(
+                "en", "song_block_label",
+                shape=song_5top_under_block.shape):
+            results = reader.readtext(song_5top_under_block)
+        entries = []
+        for bbox, text, conf in results:
+            text_up = text.upper()
+            if text_up in labels:
+                # bbox = [ [x1,y1], [x2,y2], [x3,y3], [x4,y4] ]
+                xs = [p[0] for p in bbox]
+                ys = [p[1] for p in bbox]
+                entries.append((
+                    text_up, min(xs), conf,
+                    (min(xs), min(ys), max(xs), max(ys))))
+        return entries
+
     if collector is not None:
         with collector.stage("song_block_label_ocr"):
-            with timing_ocr_call(
-                    "en", "song_block_label",
-                    shape=song_5top_under_block.shape):
-                results = reader.readtext(song_5top_under_block)
+            label_entries = _read_song_block_labels()
     else:
-        results = reader.readtext(song_5top_under_block)
+        label_entries = _read_song_block_labels()
 
     found = []
     difficulty_label_candidates = []
-    for bbox, text, conf in results:
-        text_up = text.upper()
-        if text_up in labels:
-            # bbox = [ [x1,y1], [x2,y2], [x3,y3], [x4,y4] ]
-            x_left = min(p[0] for p in bbox)
-            found.append((text_up, x_left, conf))
-            if collector is not None:
-                xs = [p[0] for p in bbox]
-                ys = [p[1] + song_4h_top_block // 2 for p in bbox]
-                difficulty_label_candidates.append({
-                    "difficulty": text_up,
-                    "confidence": conf,
-                    "source": "song_block_lower_half",
-                    "box": normalized_box(
-                        (min(xs), min(ys), max(xs), max(ys)),
-                        original_w, original_h),
-                })
+    for text_up, x_left, conf, (x0, y0, x1, y1) in label_entries:
+        found.append((text_up, x_left, conf))
+        if collector is not None:
+            difficulty_label_candidates.append({
+                "difficulty": text_up,
+                "confidence": conf,
+                "source": "song_block_lower_half",
+                "box": normalized_box(
+                    (x0, y0 + song_4h_top_block // 2,
+                     x1, y1 + song_4h_top_block // 2),
+                    original_w, original_h),
+            })
 
     # 最も確度の高いラベルを取る
     if found:
