@@ -668,6 +668,20 @@ def record_counts_tesseract(reason, *, min_confidence=None,
             adopt_path=adopt_path)
 
 
+def record_counts_lenient_early_stop(
+        *, recipes_run, recipes_total, purpose=None):
+    """lenient 候補読み取りの早期打ち切りを trace 有効時だけ記録する。
+
+    記録するのは実行レシピ数・全レシピ数・用途だけ。OCR本文・数値・
+    曲名・名前は含めない。
+    """
+    collector = active_timing_collector()
+    if collector is not None:
+        collector.counts_lenient_early_stop(
+            recipes_run=recipes_run, recipes_total=recipes_total,
+            purpose=purpose)
+
+
 def record_blur_label_search(*, searches, early_exit):
     """blurラベル探索の回数と早期終了を trace 有効時だけ記録する。"""
     collector = active_timing_collector()
@@ -765,6 +779,7 @@ class TraceCollector:
         self._flags = {}
         self._label_retry_attempts = []
         self._counts_tesseract = []
+        self._counts_lenient_early_stops = []
         self._blur_label_search = None
         self._versus_check = None
         self._request_timing = {}
@@ -890,6 +905,24 @@ class TraceCollector:
                     else None),
                 "sum_match": (
                     sum_match if isinstance(sum_match, bool) else None),
+            })
+        except Exception:
+            pass
+
+    def counts_lenient_early_stop(
+            self, *, recipes_run, recipes_total, purpose=None):
+        """lenient 早期打ち切りのレシピ数と用途だけを蓄積する。"""
+        try:
+            self._counts_lenient_early_stops.append({
+                "recipes_run": int(recipes_run),
+                "recipes_total": int(recipes_total),
+                "purpose": (
+                    purpose if purpose in (
+                        "counts_lenient_candidate",
+                        "counts_lenient_selection",
+                        "counts_lenient_fallback",
+                        "counts_blur_fallback",
+                    ) else None),
             })
         except Exception:
             pass
@@ -1155,6 +1188,9 @@ class TraceCollector:
                 dict(attempt) for attempt in self._label_retry_attempts],
             "counts_tesseract": [
                 dict(entry) for entry in self._counts_tesseract],
+            "counts_lenient_early_stops": [
+                dict(entry)
+                for entry in self._counts_lenient_early_stops],
             "blur_label_search": (
                 dict(self._blur_label_search)
                 if self._blur_label_search is not None else None),
