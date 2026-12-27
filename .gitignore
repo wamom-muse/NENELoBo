@@ -21,3 +21,5 @@ bot/level/data/
 # 一時チャンネル（temp-channels）のローカル実行時データ（本番はデータボリューム内）
 bot/temp-channels/data/
 
+# お知らせ連動・ランキングのローカル実行時データ（本番はデータボリューム内）
+bot/announcement-ranking/data/
