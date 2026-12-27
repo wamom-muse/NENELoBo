@@ -46,7 +46,16 @@ function fakeClient(channels) {
   return {
     handlers,
     guilds: {
-      cache: new Map([['g1', { id: 'g1' }]]),
+      cache: new Map([['g1', {
+        id: 'g1',
+        members: {
+          cache: new Map([
+            ['user-1', { displayName: 'わも', user: { username: 'wamom' } }],
+            ['user-2', { displayName: 'ゲスト', user: { username: 'guest' } }],
+          ]),
+          async fetch() { return null; },
+        },
+      }]]),
       async fetch(id) {
         return {
           id,
@@ -89,6 +98,7 @@ function makeService(t, { env, channels, deps = {} }) {
     assetsDir: dir,
     token: 'token',
     clientId: 'client',
+    ocrApiUrl: 'http://python-result-calc:53744/ocr',
     guildIds: [],
     env,
   };
@@ -97,6 +107,7 @@ function makeService(t, { env, channels, deps = {} }) {
     store,
     logger: { error() {}, warn() {} },
     registerGuildCommandsFn: async () => {},
+    fetchBoardImageFn: async () => ({ name: 'ranking-board.png' }),
     ...deps,
   });
   return { service, store, client };
@@ -213,15 +224,18 @@ test('新曲お知らせでランキングが開始し、再処理しても増�
   assert.equal(await service.handleAnnouncement(announcement), true);
   await service.tick();
   assert.equal(Object.keys(store.state.rankings).length, 1);
-  assert.equal(channels['ranking-ch'].sent.length, 1);
-  assert.match(channels['ranking-ch'].sent[0].content, /新曲ランキング開催/);
-  assert.match(channels['ranking-ch'].sent[0].content, /投稿しよう/);
+  // ボード投稿1つ＋短い開始通知1つ
+  assert.equal(channels['ranking-ch'].sent.length, 2);
+  assert.match(channels['ranking-ch'].sent[0].content, /ランキングボード/);
+  assert.match(channels['ranking-ch'].sent[1].content, /新曲「新曲テスト」追加/);
+  assert.match(channels['ranking-ch'].sent[1].content, /投稿しよう/);
+  assert.ok(store.state.boards['g1:ranking-ch'].messageId);
 
   // 同じお知らせを再処理してもランキングも投稿も増えない
   assert.equal(await service.handleAnnouncement(announcement), true);
   await service.tick();
   assert.equal(Object.keys(store.state.rankings).length, 1);
-  assert.equal(channels['ranking-ch'].sent.length, 1);
+  assert.equal(channels['ranking-ch'].sent.length, 2);
 });
 
 test('マスター未更新の新曲は保留され、解決後に開始する', async (t) => {
@@ -312,4 +326,179 @@ test('設定パネルは管理者のみ、トグルで保存される', async (t
   });
   await service.handleInteraction(rankingToggle);
   assert.equal(store.guildSettings('g1').ranking.enabled, false);
+});
+
+function rankingEntry(songTitle, userId, postedMs) {
+  return {
+    key: `img:${songTitle}-${userId}.png`,
+    kind: 'solo',
+    song_title: songTitle,
+    image_name: `${songTitle}-${userId}.png`,
+    players: [{
+      difficulty: 'MASTER',
+      perfect: 100, great: 0, good: 0, bad: 0, miss: 0,
+    }],
+    records: [{
+      author_id: userId,
+      guild_id: 'g1',
+      channel_id: 'ranking-ch',
+      posted_at: new Date(postedMs).toISOString(),
+      original_message_id: `m-${songTitle}-${userId}`,
+      message_id: `r-${songTitle}-${userId}`,
+    }],
+  };
+}
+
+async function setupTwoSongs(t, deps = {}) {
+  const channels = {
+    'announce-ch': fakeChannel('announce-ch'),
+    'ranking-ch': fakeChannel('ranking-ch'),
+  };
+  // 2026-12-29 15:00 JST 公開。期限は 2027-01-04 23:59 JST
+  const publishedAt = Date.UTC(2026, 11, 29, 6, 0, 0);
+  let now = publishedAt + 60 * 1000;
+  const index = buildSongIndex(
+    [
+      { id: 201, title: '曲A', publishedAt, assetbundleName: 'jacket_a' },
+      { id: 202, title: '曲B', publishedAt, assetbundleName: 'jacket_b' },
+    ],
+    [
+      { musicId: 201, musicDifficulty: 'master', playLevel: 31, totalNoteCount: 100 },
+      { musicId: 202, musicDifficulty: 'master', playLevel: 31, totalNoteCount: 100 },
+    ],
+  );
+  const entriesBySong = { 曲A: [], 曲B: [] };
+  const boardPayloads = [];
+  const { service, store } = makeService(t, {
+    env: ENV,
+    channels,
+    deps: {
+      nowFn: () => now,
+      loadSongIndexFn: async () => index,
+      fetchRankingEntriesFn: async ({ songTitle }) => entriesBySong[songTitle] ?? [],
+      fetchBoardImageFn: async (payload) => {
+        boardPayloads.push(payload);
+        return { name: 'ranking-board.png' };
+      },
+      ...deps,
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.channelId = 'ranking-ch';
+    s.ranking.enabled = true;
+  });
+  for (const [id, title] of [['song-a', '曲A'], ['song-b', '曲B']]) {
+    await service.handleAnnouncement({
+      id,
+      title: `楽曲「${title}」追加！`,
+      startAt: publishedAt,
+      browseType: 'internal',
+      path: '',
+    });
+  }
+  return {
+    service,
+    store,
+    channels,
+    entriesBySong,
+    boardPayloads,
+    publishedAt,
+    setNow(value) { now = value; },
+    getNow() { return now; },
+  };
+}
+
+test('複数曲でもボードは1投稿で、開始通知も集約される', async (t) => {
+  const ctx = await setupTwoSongs(t);
+  await ctx.service.tick();
+  const sent = ctx.channels['ranking-ch'].sent;
+  assert.equal(sent.length, 2); // ボード + 集約開始通知
+  assert.match(sent[0].content, /開催中2曲/);
+  assert.match(sent[1].content, /新曲「曲A」追加/);
+  assert.match(sent[1].content, /新曲「曲B」追加/);
+  assert.equal(ctx.boardPayloads.length, 1);
+  assert.equal(ctx.boardPayloads[0].songs.length, 2);
+  assert.equal(ctx.boardPayloads[0].songs[0].jacket, 'jacket_a');
+
+  // 差分が無ければボードを編集しない
+  await ctx.service.tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].edits.length, 0);
+  assert.equal(ctx.boardPayloads.length, 1);
+
+  // エントリーが増えたら同じボード投稿を編集する
+  ctx.entriesBySong['曲A'].push(
+    rankingEntry('曲A', 'user-1', ctx.publishedAt + 120 * 1000));
+  ctx.setNow(ctx.getNow() + 3 * 60 * 1000);
+  await ctx.service.tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].edits.length, 1);
+  assert.equal(ctx.boardPayloads.length, 2);
+  assert.equal(ctx.boardPayloads[1].songs[0].rows[0].name, 'わも');
+});
+
+test('リマインドは同期限で集約され、最終結果は曲ごとに出てボードが空になる', async (t) => {
+  const ctx = await setupTwoSongs(t);
+  await ctx.service.tick();
+  const sent = ctx.channels['ranking-ch'].sent;
+  const rankings = Object.values(ctx.store.state.rankings);
+  const endMs = rankings[0].endMs;
+
+  ctx.setNow(endMs - 12 * 60 * 60 * 1000);
+  await ctx.service.tick();
+  const reminders = sent.filter((m) => /残り1日/.test(m.content));
+  assert.equal(reminders.length, 1);
+  assert.match(reminders[0].content, /「曲A」/);
+  assert.match(reminders[0].content, /「曲B」/);
+
+  ctx.setNow(endMs + 60 * 1000);
+  await ctx.service.tick();
+  const finals = sent.filter((m) => /ランキング終了/.test(m.content));
+  assert.equal(finals.length, 2);
+  assert.ok(rankings.every((r) => r.phase === 'final'));
+  // ボードは削除されず「開催中なし」へ更新される
+  const board = sent[0];
+  assert.match(board.content, /開催中のランキングはないよ/);
+});
+
+test('描画失敗時はテキスト版ボードへフォールバックする', async (t) => {
+  const ctx = await setupTwoSongs(t, {
+    fetchBoardImageFn: async () => null,
+  });
+  ctx.entriesBySong['曲A'].push(
+    rankingEntry('曲A', 'user-1', ctx.publishedAt + 120 * 1000));
+  await ctx.service.tick();
+  const board = ctx.channels['ranking-ch'].sent[0];
+  assert.match(board.content, /1位 <@user-1> 103\.00点/);
+  assert.equal(ctx.store.state.boards['g1:ranking-ch'].hasImage, false);
+});
+
+test('自分の順位ボタンは本人だけに見える返信を返す', async (t) => {
+  const ctx = await setupTwoSongs(t);
+  ctx.entriesBySong['曲A'].push(
+    rankingEntry('曲A', 'user-1', ctx.publishedAt + 120 * 1000));
+  await ctx.service.tick();
+
+  const calls = [];
+  const interaction = {
+    guildId: 'g1',
+    channelId: 'ranking-ch',
+    user: { id: 'user-1' },
+    member: { permissions: { has: () => false } },
+    customId: 'annrank:myrank',
+    isStringSelectMenu: () => false,
+    isChannelSelectMenu: () => false,
+    isRoleSelectMenu: () => false,
+    isButton: () => true,
+    isChatInputCommand: () => false,
+    async deferReply(payload) { calls.push(['defer', payload]); },
+    async editReply(payload) { calls.push(['edit', payload]); },
+    async reply(payload) { calls.push(['reply', payload]); },
+  };
+  await ctx.service.handleInteraction(interaction);
+  assert.equal(calls[0][0], 'defer');
+  assert.ok(calls[0][1].flags.length > 0); // ephemeral
+  assert.match(calls[1][1].content, /「曲A」: 1位 103\.00点/);
+  assert.match(calls[1][1].content, /「曲B」: 未参加/);
 });
