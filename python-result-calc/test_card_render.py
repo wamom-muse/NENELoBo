@@ -176,6 +176,59 @@ class RenderCardTest(unittest.TestCase):
         self.assertEqual(width, 1280)
         self.assertGreater(height, 720)
 
+    def test_ranking_board_empty_single_and_many(self):
+        self.assertEqual(
+            png_size(render_card({"type": "ranking-board", "songs": []})),
+            (1280, 420))
+
+        def song(index, row_count):
+            return {
+                "title": f"サンプル楽曲{index}",
+                "deadline": "1/5 23:59 JST",
+                "participants": 18,
+                "all_ap_count": 2,
+                "max_points": 618,
+                "jacket": None,
+                "rows": [
+                    {
+                        "rank": rank,
+                        "name": f"プレイヤー{rank}",
+                        "points": 618 - rank,
+                        "ap_count": max(0, 6 - rank),
+                        "fc_count": min(6, rank - 1),
+                        "breakdown": "E:AP N:AP H:AP EX:AP M:AP APD:FC",
+                    }
+                    for rank in range(1, row_count + 1)
+                ],
+            }
+
+        self.assertEqual(
+            png_size(render_card(
+                {"type": "ranking-board", "songs": [song(1, 10)]})),
+            (1280, 780))
+        width, height = png_size(render_card({
+            "type": "ranking-board",
+            "songs": [song(i, 3) for i in range(1, 9)],
+            "omitted_songs": 1,
+        }))
+        self.assertEqual(width, 1280)
+        self.assertGreater(height, 1000)
+
+    def test_ranking_board_invalid_payloads(self):
+        bad_payloads = [
+            {"type": "ranking-board", "songs": {}},
+            {"type": "ranking-board", "songs": [{}] * 9},
+            {"type": "ranking-board", "songs": [{"rows": [{}] * 11}]},
+            {"type": "ranking-board",
+             "songs": [{"rows": [{"rank": 0, "points": 1}]}]},
+            {"type": "ranking-board",
+             "songs": [{"rows": [{"rank": 1, "points": -1}]}]},
+            {"type": "ranking-board", "songs": [{"jacket": 123}]},
+        ]
+        for payload in bad_payloads:
+            with self.assertRaises(ValueError, msg=str(payload)):
+                render_card(payload)
+
     def test_invalid_payloads(self):
         bad_payloads = [
             None,
