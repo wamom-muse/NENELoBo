@@ -70,6 +70,7 @@ from trace_logic import (
     normalized_box,
     normalized_xywh,
     record_blur_label_search,
+    record_counts_lenient_early_stop,
     record_counts_tesseract,
     record_label_retry_attempt,
     record_versus_check,
@@ -88,6 +89,7 @@ from ocr_speedup import (
     offset_positions,
     select_fuzzy_label_pair,
     should_skip_unsharp,
+    should_stop_lenient_recipes,
 )
 from versus_check import classify_versus_tokens, scaled_strip_size
 
@@ -854,30 +856,42 @@ def _read_counts_candidate(gray, median_ksize, ocr_purpose="counts_lenient_candi
 
 
 def extract_counts_candidates_detailed(
-        right_half, ocr_purpose="counts_lenient_candidate"):
+        right_half, ocr_purpose="counts_lenient_candidate", totals=None):
     """判定カウント候補をレシピ名付きで返す（トレース用）。
 
     戻り値: [{values, confidence, source, recipe, raw_texts}]
     同じ values は信頼度の高い方を残す（従来の extract_counts_candidates
     と同じ重複除去）。
+
+    totals（総ノーツ数集合）が渡され、候補の合計が一致したら残り
+    レシピを打ち切る。選別は一致候補を最優先で採るため、残りは
+    別の一致候補による confidence 上書きの可能性しか無く、fixed
+    前処理ループが一致で即 break するのと同じ方針に揃える
+    （v10: counts_lenient_fallback 発火17件・中央値3.9秒・採用16件で、
+    7レシピ全実行がその大半を占める）。
     """
     gray = cv2.cvtColor(right_half, cv2.COLOR_BGR2GRAY)
-    recipes = [
-        ("lenient:median5", gray, 5),
-        ("lenient:median3", gray, 3),
-        ("lenient:unsharp_median5",
-         cv2.cvtColor(_unsharp(right_half), cv2.COLOR_BGR2GRAY), 5),
-        ("lenient:wiener_median5", _wiener_deblur(gray), 5),
-    ]
-    # 判定数字は薄いゼロ＋明るい実数字の4桁表示。二値化の閾値を振ると
-    # 薄いゼロが落ちて実数字だけ読める候補（0021->21）と、ゼロまで
-    # 残る候補（0021）の両方が得られる。総ノーツ数一致で選別する前提。
-    for threshold in (150, 190, 220):
-        _, binary = cv2.threshold(
-            gray, threshold, 255, cv2.THRESH_BINARY_INV)
-        recipes.append((f"lenient:binary{threshold}_median3", binary, 3))
+
+    def recipes():
+        # 前処理（unsharp / Wiener FFT 含む）は使う直前まで遅らせる。
+        # 早期打ち切り時に未使用レシピの前処理まで払わないため。
+        yield ("lenient:median5", gray, 5)
+        yield ("lenient:median3", gray, 3)
+        yield ("lenient:unsharp_median5",
+               cv2.cvtColor(_unsharp(right_half), cv2.COLOR_BGR2GRAY), 5)
+        yield ("lenient:wiener_median5", _wiener_deblur(gray), 5)
+        # 判定数字は薄いゼロ＋明るい実数字の4桁表示。二値化の閾値を振ると
+        # 薄いゼロが落ちて実数字だけ読める候補（0021->21）と、ゼロまで
+        # 残る候補（0021）の両方が得られる。総ノーツ数一致で選別する前提。
+        for threshold in (150, 190, 220):
+            _, binary = cv2.threshold(
+                gray, threshold, 255, cv2.THRESH_BINARY_INV)
+            yield (f"lenient:binary{threshold}_median3", binary, 3)
+
+    recipes_total = 7
     candidates = {}
-    for recipe, image, median_ksize in recipes:
+    for recipes_run, (recipe, image, median_ksize) in enumerate(
+            recipes(), start=1):
         try:
             result = _read_counts_candidate(
                 image, median_ksize, ocr_purpose=ocr_purpose)
@@ -897,6 +911,13 @@ def extract_counts_candidates_detailed(
         }
         if key not in candidates or confidence > candidates[key]["confidence"]:
             candidates[key] = candidate
+        if should_stop_lenient_recipes(values, totals):
+            if recipes_run < recipes_total:
+                record_counts_lenient_early_stop(
+                    recipes_run=recipes_run,
+                    recipes_total=recipes_total,
+                    purpose=ocr_purpose)
+            break
     return list(candidates.values())
 
 
@@ -947,13 +968,15 @@ def extract_counts_lenient(right_half, title=None, trace_out=None,
     選別する。読めなければ None を返す。
     """
     try:
+        totals = (
+            set(load_total_notes_map().get(title, {}).values())
+            if title else set())
         detailed = extract_counts_candidates_detailed(
-            right_half, ocr_purpose=ocr_purpose)
+            right_half, ocr_purpose=ocr_purpose, totals=totals)
         candidates = [(c["values"], c["confidence"]) for c in detailed]
         if trace_out is not None:
             trace_out.extend(detailed)
         if title:
-            totals = set(load_total_notes_map().get(title, {}).values())
             chosen = choose_counts(
                 [(values, confidence, "lenient", None)
                  for values, confidence in candidates],
@@ -1298,7 +1321,10 @@ def handle_blur_fallback(img, song_title, trace=None):
     right_half = crop[:, crop.shape[1] // 2 :]
     with timing_stage("counts_blur_fallback"):
         detailed_candidates = extract_counts_candidates_detailed(
-            right_half, ocr_purpose="counts_blur_fallback")
+            right_half, ocr_purpose="counts_blur_fallback",
+            totals=(
+                set(load_total_notes_map().get(song_title, {}).values())
+                if song_title else set()))
         selected = select_counts(
             [(c["values"], c["confidence"])
              for c in detailed_candidates],
@@ -2629,32 +2655,37 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
         counts_corrected = False
         if candidates and totals and sum(candidates[0][0]) not in totals:
             # 合計が総ノーツ数に合わない: 候補読み取り（lenient）も
-            # 集めて、一致候補・残差補正で選別する
-            try:
-                if collector is not None:
-                    collector.flag(
-                        "counts_lenient_selection", executed=True)
-                    _lenient_started = collector.begin_stage(
-                        "counts_lenient_selection")
-                for detailed in extract_counts_candidates_detailed(
-                        right_half,
-                        ocr_purpose="counts_lenient_selection"):
-                    candidates.append((
-                        detailed["values"], detailed["confidence"],
-                        "lenient", None))
-                    trace_candidates.append({
-                        **detailed,
-                        "generation_phase": "lenient_selection",
-                    })
-            except Exception as e:
-                logging.warning(
-                    f"[Player_{player_number}] 候補読み取りで例外: {e}")
-                if collector is not None:
-                    collector.error("counts_lenient_selection", e)
-            finally:
-                if collector is not None:
-                    collector.end_stage(
-                        "counts_lenient_selection", _lenient_started)
+            # 集めて、一致候補・残差補正で選別する。ただし fixed 側に
+            # 既に一致候補があれば選別は一致候補を最優先で採るため、
+            # lenient は別の一致候補による confidence 上書きの可能性
+            # しか無く省略する（fixed ループの一致即 break と同じ方針）。
+            if not any(sum(c[0]) in totals for c in candidates):
+                try:
+                    if collector is not None:
+                        collector.flag(
+                            "counts_lenient_selection", executed=True)
+                        _lenient_started = collector.begin_stage(
+                            "counts_lenient_selection")
+                    for detailed in extract_counts_candidates_detailed(
+                            right_half,
+                            ocr_purpose="counts_lenient_selection",
+                            totals=totals):
+                        candidates.append((
+                            detailed["values"], detailed["confidence"],
+                            "lenient", None))
+                        trace_candidates.append({
+                            **detailed,
+                            "generation_phase": "lenient_selection",
+                        })
+                except Exception as e:
+                    logging.warning(
+                        f"[Player_{player_number}] 候補読み取りで例外: {e}")
+                    if collector is not None:
+                        collector.error("counts_lenient_selection", e)
+                finally:
+                    if collector is not None:
+                        collector.end_stage(
+                            "counts_lenient_selection", _lenient_started)
             chosen = choose_counts(candidates, totals)
             if chosen is not None:
                 chosen_values, chosen_description = chosen

@@ -312,6 +312,27 @@ class TraceCollectorTest(unittest.TestCase):
         self.assertTrue(record["master_data"]["musics.json"]["missing"])
 
 
+class CountsLenientEarlyStopTest(unittest.TestCase):
+    def test_records_recipe_counts_and_purpose_only(self):
+        collector = trace_logic.TraceCollector(
+            image_sha256="c" * 64, width=1800, height=1080,
+            assets_dir="/nonexistent-assets")
+        with trace_logic.timing_collector_context(collector):
+            trace_logic.record_counts_lenient_early_stop(
+                recipes_run=2, recipes_total=7,
+                purpose="counts_lenient_fallback")
+            trace_logic.record_counts_lenient_early_stop(
+                recipes_run=1, recipes_total=7,
+                purpose="unknown_purpose")
+        record = collector.finalize([], screen_type="single")
+        stops = record["performance"]["counts_lenient_early_stops"]
+        self.assertEqual(stops, [
+            {"recipes_run": 2, "recipes_total": 7,
+             "purpose": "counts_lenient_fallback"},
+            {"recipes_run": 1, "recipes_total": 7, "purpose": None},
+        ])
+
+
 class StageTimingTest(unittest.TestCase):
     def make_collector(self):
         return trace_logic.TraceCollector(
