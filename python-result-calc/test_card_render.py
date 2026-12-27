@@ -325,12 +325,14 @@ class RenderCardTest(unittest.TestCase):
         self.assertEqual(plain, (1280, 720))
         self.assertEqual(decorated[0], 1280)
         self.assertGreater(decorated[1], 720)
-        # 明るいパネルは本体だけ。ヘッダーと下部帯は外側背景の上。
+        # 本体パネルが最上部で、明るいパネルは本体だけ。イベント名の行と
+        # 順位帯は外側背景の上で、イベント名の下に区切り線はない。
         plain_img = Image.open(BytesIO(plain_png)).convert("RGB")
         self.assertEqual(plain_img.getpixel((40, 40)), CARD)
         decorated_img = Image.open(BytesIO(decorated_png)).convert("RGB")
-        self.assertEqual(decorated_img.getpixel((32, 32)), BG)
-        self.assertEqual(decorated_img.getpixel((40, 120)), CARD)
+        self.assertEqual(decorated_img.getpixel((40, 40)), CARD)
+        # 本体パネル（24〜696）の下、イベント名の行の余白は外側背景
+        self.assertEqual(decorated_img.getpixel((640, 772)), BG)
         self.assertEqual(
             decorated_img.getpixel((40, decorated[1] - 40)), BG)
 
