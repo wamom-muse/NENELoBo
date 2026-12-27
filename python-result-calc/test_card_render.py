@@ -15,6 +15,7 @@ from PIL import Image
 
 from card_render import (
     DIFFICULTY_COLORS,
+    _segment_label,
     _difficulty_text,
     _first_phrase,
     _ranked,
@@ -180,7 +181,7 @@ class RenderCardTest(unittest.TestCase):
     def test_ranking_board_empty_single_and_my_rank(self):
         self.assertEqual(
             png_size(render_card({"type": "ranking-board", "songs": []})),
-            (1280, 420))
+            (1280, 340))
 
         diffs = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
 
@@ -244,8 +245,8 @@ class RenderCardTest(unittest.TestCase):
         self.assertGreater(height, 600)
         # 全APのバーは各セグメントが難易度カラーで満ちている
         img = Image.open(BytesIO(png)).convert("RGB")
-        # ブロック開始132 + ヘッダ148 + 行内バー位置46 + バー中央17
-        bar_y = 132 + 148 + 46 + 17
+        # ブロック開始104 + ヘッダ132 + 行内バー位置46 + バー中央17
+        bar_y = 104 + 132 + 46 + 17
         slot_w = (1200 - 80) / 6
         for i, diff in enumerate(diffs):
             x = int(80 + slot_w * i + 24)
@@ -274,6 +275,77 @@ class RenderCardTest(unittest.TestCase):
             png_size(render_card({
                 "type": "ranking-board", "mode": "my-rank",
                 "songs": [empty_song]}))[0], 1280)
+
+
+    def test_segment_label_ap_only_and_rate_4decimals(self):
+        self.assertEqual(_segment_label(
+            {"difficulty": "EASY", "status": "ap", "rate": 101.0}), "E AP")
+        # FCでもFC表記は出さず達成率4桁
+        self.assertEqual(_segment_label(
+            {"difficulty": "MASTER", "status": "fc", "rate": 100.0102}),
+            "M 100.0102")
+        self.assertEqual(_segment_label(
+            {"difficulty": "APPEND", "status": "posted", "rate": 98.4}),
+            "APD 98.4000")
+        self.assertEqual(_segment_label(
+            {"difficulty": "HARD", "status": "missing", "rate": None}),
+            "H —")
+
+    def test_event_card_single_medley_and_team_unchanged(self):
+        diffs = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
+        segments = [
+            {"difficulty": d, "points": 103.0, "status": "ap", "rate": 101.0}
+            for d in diffs[:4]
+        ] + [
+            {"difficulty": "MASTER", "points": 101.64, "status": "fc",
+             "rate": 100.64},
+            {"difficulty": "APPEND", "points": 98.42, "status": "posted",
+             "rate": 98.42},
+        ]
+        event = {
+            "name": "新曲チャレンジ",
+            "songs": [{
+                "title": "BOSS", "rank": 3, "points": 612.06,
+                "ap_count": 4, "fc_count": 1, "max_points": 618,
+                "segments": segments, "missing": [],
+                "improved": ["APPEND"], "provisional": False,
+                "deadline": "2027/01/04 23:59 JST", "remaining": "あと3日",
+            }],
+        }
+        plain = png_size(render_card({"type": "single", "players": [SAMPLE]}))
+        decorated = png_size(render_card(
+            {"type": "single", "players": [SAMPLE], "event": event}))
+        self.assertEqual(plain, (1280, 720))
+        self.assertEqual(decorated[0], 1280)
+        self.assertGreater(decorated[1], 720)
+
+        # メドレーで対象曲が複数なら帯が曲数分増える
+        two_songs = {"name": "新曲チャレンジ",
+                     "songs": event["songs"] + event["songs"]}
+        medley = png_size(render_card(
+            {"type": "medley", "players": [SAMPLE, SAMPLE],
+             "event": two_songs}))
+        medley_plain = png_size(render_card(
+            {"type": "medley", "players": [SAMPLE, SAMPLE]}))
+        self.assertGreater(medley[1], medley_plain[1] + 200)
+
+        # チームは対象外で従来通り（eventが付いていても装飾しない）
+        team = png_size(render_card(
+            {"type": "team", "players": [SAMPLE, SAMPLE], "event": event}))
+        team_plain = png_size(render_card(
+            {"type": "team", "players": [SAMPLE, SAMPLE]}))
+        self.assertEqual(team, team_plain)
+
+        # 不正なeventは400相当（ValueError）
+        for bad in ({"songs": []}, {"songs": [{}] * 9},
+                    {"songs": [{"points": -1}]},
+                    {"songs": [{"points": 1, "missing": ["ULTRA"]}]},
+                    {"songs": [{"points": 1, "segments": [
+                        {"difficulty": "EASY", "points": 104,
+                         "status": "ap"}]}]}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                render_card({"type": "single", "players": [SAMPLE],
+                             "event": bad})
 
     def test_ranking_board_invalid_payloads(self):
         bad_payloads = [
