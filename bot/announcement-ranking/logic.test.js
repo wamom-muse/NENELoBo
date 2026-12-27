@@ -162,38 +162,112 @@ test('ランキング表示は2000文字以内で内訳を含む', () => {
 
 import {
   boardDescription,
+  boardDisplayRows,
   buildBoardPayload,
+  buildMyRankPayload,
+  difficultySegments,
   formatBoardFallback,
   formatMyRank,
   formatReminderNotice,
   formatStartNotice,
+  remainingLabel,
 } from './logic.js';
 
-test('ボードpayloadは複数曲で各上位3人、1曲で上位10人へ圧縮する', () => {
+test('ボードpayloadは1〜3位が大きい行、4〜5位が小さい行でセグメント付き', () => {
   const ranking = makeRanking();
   const entries = [];
-  for (let i = 0; i < 12; i += 1) {
-    entries.push(entry(`user-${i}`, 'MASTER', AP, 2000 + i));
+  // user-0: 全AP（618点）、user-1..11: MASTER APのみ（103点、同順位）
+  ALL.forEach((d, i) => entries.push(entry('user-0', d, AP, 2000 + i)));
+  for (let i = 1; i < 12; i += 1) {
+    entries.push(entry(`user-${i}`, 'MASTER', AP, 3000 + i));
   }
   const rows = aggregateRanking(entries, ranking);
   const names = new Map(rows.map((r) => [r.userId, `名前${r.userId}`]));
 
-  const single = buildBoardPayload([{ ranking, rows }], names);
-  assert.equal(single.songs[0].rows.length, 10);
-  assert.equal(single.songs[0].participants, 12);
-  assert.match(single.songs[0].rows[0].name, /名前user-/);
-  assert.match(single.songs[0].rows[0].breakdown, /M:AP/);
+  const payload = buildBoardPayload(
+    [{ ranking, rows }], names, { nowMs: 1000 });
+  const song = payload.songs[0];
+  assert.equal(song.phase, 'active');
+  assert.equal(song.participants, 12);
+  assert.equal(song.all_ap_count, 1);
+  assert.equal(song.max_points, 618);
+  // 1位1人＋2位（同順位）の大きい行は最大6行、残りは要約へ
+  assert.equal(song.rows.filter((r) => r.size === 'large').length, 6);
+  assert.equal(song.omitted_rows, 4);
+  const top = song.rows[0];
+  assert.equal(top.points, 618);
+  assert.equal(top.segments.length, 6);
+  assert.ok(top.segments.every(
+    (seg) => seg.status === 'ap' && seg.points === 103));
+  // セグメント合計が満点と一致する（バー100%）
+  assert.equal(
+    top.segments.reduce((sum, seg) => sum + seg.points, 0), 618);
+  const second = song.rows[1];
+  const master = second.segments.find((seg) => seg.difficulty === 'MASTER');
+  assert.equal(master.status, 'ap');
+  assert.equal(
+    second.segments.find((seg) => seg.difficulty === 'EASY').status,
+    'missing');
+});
 
-  const many = buildBoardPayload(
-    Array.from({ length: 9 }, (_, i) => ({
-      ranking: { ...ranking, songTitle: `曲${i}`, endMs: 100000 + i },
-      rows,
-    })),
-    names,
-  );
-  assert.equal(many.songs.length, 8);
-  assert.equal(many.omitted_songs, 1);
-  assert.equal(many.songs[0].rows.length, 3);
+test('boardDisplayRowsは同順位を大きい行へ最大6行まで入れる', () => {
+  const rows = [
+    ...Array.from({ length: 7 }, (_, i) => ({ rank: 1, userId: `a${i}` })),
+    { rank: 2, userId: 'b' },
+    { rank: 4, userId: 'c' },
+    { rank: 5, userId: 'd' },
+    { rank: 6, userId: 'e' },
+  ];
+  const { large, small, omitted } = boardDisplayRows(rows);
+  assert.equal(large.length, 6);
+  assert.deepEqual(small.map((r) => r.userId), ['a6', 'b']);
+  assert.equal(omitted, 3); // 4位・5位・6位
+});
+
+test('APPEND無し曲は515点満点でセグメントが5つ', () => {
+  const ranking = makeRanking();
+  delete ranking.difficulties.APPEND;
+  const entries = ALL.slice(0, 5)
+    .map((d, i) => entry('user-1', d, AP, 2000 + i));
+  const rows = aggregateRanking(entries, ranking);
+  const segments = difficultySegments(rows[0], ranking);
+  assert.equal(segments.length, 5);
+  assert.equal(segments.reduce((sum, seg) => sum + seg.points, 0), 515);
+  const payload = buildBoardPayload([{ ranking, rows }], new Map());
+  assert.equal(payload.songs[0].max_points, 515);
+});
+
+test('残り表示と最終結果payloadのphase', () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(remainingLabel(3 * day, 0), 'あと3日');
+  assert.equal(remainingLabel(12 * 60 * 60 * 1000, 0), 'あと12時間');
+  assert.equal(remainingLabel(0, 1), '終了');
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const final = buildBoardPayload(
+    [{ ranking, rows }], new Map(), { phase: 'final', nowMs: 200000 });
+  assert.equal(final.songs[0].phase, 'final');
+  assert.equal(final.songs[0].remaining, '終了');
+});
+
+test('自分の順位payloadは未参加でも空セグメントを持つ', () => {
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const mine = buildMyRankPayload(
+    [{ ranking, rows }], 'user-1', 'わも', { nowMs: 1000 });
+  assert.equal(mine.mode, 'my-rank');
+  assert.equal(mine.songs[0].rows[0].rank, 1);
+  assert.deepEqual(
+    mine.songs[0].missing,
+    ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'APPEND']);
+  const empty = buildMyRankPayload(
+    [{ ranking, rows }], 'nobody', 'だれか', { nowMs: 1000 });
+  assert.equal(empty.songs[0].rows[0].rank, null);
+  assert.ok(empty.songs[0].rows[0].segments.every(
+    (seg) => seg.status === 'missing' && seg.points === 0));
+  assert.equal(empty.songs[0].missing.length, 6);
 });
 
 test('ボードのテキストフォールバックとalt textに順位要約が入る', () => {
@@ -215,9 +289,12 @@ test('開始・リマインド通知は複数曲を1投稿へ集約できる', (
   assert.match(start, /新曲「曲A」追加/);
   assert.match(start, /新曲「曲B」追加/);
   assert.match(start, /投稿しよう/);
-  const reminder = formatReminderNotice(rankings);
-  assert.match(reminder, /「曲A」.*残り1日/);
-  assert.match(reminder, /「曲B」.*残り1日/);
+  const reminder = formatReminderNotice([
+    { ranking: rankings[0], boardUrl: 'https://example.com/a' },
+    { ranking: rankings[1], boardUrl: 'https://example.com/b' },
+  ]);
+  assert.match(reminder, /「曲A」.*残り1日.*https:\/\/example\.com\/a/);
+  assert.match(reminder, /「曲B」.*残り1日.*https:\/\/example\.com\/b/);
 });
 
 test('自分の順位は未投稿難易度と未参加曲が分かる', () => {
