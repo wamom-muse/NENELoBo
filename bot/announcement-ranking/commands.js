@@ -1,12 +1,13 @@
 // /announce（管理者用）と /notify（全メンバー用）コマンド定義。
 // ギルドコマンドとして和集合登録する（bot/guild-commands.js）。
 import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { EVENT_NAME } from './logic.js';
 
 export function buildAnnouncementCommands() {
   return [
     new SlashCommandBuilder()
       .setName('announce')
-      .setDescription('お知らせ連動と新曲ランキングの設定（管理者用）')
+      .setDescription(`お知らせ連動と${EVENT_NAME}の設定（管理者用）`)
       .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
       .setDMPermission(false)
       .addSubcommand((sub) => sub
@@ -17,7 +18,7 @@ export function buildAnnouncementCommands() {
         .setDescription('DM購読パネルをお知らせチャンネルへ投稿します'))
       .addSubcommand((sub) => sub
         .setName('ranking')
-        .setDescription('開催中の新曲ランキングを表示します'))
+        .setDescription(`開催中の${EVENT_NAME}を表示します`))
       .addSubcommand((sub) => sub
         .setName('exclude')
         .setDescription('リザルト投稿をランキングから除外します')
