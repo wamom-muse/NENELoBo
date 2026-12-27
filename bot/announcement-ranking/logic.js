@@ -15,11 +15,12 @@ export const DIFFICULTY_SHORT = {
 };
 
 export const ACTION_KEYS = [
-  'announcement', 'broadcast', 'spoiler', 'mysekai', 'ranking',
+  'announcement', 'dm', 'broadcast', 'spoiler', 'mysekai', 'ranking',
 ];
 
 export const ACTION_LABELS = {
   announcement: 'お知らせ投稿',
+  dm: 'お知らせDM通知',
   broadcast: '放送局Discordイベント作成',
   spoiler: 'ネタバレ自動更新',
   mysekai: 'マイセカイ区切り投稿',
