@@ -370,39 +370,165 @@ export function allApCount(rows, ranking) {
 }
 
 /**
- * 開催中ランキング群からボード描画 payload を作る。
- * items: [{ ranking, rows }]、displayNames: Map<userId, string>
- * 期限の近い順に最大8曲、1曲だけなら上位10人、複数曲なら各上位3人。
+ * 積み上げ横棒グラフ用の難易度別セグメント。
+ * 点数の正は集計側（difficultyPoints）に置き、描画側へは
+ * 難易度ごとの獲得点数と状態だけを渡す。未投稿は points 0。
  */
-export function buildBoardPayload(items, displayNames = new Map()) {
+export function difficultySegments(row, ranking) {
+  return DIFFICULTIES
+    .filter((d) => ranking.difficulties?.[d])
+    .map((difficulty) => {
+      const best = row?.best?.[difficulty];
+      if (!best) {
+        return { difficulty, points: 0, status: 'missing', rate: null };
+      }
+      return {
+        difficulty,
+        points: Number(best.points.toFixed(2)),
+        status: best.ap ? 'ap' : best.fc ? 'fc' : 'posted',
+        rate: Number(best.rate.toFixed(2)),
+      };
+    });
+}
+
+/**
+ * ボードに表示する行の振り分け。
+ * 1〜3位は大きい行（積み上げバー付き）、4〜5位は小さい行。
+ * 同順位が多い場合（全APの1位が複数など）は大きい行を最大6行まで
+ * 増やし、それ以上は人数要約へ回す。小さい行は最大2行。
+ */
+export function boardDisplayRows(rows) {
+  const list = rows ?? [];
+  const large = list.filter((row) => row.rank <= 3).slice(0, 6);
+  const shown = new Set(large);
+  const small = list
+    .filter((row) => !shown.has(row) && row.rank <= 5)
+    .slice(0, 2);
+  return { large, small, omitted: list.length - large.length - small.length };
+}
+
+/** 期限までの残り表示。終了後は「終了」。 */
+export function remainingLabel(endMs, nowMs) {
+  const diff = Number(endMs) - Number(nowMs);
+  if (!Number.isFinite(diff)) return '';
+  if (diff < 0) return '終了';
+  const hours = Math.ceil(diff / (60 * 60 * 1000));
+  if (hours <= 24) return `あと${Math.max(hours, 1)}時間`;
+  return `あと${Math.ceil(diff / (24 * 60 * 60 * 1000))}日`;
+}
+
+function boardRowPayload(row, ranking, displayNames, size) {
+  return {
+    rank: row.rank,
+    name: displayNames.get(row.userId) ?? '参加者',
+    points: Number(row.points.toFixed(2)),
+    ap_count: row.apCount,
+    fc_count: row.fcCount,
+    breakdown: breakdownText(row, ranking),
+    size,
+    segments: difficultySegments(row, ranking),
+  };
+}
+
+function boardSongPayload(ranking, rows, displayNames, { phase, nowMs }) {
+  const { large, small, omitted } = boardDisplayRows(rows);
+  return {
+    title: ranking.songTitle,
+    deadline: `${formatJst(ranking.endMs)} JST`,
+    remaining: phase === 'final' ? '終了' : remainingLabel(ranking.endMs, nowMs),
+    phase,
+    participants: rows.length,
+    all_ap_count: allApCount(rows, ranking),
+    max_points: maxPoints(difficultyCountOf(ranking)),
+    jacket: ranking.jacket ?? null,
+    omitted_rows: omitted,
+    rows: [
+      ...large.map((row) => boardRowPayload(row, ranking, displayNames, 'large')),
+      ...small.map((row) => boardRowPayload(row, ranking, displayNames, 'small')),
+    ],
+  };
+}
+
+/**
+ * 1曲分のボード描画 payload を作る（1曲1ボード）。
+ * items: [{ ranking, rows }]（通常は1件）、displayNames: Map<userId, string>
+ * 上位5位まで（1〜3位は大きい行＋積み上げバー、4〜5位は小さい行）。
+ * options.phase='final' で最終結果用（開催中バッジなし）になる。
+ */
+export function buildBoardPayload(items, displayNames = new Map(), options = {}) {
+  const phase = options.phase === 'final' ? 'final' : 'active';
+  const nowMs = options.nowMs ?? Date.now();
   const sorted = [...(items ?? [])]
     .sort((a, b) => a.ranking.endMs - b.ranking.endMs
       || a.ranking.songTitle.localeCompare(b.ranking.songTitle));
   const shown = sorted.slice(0, 8);
-  const rowLimit = shown.length <= 1 ? 10 : 3;
   return {
     type: 'ranking-board',
+    mode: 'board',
     omitted_songs: Math.max(0, sorted.length - shown.length),
-    songs: shown.map(({ ranking, rows }) => ({
-      title: ranking.songTitle,
-      deadline: `${formatJst(ranking.endMs)} JST`,
-      participants: rows.length,
-      all_ap_count: allApCount(rows, ranking),
-      max_points: maxPoints(difficultyCountOf(ranking)),
-      jacket: ranking.jacket ?? null,
-      rows: rows.slice(0, rowLimit).map((row) => ({
-        rank: row.rank,
-        name: displayNames.get(row.userId) ?? '参加者',
-        points: Number(row.points.toFixed(2)),
-        ap_count: row.apCount,
-        fc_count: row.fcCount,
-        breakdown: breakdownText(row, ranking),
-      })),
-    })),
+    songs: shown.map(({ ranking, rows }) => boardSongPayload(
+      ranking, rows, displayNames, { phase, nowMs })),
   };
 }
 
-/** ボード投稿本文（画像ありの短い版）。 */
+/**
+ * 「自分の順位」画像の描画 payload。
+ * ボードの曲について、自分の行（未参加なら空のバー）を1行だけ持つ。
+ */
+export function buildMyRankPayload(items, userId, displayName, options = {}) {
+  const nowMs = options.nowMs ?? Date.now();
+  const sorted = [...(items ?? [])]
+    .sort((a, b) => a.ranking.endMs - b.ranking.endMs
+      || a.ranking.songTitle.localeCompare(b.ranking.songTitle));
+  const shown = sorted.slice(0, 8);
+  return {
+    type: 'ranking-board',
+    mode: 'my-rank',
+    omitted_songs: Math.max(0, sorted.length - shown.length),
+    songs: shown.map(({ ranking, rows }) => {
+      const row = rows.find((r) => r.userId === String(userId)) ?? null;
+      const missing = DIFFICULTIES
+        .filter((d) => ranking.difficulties?.[d] && !row?.best?.[d]);
+      return {
+        title: ranking.songTitle,
+        deadline: `${formatJst(ranking.endMs)} JST`,
+        remaining: remainingLabel(ranking.endMs, nowMs),
+        phase: 'active',
+        participants: rows.length,
+        all_ap_count: allApCount(rows, ranking),
+        max_points: maxPoints(difficultyCountOf(ranking)),
+        jacket: ranking.jacket ?? null,
+        omitted_rows: 0,
+        missing,
+        rows: [{
+          rank: row?.rank ?? null,
+          name: displayName || 'あなた',
+          points: row ? Number(row.points.toFixed(2)) : 0,
+          ap_count: row?.apCount ?? 0,
+          fc_count: row?.fcCount ?? 0,
+          breakdown: row ? breakdownText(row, ranking) : '',
+          size: 'large',
+          segments: difficultySegments(row, ranking),
+        }],
+      };
+    }),
+  };
+}
+
+/** 1曲分ボード投稿本文（画像ありの短い版）。開始通知を兼ねる。 */
+export function formatSongBoardContent(ranking, phase = 'active') {
+  if (phase === 'final') {
+    return `🏁 新曲ランキング終了「${ranking.songTitle}」\n`
+      + '最終結果だよ。参加してくれてありがとう！';
+  }
+  return `🎵 新曲ランキング「${ranking.songTitle}」\n`
+    + `${formatJst(ranking.endMs)} JST までに、このチャンネルへ`
+    + 'リザルトを投稿しよう！\n'
+    + '難易度ごとの自己ベスト達成率の合計＋AP×2点＋FC×1点で競うよ。'
+    + '全難易度APは全員1位だよ（ソロ・メドレー内のソロ・対戦リザルト対象）。';
+}
+
+/** ボード投稿本文（互換用。items の先頭曲の本文を返す）。 */
 export function formatBoardContent(items) {
   const sorted = [...(items ?? [])]
     .sort((a, b) => a.ranking.endMs - b.ranking.endMs);
@@ -411,11 +537,7 @@ export function formatBoardContent(items) {
       + '開催中のランキングはないよ。新曲が追加されたら、'
       + 'このチャンネルへリザルトを投稿しよう！';
   }
-  const next = sorted[0].ranking;
-  return `🎵 新曲ランキングボード（開催中${sorted.length}曲）\n`
-    + `次の期限は「${next.songTitle}」${formatJst(next.endMs)} JST だよ。\n`
-    + 'あとこれを投稿しよう！ このチャンネルへ対象曲のリザルトを投稿すると'
-    + '自動でエントリーされるよ（ソロ・メドレー内のソロ・対戦リザルト）。';
+  return formatSongBoardContent(sorted[0].ranking);
 }
 
 /** 画像描画に失敗したときのテキスト版ボード。 */
@@ -424,7 +546,6 @@ export function formatBoardFallback(items) {
     .sort((a, b) => a.ranking.endMs - b.ranking.endMs);
   if (!sorted.length) return formatBoardContent(items);
   const lines = [formatBoardContent(items), ''];
-  const rowLimit = sorted.length <= 1 ? 10 : 3;
   for (const { ranking, rows } of sorted.slice(0, 8)) {
     lines.push(
       `「${ranking.songTitle}」期限 ${formatJst(ranking.endMs)} JST`
@@ -433,12 +554,14 @@ export function formatBoardFallback(items) {
     if (!rows.length) {
       lines.push('　まだエントリーがないよ。');
     }
-    for (const row of rows.slice(0, rowLimit)) {
+    const { large, small, omitted } = boardDisplayRows(rows);
+    for (const row of [...large, ...small]) {
       lines.push(
         `　${row.rank}位 <@${row.userId}> ${row.points.toFixed(2)}点`
         + `（AP×${row.apCount} FC×${row.fcCount}）`,
       );
     }
+    if (omitted > 0) lines.push(`　ほか${omitted}人`);
   }
   if (sorted.length > 8) lines.push(`…ほか${sorted.length - 8}曲開催中`);
   let text = lines.join('\n');
@@ -478,14 +601,16 @@ export function formatStartNotice(rankings, boardUrl = null) {
   return lines.join('\n');
 }
 
-/** 残り1日リマインド（同期限の複数曲は1投稿へ集約）。 */
-export function formatReminderNotice(rankings, boardUrl = null) {
-  const lines = rankings.map((ranking) => (
-    `⏰ 「${ranking.songTitle}」のランキングは残り1日だよ`
-    + `（期限 ${formatJst(ranking.endMs)} JST）。`
-  ));
+/** 残り1日リマインド（同期限の複数曲は1投稿へ集約し、各ボードへリンク）。 */
+export function formatReminderNotice(entries, boardUrl = null) {
+  const lines = entries.map((entry) => {
+    const ranking = entry.ranking ?? entry;
+    const url = entry.boardUrl ?? boardUrl;
+    return `⏰ 「${ranking.songTitle}」のランキングは残り1日だよ`
+      + `（期限 ${formatJst(ranking.endMs)} JST）。`
+      + (url ? ` 現在の順位はこちら: ${url}` : '');
+  });
   lines.push('あとこれを投稿しよう！ このチャンネルへリザルトを投稿してね。');
-  if (boardUrl) lines.push(`現在の順位はこちら: ${boardUrl}`);
   return lines.join('\n');
 }
 
