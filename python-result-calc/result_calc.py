@@ -807,7 +807,7 @@ def detect_label_positions_easyocr(image):
     return perfect_positions, miss_positions
 
 
-def try_tesseract_counts(right_half, totals):
+def try_tesseract_counts(right_half, totals, context="counts"):
     """判定数を tesseract で先行読みし、裏が取れた場合だけ値を返す。
 
     合計が総ノーツ数に一致し5トークン中4つ以上が高信頼の場合だけ
@@ -839,14 +839,16 @@ def try_tesseract_counts(right_half, totals):
                 break
     except Exception as e:
         logging.warning(f"[counts tesseract] 先行読みで例外: {e}")
-        record_counts_tesseract("error", attempts=attempts)
+        record_counts_tesseract(
+            "error", attempts=attempts, context=context)
         return None
     record_counts_tesseract(
         result["reason"], min_confidence=result["min_confidence"],
         sum_match=result.get("sum_match"),
         adopt_path=result.get("adopt_path"),
         attempts=attempts,
-        retry_adopted=attempts > 1 and result["values"] is not None)
+        retry_adopted=attempts > 1 and result["values"] is not None,
+        context=context)
     return result["values"]
 
 
@@ -1194,15 +1196,31 @@ def handle_versus_screen(img, trace=None):
     col_y1 = min(h, int(miss_box[3] + row_span * 0.08))
     left_col = img[col_y0:col_y1, col_x0:col_x1]
     counts_candidates = []
+    values = None
+    selection = "failed"
     if left_col.size:
-        with timing_stage("counts_versus_lenient"):
-            values = extract_counts_lenient(
-                left_col, title=song_title,
-                trace_out=(
-                    counts_candidates if trace is not None else None),
-                ocr_purpose="counts_versus_lenient")
-    else:
-        values = None
+        # lenient は7レシピ常時実行で中央値約4秒かかる（versus 11件
+        # 全採用でも毎回払っている）。通常経路と同じ tesseract
+        # 先行読み（合計一致＋5トークン中4つ以上が高信頼）で裏が
+        # 取れた場合だけ lenient を丸ごと省略し、取れなければ従来
+        # 通り lenient へ落ちる。
+        totals = (
+            set(load_total_notes_map().get(song_title, {}).values())
+            if song_title else set())
+        if totals:
+            values = try_tesseract_counts(
+                left_col, totals, context="versus")
+            if values is not None:
+                selection = "tesseract"
+        if values is None:
+            with timing_stage("counts_versus_lenient"):
+                values = extract_counts_lenient(
+                    left_col, title=song_title,
+                    trace_out=(
+                        counts_candidates if trace is not None else None),
+                    ocr_purpose="counts_versus_lenient")
+            if values is not None:
+                selection = "lenient"
     if trace is not None:
         trace.update("regions", {
             "versus_counts_column": normalized_box(
@@ -1213,7 +1231,7 @@ def handle_versus_screen(img, trace=None):
             "counts_candidates": _trace_counts_candidates(
                 counts_candidates),
             "selected_counts": list(values) if values else None,
-            "selection": "lenient" if values else "failed",
+            "selection": selection,
             "counts_corrected": False,
         }])
         trace.set("master_charts", _master_charts_for_titles([song_title]))
