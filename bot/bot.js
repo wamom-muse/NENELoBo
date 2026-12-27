@@ -67,7 +67,7 @@ initTempChannels(client).catch((e) => {
   console.error('[temp-channels] 初期化で予期しないエラー:', e);
 });
 
-// お知らせ連動・新曲ランキング機能。連動アクションはサーバーごとに
+// お知らせ連動・新曲チャレンジ機能。連動アクションはサーバーごとに
 // /announce settings で設定し、状態はデータボリュームへ保存する。
 // 初期化失敗でも本体は落とさない（initAnnouncementRanking 内で握る）。
 initAnnouncementRanking(client).catch((e) => {
