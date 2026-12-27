@@ -1013,6 +1013,11 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
              "sum_match": True},
             {"reason": "sum_mismatch", "min_confidence": 95.0,
              "sum_match": False, "attempts": 2, "retry_adopted": False},
+            # 対戦画面の先行読みは通常経路の分母に混ぜず別集計
+            {"reason": "adopted", "context": "versus",
+             "min_confidence": 90.0, "sum_match": True},
+            {"reason": "sum_mismatch", "context": "versus",
+             "min_confidence": 90.0, "sum_match": False},
         ]
         trace_a["performance"]["blur_label_search"] = {
             "searches": 1, "early_exit": True}
@@ -1044,6 +1049,8 @@ class PerformanceDiagnosticsTest(unittest.TestCase):
         counts_tess = speedup["counts_tesseract"]["dev_validation"]
         self.assertEqual(counts_tess["executed_players"], 6)
         self.assertEqual(counts_tess["adopted"], 3)
+        self.assertEqual(counts_tess["versus_executed"], 2)
+        self.assertEqual(counts_tess["versus_adopted"], 1)
         self.assertEqual(counts_tess["adopt_paths"], {
             "all_high_confidence": 1, "relaxed": 1, "absent": 1})
         self.assertEqual(counts_tess["reasons"]["sum_mismatch"], 1)
