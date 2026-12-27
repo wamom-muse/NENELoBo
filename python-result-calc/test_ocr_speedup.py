@@ -3,6 +3,7 @@
 import unittest
 
 from ocr_speedup import (
+    cap_counts_resize_ratio,
     evaluate_tesseract_counts,
     label_band_bounds,
     offset_positions,
@@ -162,6 +163,17 @@ class StopLenientRecipesTest(unittest.TestCase):
         self.assertFalse(should_stop_lenient_recipes(
             [900, 50, 10, 5, 5], None))
         self.assertFalse(should_stop_lenient_recipes([], {970}))
+
+
+class CapCountsResizeRatioTest(unittest.TestCase):
+    def test_caps_above_one(self):
+        self.assertEqual(cap_counts_resize_ratio(1.5), 1.0)
+        self.assertEqual(cap_counts_resize_ratio(1.3), 1.0)
+        self.assertEqual(cap_counts_resize_ratio(1.1), 1.0)
+
+    def test_keeps_at_or_below_one(self):
+        self.assertEqual(cap_counts_resize_ratio(1.0), 1.0)
+        self.assertEqual(cap_counts_resize_ratio(0.8), 0.8)
 
 
 if __name__ == "__main__":
