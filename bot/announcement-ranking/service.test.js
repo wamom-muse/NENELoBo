@@ -29,11 +29,16 @@ function fakeChannel(id) {
       const message = {
         id: `msg-${id}-${sent.length + 1}`,
         content: payload.content,
+        components: payload.components ?? [],
+        payload,
         edits: [],
+        deleted: false,
         async edit(next) {
           this.edits.push(next);
-          this.content = next.content;
+          if (next.content != null) this.content = next.content;
+          if (next.components != null) this.components = next.components;
         },
+        async delete() { this.deleted = true; },
       };
       sent.push(message);
       return message;
@@ -41,7 +46,7 @@ function fakeChannel(id) {
   };
 }
 
-function fakeClient(channels) {
+function fakeClient(channels, users = {}) {
   const handlers = {};
   return {
     handlers,
@@ -62,6 +67,7 @@ function fakeClient(channels) {
           channels: { cache: new Map() },
           roles: { cache: new Map() },
           scheduledEvents: {
+            async fetch() { return new Map(); },
             async create() {
               return { url: 'https://discord.com/events/g1/1' };
             },
@@ -73,6 +79,17 @@ function fakeClient(channels) {
       cache: new Map(Object.entries(channels)),
       async fetch(id) {
         return channels[id] ?? null;
+      },
+    },
+    users: {
+      cache: new Map(Object.entries(users)),
+      async fetch(id) {
+        if (!users[id]) {
+          const err = new Error('unknown user');
+          err.code = 10013;
+          throw err;
+        }
+        return users[id];
       },
     },
     on(event, fn) {
@@ -88,9 +105,10 @@ function fakeClient(channels) {
   };
 }
 
-function makeService(t, { env, channels, deps = {} }) {
+function makeService(t, { env, channels, deps = {}, users = {}, store: givenStore = null }) {
   const dir = tempDir(t);
-  const store = new AnnouncementRankingStore(dir, { env, logger: { error() {} } });
+  const store = givenStore
+    ?? new AnnouncementRankingStore(dir, { env, logger: { error() {} } });
   const config = {
     dataDir: dir,
     lastCheckPath: path.join(dir, 'last_check.txt'),
@@ -100,9 +118,10 @@ function makeService(t, { env, channels, deps = {} }) {
     clientId: 'client',
     ocrApiUrl: 'http://python-result-calc:53744/ocr',
     guildIds: [],
+    dmIntervalMs: 0,
     env,
   };
-  const client = fakeClient(channels);
+  const client = fakeClient(channels, users);
   const service = createAnnouncementRankingService(client, config, {
     store,
     logger: { error() {}, warn() {} },
@@ -142,7 +161,10 @@ test('お知らせ投稿は冪等で、ネタバレ・マイセカイ自動は�
   assert.equal(await service.handleAnnouncement(announcement), true);
   assert.equal(await service.handleAnnouncement(announcement), true);
   assert.equal(channels['announce-ch'].sent.length, 1);
-  assert.match(channels['announce-ch'].sent[0].content, /<@&role-1>/);
+  assert.doesNotMatch(channels['announce-ch'].sent[0].content, /<@&|@here/);
+  assert.deepEqual(
+    channels['announce-ch'].sent[0].payload.allowedMentions, { parse: [] });
+  assert.equal(channels['announce-ch'].sent[0].components.length, 1);
   assert.equal(channels['spoiler-ch'].sent.length, 0);
   assert.equal(channels['mysekai-ch'].sent.length, 0);
 
@@ -501,4 +523,336 @@ test('自分の順位ボタンは本人だけに見える返信を返す', async
   assert.ok(calls[0][1].flags.length > 0); // ephemeral
   assert.match(calls[1][1].content, /「曲A」: 1位 103\.00点/);
   assert.match(calls[1][1].content, /「曲B」: 未参加/);
+});
+
+function fakeUser(id, behavior = null) {
+  const sent = [];
+  return {
+    id,
+    sent,
+    async send(payload) {
+      sent.push(payload);
+      if (behavior) await behavior(sent.length, payload);
+      return { id: `dm-${id}-${sent.length}` };
+    },
+  };
+}
+
+function buttonInteraction({ customId, userId = 'user-1', guildId = 'g1', admin = false }) {
+  const calls = [];
+  return {
+    calls,
+    guildId,
+    channelId: 'announce-ch',
+    user: { id: userId },
+    member: {
+      permissions: {
+        has: (flag) => admin && flag === PermissionsBitField.Flags.Administrator,
+      },
+    },
+    customId,
+    isStringSelectMenu: () => false,
+    isChannelSelectMenu: () => false,
+    isRoleSelectMenu: () => false,
+    isButton: () => true,
+    isChatInputCommand: () => false,
+    async reply(payload) { calls.push(['reply', payload]); },
+    async update(payload) { calls.push(['update', payload]); },
+    async followUp(payload) { calls.push(['followUp', payload]); },
+  };
+}
+
+function commandInteraction({ commandName, subcommand = null, userId = 'user-1', admin = false }) {
+  const calls = [];
+  return {
+    calls,
+    guildId: 'g1',
+    channelId: 'announce-ch',
+    user: { id: userId },
+    member: {
+      permissions: {
+        has: (flag) => admin && flag === PermissionsBitField.Flags.Administrator,
+      },
+    },
+    commandName,
+    options: {
+      getSubcommand: () => subcommand,
+      getString: () => null,
+    },
+    isStringSelectMenu: () => false,
+    isChannelSelectMenu: () => false,
+    isRoleSelectMenu: () => false,
+    isButton: () => false,
+    isChatInputCommand: () => true,
+    async reply(payload) { calls.push(['reply', payload]); },
+    async update(payload) { calls.push(['update', payload]); },
+    async followUp(payload) { calls.push(['followUp', payload]); },
+  };
+}
+
+test('DMは購読者だけへ1回送られ、解除ボタンで止まる', async (t) => {
+  const channels = { 'announce-ch': fakeChannel('announce-ch') };
+  const users = {
+    'user-1': fakeUser('user-1'),
+    'user-2': fakeUser('user-2'),
+    'user-3': fakeUser('user-3'),
+  };
+  const { service, store } = makeService(t, { env: ENV, channels, users });
+  store.load({ initialCursorMs: 0 });
+  store.setDmSubscription('g1', 'user-1', true);
+  store.setDmSubscription('g1', 'user-2', true);
+  // user-3 は未購読
+
+  const announcement = {
+    id: 'dm-1',
+    title: 'お知らせテスト',
+    startAt: Date.now(),
+    browseType: 'internal',
+    path: '',
+  };
+  assert.equal(await service.handleAnnouncement(announcement), true);
+  await service.processDmQueue();
+  assert.equal(users['user-1'].sent.length, 1);
+  assert.equal(users['user-2'].sent.length, 1);
+  assert.equal(users['user-3'].sent.length, 0);
+  assert.match(users['user-1'].sent[0].content, /お知らせテスト/);
+  assert.match(
+    users['user-1'].sent[0].components[0].components[0].data.custom_id,
+    /annrank:dm-unsubscribe:g1/);
+
+  // 同じお知らせを再処理しても二重送信しない
+  assert.equal(await service.handleAnnouncement(announcement), true);
+  await service.processDmQueue();
+  assert.equal(users['user-1'].sent.length, 1);
+
+  // DM内の解除ボタン（ギルド外インタラクション）で即時解除
+  const unsubscribe = buttonInteraction({
+    customId: 'annrank:dm-unsubscribe:g1', userId: 'user-1', guildId: null,
+  });
+  await service.handleInteraction(unsubscribe);
+  assert.equal(store.isDmSubscribed('g1', 'user-1'), false);
+
+  await service.handleAnnouncement({ ...announcement, id: 'dm-2' });
+  await service.processDmQueue();
+  assert.equal(users['user-1'].sent.length, 1);
+  assert.equal(users['user-2'].sent.length, 2);
+});
+
+test('/notify と購読ボタンで一般メンバーが切り替えられる', async (t) => {
+  const channels = { 'announce-ch': fakeChannel('announce-ch') };
+  const { service, store } = makeService(t, { env: ENV, channels });
+  store.load({ initialCursorMs: 0 });
+
+  const notify = commandInteraction({ commandName: 'notify' });
+  await service.handleInteraction(notify);
+  assert.match(notify.calls[0][1].content, /OFF/);
+  assert.ok(notify.calls[0][1].flags.length > 0); // ephemeral
+
+  const on = buttonInteraction({ customId: 'annrank:dm-on' });
+  await service.handleInteraction(on);
+  assert.equal(store.isDmSubscribed('g1', 'user-1'), true);
+  assert.match(on.calls[0][1].content, /ON/);
+
+  const toggle = buttonInteraction({ customId: 'annrank:dm-toggle' });
+  await service.handleInteraction(toggle);
+  assert.equal(store.isDmSubscribed('g1', 'user-1'), false);
+  assert.match(toggle.calls[0][1].content, /OFF/);
+});
+
+test('購読ボタンは最新投稿だけに付き、パネルは次回投稿で消える', async (t) => {
+  const channels = { 'announce-ch': fakeChannel('announce-ch') };
+  const { service, store } = makeService(t, { env: ENV, channels });
+  store.load({ initialCursorMs: 0 });
+
+  // 管理者が購読パネルを投稿
+  const panelCmd = commandInteraction({
+    commandName: 'announce', subcommand: 'notify-panel', admin: true,
+  });
+  await service.handleInteraction(panelCmd);
+  assert.equal(channels['announce-ch'].sent.length, 1);
+  const panel = channels['announce-ch'].sent[0];
+  assert.equal(panel.components.length, 1);
+  assert.equal(
+    store.state.dmButtonMessages['g1:announce-ch'].messageId, panel.id);
+
+  // 次のお知らせ投稿でパネルは削除され、ボタンは新投稿へ移る
+  await service.handleAnnouncement({
+    id: 'btn-1', title: 'お知らせ1', startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  assert.equal(panel.deleted, true);
+  const first = channels['announce-ch'].sent[1];
+  assert.equal(first.components.length, 1);
+
+  // さらに次の投稿で前回投稿からボタンが外れる
+  await service.handleAnnouncement({
+    id: 'btn-2', title: 'お知らせ2', startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  const second = channels['announce-ch'].sent[2];
+  assert.deepEqual(first.components, []);
+  assert.equal(second.components.length, 1);
+  assert.equal(
+    store.state.dmButtonMessages['g1:announce-ch'].messageId, second.id);
+  assert.deepEqual(store.state.dmButtonStale, []);
+});
+
+test('再起動後もボタン位置と未送信DMを復元して再開する', async (t) => {
+  const channels = { 'announce-ch': fakeChannel('announce-ch') };
+  const users = {
+    'user-1': fakeUser('user-1'),
+    'user-2': fakeUser('user-2'),
+  };
+  const first = makeService(t, { env: ENV, channels, users });
+  first.store.load({ initialCursorMs: 0 });
+  first.store.setDmSubscription('g1', 'user-1', true);
+  first.store.setDmSubscription('g1', 'user-2', true);
+  await first.service.handleAnnouncement({
+    id: 'restart-1', title: '再起動前のお知らせ', startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  await first.service.processDmQueue();
+  assert.equal(users['user-1'].sent.length, 1);
+  const buttonMessage = channels['announce-ch'].sent[0];
+  assert.equal(buttonMessage.components.length, 1);
+
+  // 送信途中で落ちた状態を再現: user-2 分を未送信へ戻す
+  const delivery = first.store.state.dmDeliveries['restart-1:g1'];
+  delivery.recipients['user-2'] = { status: 'pending', attempts: 0, updatedAt: null };
+  delivery.completedAt = null;
+  first.store.save();
+  users['user-2'].sent.length = 0;
+
+  // 同じ状態ファイルから新しいサービスを作る（再起動相当）
+  const reloaded = new AnnouncementRankingStore(
+    first.store.dataDir, { env: ENV, logger: { error() {} } });
+  reloaded.load({ initialCursorMs: 0 });
+  const second = makeService(t, {
+    env: ENV, channels, users, store: reloaded,
+  });
+  await second.service.processDmQueue();
+  // 送信済みの user-1 へは再送せず、未送信の user-2 だけ送る
+  assert.equal(users['user-1'].sent.length, 1);
+  assert.equal(users['user-2'].sent.length, 1);
+
+  // 次のお知らせで、再起動前にボタンが付いていた投稿から外れる
+  await second.service.handleAnnouncement({
+    id: 'restart-2', title: '再起動後のお知らせ', startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  assert.deepEqual(buttonMessage.components, []);
+  const latest = channels['announce-ch'].sent.at(-1);
+  assert.equal(latest.components.length, 1);
+});
+
+test('DM閉鎖は失敗として記録し、429は待って再試行する', async (t) => {
+  const channels = { 'announce-ch': fakeChannel('announce-ch') };
+  const sleeps = [];
+  const users = {
+    'user-closed': fakeUser('user-closed', () => {
+      const err = new Error('Cannot send messages to this user');
+      err.code = 50007;
+      throw err;
+    }),
+    'user-flaky': fakeUser('user-flaky', (count) => {
+      if (count === 1) {
+        const err = new Error('rate limited');
+        err.status = 429;
+        err.retryAfter = 5;
+        throw err;
+      }
+    }),
+  };
+  const { service, store } = makeService(t, {
+    env: ENV,
+    channels,
+    users,
+    deps: { sleepFn: async (ms) => { sleeps.push(ms); } },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.setDmSubscription('g1', 'user-closed', true);
+  store.setDmSubscription('g1', 'user-flaky', true);
+
+  await service.handleAnnouncement({
+    id: 'dm-fail', title: '失敗テスト', startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  await service.processDmQueue();
+  const delivery = store.state.dmDeliveries['dm-fail:g1'];
+  assert.equal(delivery.recipients['user-closed'].status, 'failed');
+  assert.equal(delivery.recipients['user-closed'].errorCode, 50007);
+  assert.equal(delivery.recipients['user-flaky'].status, 'sent');
+  assert.equal(users['user-flaky'].sent.length, 2); // 429後に再送成功
+  assert.ok(sleeps.includes(5));
+  assert.ok(delivery.completedAt);
+
+  // 再処理しても閉鎖ユーザーへ再試行しない
+  await service.processDmQueue();
+  assert.equal(users['user-closed'].sent.length, 1);
+});
+
+test('お知らせ投稿OFFでもDMと購読導線は壊れない', async (t) => {
+  const channels = { 'announce-ch': fakeChannel('announce-ch') };
+  const users = { 'user-1': fakeUser('user-1') };
+  const { service, store } = makeService(t, { env: ENV, channels, users });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => { s.announcement.enabled = false; });
+  store.setDmSubscription('g1', 'user-1', true);
+
+  await service.handleAnnouncement({
+    id: 'dm-only', title: 'DMだけのお知らせ', startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  await service.processDmQueue();
+  assert.equal(channels['announce-ch'].sent.length, 0);
+  assert.equal(users['user-1'].sent.length, 1);
+
+  // パネル投稿と /notify は投稿OFFでも使える
+  const panelCmd = commandInteraction({
+    commandName: 'announce', subcommand: 'notify-panel', admin: true,
+  });
+  await service.handleInteraction(panelCmd);
+  assert.equal(channels['announce-ch'].sent.length, 1);
+  assert.equal(channels['announce-ch'].sent[0].components.length, 1);
+  const notify = commandInteraction({ commandName: 'notify' });
+  await service.handleInteraction(notify);
+  assert.match(notify.calls[0][1].content, /ON/);
+
+  // DMアクション自体をOFFにすると送らない
+  store.updateGuildSettings('g1', (s) => { s.dm.enabled = false; });
+  await service.handleAnnouncement({
+    id: 'dm-off', title: '送らないお知らせ', startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  await service.processDmQueue();
+  assert.equal(users['user-1'].sent.length, 1);
+});
+
+test('放送局イベントURLがDMに含まれ、通知投稿にもメンションが付かない', async (t) => {
+  const channels = { 'announce-ch': fakeChannel('announce-ch') };
+  const users = { 'user-1': fakeUser('user-1') };
+  const { service, store } = makeService(t, { env: ENV, channels, users });
+  store.load({ initialCursorMs: 0 });
+  store.setDmSubscription('g1', 'user-1', true);
+
+  const future = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  const jst = new Date(future.getTime() + 9 * 60 * 60 * 1000);
+  const title = `${jst.getUTCMonth() + 1}月${jst.getUTCDate()}日`
+    + `${jst.getUTCHours()}時${jst.getUTCMinutes()}分より「プロセカ放送局 テスト」`;
+  await service.handleAnnouncement({
+    id: 'broadcast-1', title, startAt: Date.now(),
+    browseType: 'internal', path: '',
+  });
+  await service.processDmQueue();
+  assert.equal(users['user-1'].sent.length, 1);
+  assert.match(users['user-1'].sent[0].content, /discord\.com\/events\/g1\/1/);
+  for (const message of channels['announce-ch'].sent) {
+    assert.doesNotMatch(message.content, /<@&|@here/);
+    assert.deepEqual(message.payload.allowedMentions, { parse: [] });
+  }
+  // ボタンは最新の放送局通知投稿だけに付いている
+  const withButton = channels['announce-ch'].sent
+    .filter((m) => m.components.length > 0);
+  assert.equal(withButton.length, 1);
+  assert.match(withButton[0].content, /Discordイベントを作成しました/);
 });
