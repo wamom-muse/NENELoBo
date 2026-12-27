@@ -246,18 +246,18 @@ test('新曲お知らせでランキングが開始し、再処理しても増�
   assert.equal(await service.handleAnnouncement(announcement), true);
   await service.tick();
   assert.equal(Object.keys(store.state.rankings).length, 1);
-  // ボード投稿1つ＋短い開始通知1つ
-  assert.equal(channels['ranking-ch'].sent.length, 2);
-  assert.match(channels['ranking-ch'].sent[0].content, /ランキングボード/);
-  assert.match(channels['ranking-ch'].sent[1].content, /新曲「新曲テスト」追加/);
-  assert.match(channels['ranking-ch'].sent[1].content, /投稿しよう/);
-  assert.ok(store.state.boards['g1:ranking-ch'].messageId);
+  // ボード投稿自体が開始通知を兼ねる（1曲1ボード）
+  assert.equal(channels['ranking-ch'].sent.length, 1);
+  assert.match(channels['ranking-ch'].sent[0].content, /新曲ランキング「新曲テスト」/);
+  assert.match(channels['ranking-ch'].sent[0].content, /投稿しよう/);
+  const rankingId = Object.keys(store.state.rankings)[0];
+  assert.ok(store.state.boards[rankingId].messageId);
 
   // 同じお知らせを再処理してもランキングも投稿も増えない
   assert.equal(await service.handleAnnouncement(announcement), true);
   await service.tick();
   assert.equal(Object.keys(store.state.rankings).length, 1);
-  assert.equal(channels['ranking-ch'].sent.length, 2);
+  assert.equal(channels['ranking-ch'].sent.length, 1);
 });
 
 test('マスター未更新の新曲は保留され、解決後に開始する', async (t) => {
@@ -431,36 +431,58 @@ async function setupTwoSongs(t, deps = {}) {
   };
 }
 
-test('複数曲でもボードは1投稿で、開始通知も集約される', async (t) => {
+test('複数曲は曲ごとに独立したボード投稿を持つ', async (t) => {
   const ctx = await setupTwoSongs(t);
   await ctx.service.tick();
   const sent = ctx.channels['ranking-ch'].sent;
-  assert.equal(sent.length, 2); // ボード + 集約開始通知
-  assert.match(sent[0].content, /開催中2曲/);
-  assert.match(sent[1].content, /新曲「曲A」追加/);
-  assert.match(sent[1].content, /新曲「曲B」追加/);
-  assert.equal(ctx.boardPayloads.length, 1);
-  assert.equal(ctx.boardPayloads[0].songs.length, 2);
+  assert.equal(sent.length, 2); // 曲Aボード + 曲Bボード（開始通知は兼ねる）
+  assert.match(sent[0].content, /新曲ランキング「曲A」/);
+  assert.match(sent[1].content, /新曲ランキング「曲B」/);
+  assert.equal(ctx.boardPayloads.length, 2);
+  assert.ok(ctx.boardPayloads.every((payload) => payload.songs.length === 1));
   assert.equal(ctx.boardPayloads[0].songs[0].jacket, 'jacket_a');
+  assert.equal(ctx.boardPayloads[1].songs[0].jacket, 'jacket_b');
+  const boards = Object.values(ctx.store.state.boards);
+  assert.equal(boards.length, 2);
+  assert.notEqual(boards[0].messageId, boards[1].messageId);
 
   // 差分が無ければボードを編集しない
   await ctx.service.tick();
   assert.equal(sent.length, 2);
   assert.equal(sent[0].edits.length, 0);
-  assert.equal(ctx.boardPayloads.length, 1);
+  assert.equal(sent[1].edits.length, 0);
+  assert.equal(ctx.boardPayloads.length, 2);
 
-  // エントリーが増えたら同じボード投稿を編集する
+  // 曲Aにエントリーが増えたら曲Aのボードだけを編集する
   ctx.entriesBySong['曲A'].push(
     rankingEntry('曲A', 'user-1', ctx.publishedAt + 120 * 1000));
   ctx.setNow(ctx.getNow() + 3 * 60 * 1000);
   await ctx.service.tick();
   assert.equal(sent.length, 2);
   assert.equal(sent[0].edits.length, 1);
-  assert.equal(ctx.boardPayloads.length, 2);
-  assert.equal(ctx.boardPayloads[1].songs[0].rows[0].name, 'わも');
+  assert.equal(sent[1].edits.length, 0);
+  assert.equal(ctx.boardPayloads.length, 3);
+  assert.equal(ctx.boardPayloads[2].songs[0].title, '曲A');
+  assert.equal(ctx.boardPayloads[2].songs[0].rows[0].name, 'わも');
 });
 
-test('リマインドは同期限で集約され、最終結果は曲ごとに出てボードが空になる', async (t) => {
+test('旧集約ボードは最初の曲のボードとして引き継がれる', async (t) => {
+  const ctx = await setupTwoSongs(t);
+  const channel = ctx.channels['ranking-ch'];
+  const legacy = await channel.send({ content: '旧集約ボード' });
+  ctx.store.state.boards['g1:ranking-ch'] = {
+    guildId: 'g1', channelId: 'ranking-ch',
+    messageId: legacy.id, lastHash: 'old', hasImage: true,
+  };
+  await ctx.service.tick();
+  // 旧ボードが曲A用に編集され、新規は曲B分だけ
+  assert.equal(channel.sent.length, 2);
+  assert.match(legacy.content, /新曲ランキング「曲A」/);
+  assert.equal(ctx.store.state.boards['g1:ranking-ch'], undefined);
+  assert.equal(Object.keys(ctx.store.state.boards).length, 2);
+});
+
+test('リマインドは集約され、終了時は各ボードが最終結果へ更新される', async (t) => {
   const ctx = await setupTwoSongs(t);
   await ctx.service.tick();
   const sent = ctx.channels['ranking-ch'].sent;
@@ -473,15 +495,23 @@ test('リマインドは同期限で集約され、最終結果は曲ごとに�
   assert.equal(reminders.length, 1);
   assert.match(reminders[0].content, /「曲A」/);
   assert.match(reminders[0].content, /「曲B」/);
+  // 各曲ボードへのリンクが入る
+  for (const ranking of rankings) {
+    const board = ctx.store.state.boards[ranking.id];
+    assert.match(reminders[0].content, new RegExp(board.messageId));
+  }
 
+  const sentBeforeFinal = sent.length;
   ctx.setNow(endMs + 60 * 1000);
   await ctx.service.tick();
-  const finals = sent.filter((m) => /ランキング終了/.test(m.content));
-  assert.equal(finals.length, 2);
+  // 最終結果は新規投稿ではなく各ボードの編集
+  assert.equal(sent.length, sentBeforeFinal);
   assert.ok(rankings.every((r) => r.phase === 'final'));
-  // ボードは削除されず「開催中なし」へ更新される
-  const board = sent[0];
-  assert.match(board.content, /開催中のランキングはないよ/);
+  assert.match(sent[0].content, /新曲ランキング終了「曲A」/);
+  assert.match(sent[1].content, /新曲ランキング終了「曲B」/);
+  const finalPayloads = ctx.boardPayloads.filter(
+    (payload) => payload.songs[0].phase === 'final');
+  assert.equal(finalPayloads.length, 2);
 });
 
 test('描画失敗時はテキスト版ボードへフォールバックする', async (t) => {
@@ -493,7 +523,7 @@ test('描画失敗時はテキスト版ボードへフォールバックする',
   await ctx.service.tick();
   const board = ctx.channels['ranking-ch'].sent[0];
   assert.match(board.content, /1位 <@user-1> 103\.00点/);
-  assert.equal(ctx.store.state.boards['g1:ranking-ch'].hasImage, false);
+  assert.ok(Object.values(ctx.store.state.boards).every((b) => b.hasImage === false));
 });
 
 test('自分の順位ボタンは本人だけに見える返信を返す', async (t) => {
@@ -503,11 +533,13 @@ test('自分の順位ボタンは本人だけに見える返信を返す', async
   await ctx.service.tick();
 
   const calls = [];
+  const boardA = ctx.channels['ranking-ch'].sent[0];
   const interaction = {
     guildId: 'g1',
     channelId: 'ranking-ch',
-    user: { id: 'user-1' },
-    member: { permissions: { has: () => false } },
+    message: { id: boardA.id },
+    user: { id: 'user-1', username: 'wamom' },
+    member: { displayName: 'わも', permissions: { has: () => false } },
     customId: 'annrank:myrank',
     isStringSelectMenu: () => false,
     isChannelSelectMenu: () => false,
@@ -521,8 +553,46 @@ test('自分の順位ボタンは本人だけに見える返信を返す', async
   await ctx.service.handleInteraction(interaction);
   assert.equal(calls[0][0], 'defer');
   assert.ok(calls[0][1].flags.length > 0); // ephemeral
-  assert.match(calls[1][1].content, /「曲A」: 1位 103\.00点/);
-  assert.match(calls[1][1].content, /「曲B」: 未参加/);
+  // そのボードの曲（曲A）だけの順位画像が付く
+  assert.match(calls[1][1].content, /あなたの順位/);
+  assert.equal(calls[1][1].files.length, 1);
+  const myPayload = ctx.boardPayloads.at(-1);
+  assert.equal(myPayload.mode, 'my-rank');
+  assert.equal(myPayload.songs.length, 1);
+  assert.equal(myPayload.songs[0].title, '曲A');
+  assert.equal(myPayload.songs[0].rows[0].rank, 1);
+  assert.ok(myPayload.songs[0].rows[0].segments.length > 0);
+});
+
+test('自分の順位は描画失敗時にその曲のテキストへフォールバックする', async (t) => {
+  const ctx = await setupTwoSongs(t, {
+    fetchBoardImageFn: async () => null,
+  });
+  ctx.entriesBySong['曲B'].push(
+    rankingEntry('曲B', 'user-1', ctx.publishedAt + 120 * 1000));
+  await ctx.service.tick();
+  const boardB = ctx.channels['ranking-ch'].sent[1];
+  const calls = [];
+  const interaction = {
+    guildId: 'g1',
+    channelId: 'ranking-ch',
+    message: { id: boardB.id },
+    user: { id: 'user-1', username: 'wamom' },
+    member: { displayName: 'わも', permissions: { has: () => false } },
+    customId: 'annrank:myrank',
+    isStringSelectMenu: () => false,
+    isChannelSelectMenu: () => false,
+    isRoleSelectMenu: () => false,
+    isButton: () => true,
+    isChatInputCommand: () => false,
+    async deferReply(payload) { calls.push(['defer', payload]); },
+    async editReply(payload) { calls.push(['edit', payload]); },
+    async reply(payload) { calls.push(['reply', payload]); },
+  };
+  await ctx.service.handleInteraction(interaction);
+  assert.match(calls[1][1].content, /「曲B」: 1位 103\.00点/);
+  assert.doesNotMatch(calls[1][1].content, /曲A/);
+  assert.equal(calls[1][1].files.length, 0);
 });
 
 function fakeUser(id, behavior = null) {
