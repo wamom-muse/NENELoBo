@@ -39,6 +39,15 @@ JACKET_Y_RANGES = ((0.0, 0.22), (0.08, 0.32), (0.18, 0.42))
 
 TITLE_OCR_Y_RANGE = (0.0, 0.35)
 
+# 広域OCRの検出キャンバス上限。EasyOCR既定は2560で、上35%全幅帯は
+# ほぼ常に上限まで拡大されて検出される（v15: title_wide_ocr寄与
+# dev 423ms・validation 401ms、発火19件で中央値約4.1秒）。
+# 曲名・難易度ラベルは帯の中で大きい文字のため、検出側だけ1920へ
+# 落としても文字高は十分残る想定。採用が落ちれば300件リプレイの
+# changed 0件ゲートで検出する。portrait帯OCRは小さい帯を拡大して
+# 読む経路のため対象外（既定のまま）。
+TITLE_WIDE_OCR_CANVAS_SIZE = 1920
+
 # portrait 追加フォールバック。実データ（dev+validation）では
 # ジャケット枠が x0.49〜0.67 / y0.26〜0.32 付近、曲情報が右寄り・
 # 中段にあり、上35%全幅OCRの最上部クラスタ選別では断片を
@@ -478,7 +487,8 @@ def run_wide_title_ocr(img, *, reader, analyze_title):
     with timing_stage("title_wide_ocr"):
         with timing_ocr_call(
                 "jp_en", "title_wide_fallback", shape=ocr_img.shape):
-            results = reader.readtext(ocr_img)
+            results = reader.readtext(
+                ocr_img, canvas_size=TITLE_WIDE_OCR_CANVAS_SIZE)
     selected = select_wide_title_tokens(
         results,
         image_width=w,
