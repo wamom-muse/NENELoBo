@@ -8,6 +8,7 @@ from ocr_speedup import (
     offset_positions,
     select_fuzzy_label_pair,
     should_skip_unsharp,
+    should_stop_lenient_recipes,
 )
 
 
@@ -144,6 +145,23 @@ class FuzzyLabelPairTest(unittest.TestCase):
         self.assertIsNotNone(pair)
         self.assertFalse(should_skip_unsharp(pair))
 
+
+
+class StopLenientRecipesTest(unittest.TestCase):
+    def test_stops_when_sum_matches_total(self):
+        self.assertTrue(should_stop_lenient_recipes(
+            [900, 50, 10, 5, 5], {970, 1200}))
+
+    def test_continues_when_sum_mismatches(self):
+        self.assertFalse(should_stop_lenient_recipes(
+            [900, 50, 10, 5, 6], {970, 1200}))
+
+    def test_never_stops_without_totals(self):
+        self.assertFalse(should_stop_lenient_recipes(
+            [900, 50, 10, 5, 5], set()))
+        self.assertFalse(should_stop_lenient_recipes(
+            [900, 50, 10, 5, 5], None))
+        self.assertFalse(should_stop_lenient_recipes([], {970}))
 
 
 if __name__ == "__main__":
