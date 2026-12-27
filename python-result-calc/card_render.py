@@ -347,10 +347,12 @@ def _stacked_bar(img, x, y, w, h, counts):
     img.paste(bar, (x, y), mask)
 
 
-def _base(height, title, subtitle=None, subtitle_phrase=None):
+def _base(height, title, subtitle=None, subtitle_phrase=None, panel=True):
     img = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([24, 24, WIDTH - 24, height - 24], 24, fill=CARD)
+    if panel:
+        draw.rounded_rectangle(
+            [24, 24, WIDTH - 24, height - 24], 24, fill=CARD)
     _draw_text(draw, (LEFT, 44), title, 40, TEXT, bold=True,
                max_width=RIGHT - LEFT)
     if subtitle:
@@ -961,7 +963,7 @@ def _draw_board_block(img, song, mode, y):
 def _render_ranking_board(payload):
     mode, songs, omitted, event_name = _validate_board_payload(payload)
     if not songs:
-        img, draw = _base(340, event_name)
+        img, draw = _base(340, event_name, panel=False)
         _draw_text(draw, (LEFT, 140), "開催中はないよ。",
                    34, TEXT, bold=True)
         _draw_text(draw, (LEFT, 204),
@@ -982,7 +984,9 @@ def _render_ranking_board(payload):
     blocks_h = sum(_board_block_height(song, mode) + 20 for song in songs)
     footer_h = 44 if omitted else 24
     height = header_h + blocks_h + footer_h
-    img, draw = _base(height, title)
+    # ボードは外側背景を均一にし、明るいパネルは置かない
+    # （曲ブロックの外枠だけで区切る）。
+    img, draw = _base(height, title, panel=False)
     y = header_h
     for song in songs:
         y = _draw_board_block(img, song, mode, y) + 20
@@ -1097,26 +1101,37 @@ def _draw_event_band(img, song, y):
 
 
 def _apply_event_decoration(img, event):
-    """通常カード画像へイベント仕様の装飾を足して返す。"""
-    strip_h = 72
-    bands_h = sum(_event_band_height(song) + 16 for song in event["songs"])
-    height = strip_h + img.height + bands_h + 16
+    """通常カード画像へイベント仕様の装飾を足して返す。
+
+    外側の背景は均一な BG にし、ヘッダー（イベント名＋開催中バッジ）と
+    下部の順位帯は明るいパネルなしで直接置く。比較的明るい CARD
+    パネルは「スコア・達成率」の本体部分だけにするため、通常カード
+    画像からは本体パネルの範囲（_base が描く [24, 24, WIDTH-24,
+    height-24]）だけを切り取って貼る。
+    """
+    body = img.crop((24, 24, WIDTH - 24, img.height - 24))
+    strip_h = 88  # ヘッダー（イベント名＋バッジ＋区切り線）の高さ
+    band_gap = 24  # 本体パネルと順位帯の間隔
+    bands_h = sum(_event_band_height(song) for song in event["songs"]) \
+        + 16 * (len(event["songs"]) - 1)
+    height = strip_h + body.height + band_gap + bands_h + 24
     out = Image.new("RGB", (WIDTH, height), BG)
+    out.paste(body, (24, strip_h))
     draw = ImageDraw.Draw(out)
-    draw.rounded_rectangle([24, 24, WIDTH - 24, height - 24], 24, fill=CARD)
-    out.paste(img, (0, strip_h))
-    draw = ImageDraw.Draw(out)
-    # 上部ストリップ: 左にイベント名、右上に開催中バッジ
-    _draw_text(draw, (LEFT, 38), event["name"], 32, TEXT, bold=True,
+    # ヘッダー: 左にイベント名、右上に開催中バッジ。区切り線は
+    # 順位帯と同じ LEFT〜RIGHT の幅に揃える。
+    _draw_text(draw, (LEFT, 36), event["name"], 32, TEXT, bold=True,
                max_width=RIGHT - LEFT - 180)
-    badge_w = _board_badge(draw, RIGHT, 34, "active")
-    del badge_w
-    draw.line([(LEFT, strip_h + 8), (RIGHT, strip_h + 8)],
+    _board_badge(draw, RIGHT, 32, "active")
+    draw.line([(LEFT, strip_h - 12), (RIGHT, strip_h - 12)],
               fill=TRACK, width=2)
-    y = strip_h + img.height + 8
-    for song in event["songs"]:
-        draw.line([(LEFT, y), (RIGHT, y)], fill=TRACK, width=2)
-        _draw_event_band(out, song, y + 16)
+    y = strip_h + body.height + band_gap
+    for index, song in enumerate(event["songs"]):
+        if index > 0:
+            draw = ImageDraw.Draw(out)
+            draw.line([(LEFT, y - 8), (RIGHT, y - 8)],
+                      fill=TRACK, width=2)
+        _draw_event_band(out, song, y)
         y += _event_band_height(song) + 16
     draw = ImageDraw.Draw(out)
     draw.rounded_rectangle(
