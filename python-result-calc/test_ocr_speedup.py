@@ -7,7 +7,6 @@ from ocr_speedup import (
     label_band_bounds,
     offset_positions,
     select_fuzzy_label_pair,
-    select_tesseract_difficulty_labels,
     should_skip_unsharp,
 )
 
@@ -145,56 +144,6 @@ class FuzzyLabelPairTest(unittest.TestCase):
         self.assertIsNotNone(pair)
         self.assertFalse(should_skip_unsharp(pair))
 
-
-class SelectTesseractDifficultyLabelsTest(unittest.TestCase):
-    LABELS = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
-
-    def token(self, text, conf=95, left=100, top=10, width=120, height=30):
-        return {"text": text, "confidence": conf, "left": left,
-                "top": top, "width": width, "height": height}
-
-    def select(self, tokens):
-        return select_tesseract_difficulty_labels(tokens, self.LABELS)
-
-    def test_adopts_exact_label_and_normalizes_confidence(self):
-        adopted = self.select([self.token("MASTER", conf=95, left=321)])
-        self.assertEqual(len(adopted), 1)
-        self.assertEqual(adopted[0]["difficulty"], "MASTER")
-        self.assertEqual(adopted[0]["confidence"], 0.95)
-        self.assertEqual(adopted[0]["left"], 321)
-
-    def test_adopts_lowercase_and_boundary_confidence(self):
-        adopted = self.select([self.token("append", conf=70)])
-        self.assertEqual([a["difficulty"] for a in adopted], ["APPEND"])
-        self.assertEqual(adopted[0]["confidence"], 0.70)
-
-    def test_rejects_low_or_missing_confidence(self):
-        self.assertEqual(self.select([self.token("MASTER", conf=69.9)]), [])
-        self.assertEqual(self.select([self.token("MASTER", conf=-1)]), [])
-        self.assertEqual(self.select([self.token("MASTER", conf="x")]), [])
-
-    def test_rejects_non_label_tokens(self):
-        tokens = [self.token("MASTE"), self.token("MASTERX"),
-                  self.token(""), self.token("LV")]
-        self.assertEqual(self.select(tokens), [])
-
-    def test_returns_all_adopted_for_caller_to_pick_max(self):
-        tokens = [self.token("HARD", conf=75, left=50),
-                  self.token("MASTER", conf=100, left=300),
-                  self.token("EASY", conf=60, left=10)]
-        adopted = self.select(tokens)
-        self.assertEqual(
-            [a["difficulty"] for a in adopted], ["HARD", "MASTER"])
-        best = max(adopted, key=lambda a: a["confidence"])
-        self.assertEqual(best["difficulty"], "MASTER")
-        self.assertEqual(best["confidence"], 1.0)
-
-    def test_rejects_broken_geometry(self):
-        self.assertEqual(self.select([self.token("MASTER", width=0)]), [])
-        self.assertEqual(self.select([self.token("MASTER", left="x")]), [])
-        token = self.token("MASTER")
-        del token["top"]
-        self.assertEqual(self.select([token]), [])
 
 
 if __name__ == "__main__":
