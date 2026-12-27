@@ -8,6 +8,10 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import {
+  ActionRowBuilder,
+  AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   GuildScheduledEventEntityType,
   GuildScheduledEventPrivacyLevel,
   MessageFlags,
@@ -21,7 +25,14 @@ import { fetchRankingEntries } from './dashboard-client.js';
 import {
   ACTION_LABELS,
   aggregateRanking,
+  boardDescription,
+  buildBoardPayload,
+  formatBoardContent,
+  formatBoardFallback,
+  formatMyRank,
   formatRankingMessage,
+  formatReminderNotice,
+  formatStartNotice,
   parseBroadcastTitle,
   parseEventTitle,
   parseMysekaiTitle,
@@ -30,6 +41,7 @@ import {
   rankingPeriod,
 } from './logic.js';
 import { loadSongIndex, resolveSong } from './master.js';
+import { ocrApiKeyHeaders, renderCardUrl } from '../result-card.js';
 import { AnnouncementRankingStore, canEnableAction } from './store.js';
 import { TARGETS, buildSettingsPanel } from './ui.js';
 
@@ -71,6 +83,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   let tickInFlight = null;
   let interval = null;
   const rankingLastFetchedAt = new Map();
+  const rankingRowsCache = new Map(); // rankingId -> rows
+  const fetchBoardImageFn = deps.fetchBoardImageFn || null;
 
   function initialCursorMs() {
     const now = nowFn();
@@ -309,6 +323,24 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
 
   // ---- ランキング ----
 
+  function boardKey(guildId, channelId) {
+    return `${guildId}:${channelId}`;
+  }
+
+  function boardUrl(board) {
+    if (!board?.messageId) return null;
+    return `https://discord.com/channels/${board.guildId}/${board.channelId}/${board.messageId}`;
+  }
+
+  function myRankRow() {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('annrank:myrank')
+        .setLabel('自分の順位')
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
+
   async function startRankingsForSong(pending, song) {
     const state = ensureLoaded();
     const publishedAtMs = song.publishedAt ?? pending.announcedAtMs;
@@ -321,27 +353,27 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       if (!settings.ranking.enabled || !settings.ranking.channelId) continue;
       const rankingId = `${guildId}:${pending.announcementId}:${song.id}`;
       if (state.rankings[rankingId]) continue;
-      const ranking = {
+      state.rankings[rankingId] = {
         id: rankingId,
         guildId,
         channelId: settings.ranking.channelId,
         announcementId: pending.announcementId,
         songId: song.id,
         songTitle: song.title,
+        jacket: song.jacket ?? null,
         difficulties: song.difficulties,
         startMs: period.startMs,
         endMs: period.endMs,
+        // 旧版の曲ごと投稿ID。ボード移行後は開始通知済み判定にだけ使う
         messageId: null,
         phase: 'active',
+        startNoticePostedAt: null,
         reminderPostedAt: null,
         finalPostedAt: null,
-        lastRenderedHash: null,
         exclusions: { keys: [], messageIds: [] },
         createdAt: new Date(nowFn()).toISOString(),
       };
-      state.rankings[rankingId] = ranking;
       store.save();
-      await refreshRanking(ranking, { force: true });
     }
   }
 
@@ -368,7 +400,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     store.save();
   }
 
-  async function renderRanking(ranking, phase) {
+  /** 集計してキャッシュする。dashboard 障害時は null（前回表示を維持）。 */
+  async function aggregateForRanking(ranking) {
     const entries = await fetchRankingEntriesFn({
       guildId: ranking.guildId,
       channelId: ranking.channelId,
@@ -378,82 +411,290 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     }, { env: config.env });
     if (!entries) return null;
     const rows = aggregateRanking(entries, ranking, ranking.exclusions);
-    return formatRankingMessage(ranking, rows, phase);
+    rankingRowsCache.set(ranking.id, rows);
+    rankingLastFetchedAt.set(ranking.id, nowFn());
+    return rows;
   }
 
-  async function postOrEditRankingMessage(ranking, content) {
-    const channel = await fetchChannel(ranking.channelId);
-    if (!channel) throw new Error(`ランキング投稿先が見つかりません: ${ranking.channelId}`);
-    const hash = createHash('sha256').update(content).digest('hex');
-    if (ranking.messageId) {
-      const message = await channel.messages?.fetch?.(ranking.messageId)
-        .catch(() => null);
-      if (message) {
-        if (ranking.lastRenderedHash !== hash) {
-          await message.edit({ content, allowedMentions: { parse: [] } });
-          ranking.lastRenderedHash = hash;
-          store.save();
-        }
-        return message;
-      }
-      ranking.messageId = null; // 削除されていたら再投稿する
+  function activeRankings(guildId = null, channelId = null) {
+    return Object.values(ensureLoaded().rankings)
+      .filter((r) => r.phase !== 'final')
+      .filter((r) => !guildId || r.guildId === String(guildId))
+      .filter((r) => !channelId || r.channelId === String(channelId))
+      .sort((a, b) => a.endMs - b.endMs);
+  }
+
+  async function resolveDisplayNames(guildId, userIds) {
+    const names = new Map();
+    let guild = null;
+    try {
+      guild = client.guilds.cache.get(guildId)
+        ?? await client.guilds.fetch(guildId);
+    } catch {
+      guild = null;
     }
-    const message = await channel.send({
-      content,
+    for (const userId of userIds) {
+      let member = guild?.members?.cache?.get?.(userId) ?? null;
+      if (!member && guild?.members?.fetch) {
+        member = await guild.members.fetch(userId).catch(() => null);
+      }
+      const name = member?.displayName || member?.user?.username;
+      names.set(userId, name || `参加者${String(userId).slice(-4)}`);
+    }
+    return names;
+  }
+
+  /** ボード画像を python-result-calc で描画する。失敗時は null。 */
+  async function fetchBoardImage(payload, description) {
+    if (fetchBoardImageFn) return fetchBoardImageFn(payload, description);
+    try {
+      const res = await fetchImpl(renderCardUrl(config.ocrApiUrl), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...ocrApiKeyHeaders(config.env),
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        logger.error(`[announcement-ranking] ボード描画に失敗: HTTP ${res.status}`);
+        return null;
+      }
+      const buffer = Buffer.from(await res.arrayBuffer());
+      if (!buffer.length) return null;
+      return new AttachmentBuilder(buffer, {
+        name: 'ranking-board.png',
+        description,
+      });
+    } catch (err) {
+      logger.error('[announcement-ranking] ボード描画に失敗:', err);
+      return null;
+    }
+  }
+
+  /**
+   * ギルド＋チャンネルごとのボード投稿を1つだけ維持する。
+   * 内容ハッシュが同じで画像も付いている間は編集しない。
+   */
+  async function updateBoard(guildId, channelId, items) {
+    const state = ensureLoaded();
+    const key = boardKey(guildId, channelId);
+    const board = state.boards[key] ?? {
+      guildId, channelId, messageId: null, lastHash: null, hasImage: false,
+    };
+    state.boards[key] = board;
+
+    const userIds = [...new Set(items.flatMap(
+      ({ rows }) => rows.slice(0, 10).map((row) => row.userId)))];
+    const displayNames = await resolveDisplayNames(guildId, userIds);
+    const payload = buildBoardPayload(items, displayNames);
+    const content = formatBoardContent(items);
+    const hash = createHash('sha256')
+      .update(JSON.stringify({ payload, content }))
+      .digest('hex');
+
+    const channel = await fetchChannel(channelId);
+    if (!channel) {
+      throw new Error(`ランキング投稿先が見つかりません: ${channelId}`);
+    }
+    let message = null;
+    if (board.messageId) {
+      message = await channel.messages?.fetch?.(board.messageId)
+        .catch(() => null);
+      if (!message) board.messageId = null; // 削除されていたら再投稿する
+    }
+    if (message && board.lastHash === hash && board.hasImage) {
+      return message; // 差分なし。編集スパムを避ける
+    }
+
+    const image = await fetchBoardImage(payload, boardDescription(items));
+    const body = {
+      content: image ? content : formatBoardFallback(items),
+      files: image ? [image] : [],
+      attachments: [],
+      components: [myRankRow()],
       allowedMentions: { parse: [] },
-    });
-    ranking.messageId = message.id;
-    ranking.lastRenderedHash = hash;
+    };
+    if (message) {
+      await message.edit(body);
+    } else {
+      message = await channel.send(body);
+      board.messageId = message.id;
+    }
+    board.lastHash = hash;
+    board.hasImage = Boolean(image);
+    board.updatedAt = new Date(nowFn()).toISOString();
     store.save();
     return message;
   }
 
-  async function refreshRanking(ranking, { force = false } = {}) {
-    const now = nowFn();
-    const lastFetched = rankingLastFetchedAt.get(ranking.id) ?? 0;
-    const finalDue = now > ranking.endMs && ranking.phase !== 'final';
-    const reminderDue = !finalDue
-      && ranking.phase === 'active'
-      && now >= ranking.endMs - REMINDER_BEFORE_MS;
-    if (!force && !finalDue && !reminderDue
-        && now - lastFetched < RANKING_FETCH_INTERVAL_MS) {
-      return;
+  function groupByBoard(rankings) {
+    const groups = new Map();
+    for (const ranking of rankings) {
+      const key = boardKey(ranking.guildId, ranking.channelId);
+      if (!groups.has(key)) {
+        groups.set(key, {
+          guildId: ranking.guildId,
+          channelId: ranking.channelId,
+          rankings: [],
+        });
+      }
+      groups.get(key).rankings.push(ranking);
     }
-    rankingLastFetchedAt.set(ranking.id, now);
-    const phase = finalDue ? 'final' : reminderDue ? 'reminder' : 'active';
-    const content = await renderRanking(ranking, phase);
-    if (!content) return; // dashboard 障害時は前回表示を維持
-
-    const channel = await fetchChannel(ranking.channelId);
-    if (!channel) {
-      logger.error(`[announcement-ranking] ランキング投稿先が見つかりません: ${ranking.channelId}`);
-      return;
-    }
-    await postOrEditRankingMessage(ranking, content);
-
-    if (reminderDue && !ranking.reminderPostedAt) {
-      await channel.send({ content, allowedMentions: { parse: [] } });
-      ranking.reminderPostedAt = new Date(now).toISOString();
-      ranking.phase = 'reminded';
-      store.save();
-    }
-    if (finalDue && !ranking.finalPostedAt) {
-      await channel.send({ content, allowedMentions: { parse: [] } });
-      ranking.finalPostedAt = new Date(now).toISOString();
-      ranking.phase = 'final';
-      store.save();
-    }
+    return groups;
   }
 
-  async function refreshRankings() {
+  async function refreshRankings({ force = false } = {}) {
     const state = ensureLoaded();
-    for (const ranking of Object.values(state.rankings)) {
-      if (ranking.phase === 'final') continue;
+    const now = nowFn();
+    const rankings = activeRankings();
+    const fetched = new Set();
+    // ボード集約より前に作られたランキングへジャケットを補完する
+    if (rankings.some((r) => !r.jacket)) {
       try {
-        await refreshRanking(ranking);
+        const index = await loadSongIndexFn();
+        let changed = false;
+        for (const ranking of rankings) {
+          if (ranking.jacket) continue;
+          const song = resolveSong(index, ranking.songTitle);
+          if (song?.jacket) {
+            ranking.jacket = song.jacket;
+            changed = true;
+          }
+        }
+        if (changed) store.save();
+      } catch {
+        /* ジャケット無しでもボードは描ける */
+      }
+    }
+
+    for (const ranking of rankings) {
+      const finalDue = now > ranking.endMs;
+      const reminderDue = !finalDue && !ranking.reminderPostedAt
+        && now >= ranking.endMs - REMINDER_BEFORE_MS;
+      const lastFetched = rankingLastFetchedAt.get(ranking.id) ?? 0;
+      const due = force || finalDue || reminderDue
+        || !rankingRowsCache.has(ranking.id)
+        || now - lastFetched >= RANKING_FETCH_INTERVAL_MS;
+      if (!due) continue;
+      try {
+        const rows = await aggregateForRanking(ranking);
+        if (rows) fetched.add(ranking.id);
       } catch (err) {
         logger.error(
-          `[announcement-ranking] ランキング更新に失敗（${ranking.id}）:`, err);
+          `[announcement-ranking] ランキング集計に失敗（${ranking.id}）:`, err);
+      }
+    }
+
+    // 終了した曲は最終結果を1回投稿してからボードから外す
+    for (const ranking of rankings) {
+      if (now <= ranking.endMs || ranking.finalPostedAt) continue;
+      if (!fetched.has(ranking.id)) {
+        continue; // 最新集計が取れるまで最終投稿を保留する
+      }
+      try {
+        const channel = await fetchChannel(ranking.channelId);
+        if (!channel) throw new Error('投稿先チャンネルが見つかりません');
+        const rows = rankingRowsCache.get(ranking.id) ?? [];
+        await channel.send({
+          content: formatRankingMessage(ranking, rows, 'final'),
+          allowedMentions: { parse: [] },
+        });
+        ranking.finalPostedAt = new Date(now).toISOString();
+        ranking.phase = 'final';
+        store.save();
+      } catch (err) {
+        logger.error(
+          `[announcement-ranking] 最終結果の投稿に失敗（${ranking.id}）:`, err);
+      }
+    }
+
+    // ボード集約（開催中が無くなった既存ボードも空状態へ更新する）
+    const remaining = activeRankings();
+    const groups = groupByBoard(remaining);
+    for (const board of Object.values(state.boards)) {
+      const key = boardKey(board.guildId, board.channelId);
+      if (!groups.has(key) && board.messageId) {
+        groups.set(key, {
+          guildId: board.guildId, channelId: board.channelId, rankings: [],
+        });
+      }
+    }
+    const boardMessages = new Map();
+    for (const [key, group] of groups) {
+      const items = group.rankings
+        .filter((r) => rankingRowsCache.has(r.id))
+        .map((r) => ({ ranking: r, rows: rankingRowsCache.get(r.id) }));
+      // 集計が一度も成功していない曲だけの場合は、空のボードを
+      // 先に作らず次回再試行する（既存ボードがある場合は更新する）
+      if (group.rankings.length && !items.length
+          && !state.boards[key]?.messageId) {
+        continue;
+      }
+      try {
+        const message = await updateBoard(
+          group.guildId, group.channelId, items);
+        boardMessages.set(key, message);
+      } catch (err) {
+        logger.error(
+          `[announcement-ranking] ボード更新に失敗（${key}）:`, err);
+      }
+    }
+
+    // 開始通知（同時開始は1投稿へ集約。旧版の曲ごと投稿がある分は済み扱い）
+    const startGroups = groupByBoard(remaining.filter(
+      (r) => !r.startNoticePostedAt && !r.messageId));
+    for (const [key, group] of startGroups) {
+      try {
+        const channel = await fetchChannel(group.channelId);
+        if (!channel) throw new Error('投稿先チャンネルが見つかりません');
+        await channel.send({
+          content: formatStartNotice(
+            group.rankings, boardUrl(state.boards[key])),
+          allowedMentions: { parse: [] },
+        });
+        for (const ranking of group.rankings) {
+          ranking.startNoticePostedAt = new Date(now).toISOString();
+        }
+        store.save();
+      } catch (err) {
+        logger.error(
+          `[announcement-ranking] 開始通知に失敗（${key}）:`, err);
+      }
+    }
+
+    // リマインド（同期限の複数曲は1投稿へ集約）
+    const reminderRankings = remaining.filter((r) => (
+      !r.reminderPostedAt
+      && now <= r.endMs
+      && now >= r.endMs - REMINDER_BEFORE_MS
+    ));
+    const reminderGroups = new Map();
+    for (const ranking of reminderRankings) {
+      const key = `${boardKey(ranking.guildId, ranking.channelId)}:${ranking.endMs}`;
+      if (!reminderGroups.has(key)) reminderGroups.set(key, []);
+      reminderGroups.get(key).push(ranking);
+    }
+    for (const group of reminderGroups.values()) {
+      const first = group[0];
+      try {
+        const channel = await fetchChannel(first.channelId);
+        if (!channel) throw new Error('投稿先チャンネルが見つかりません');
+        await channel.send({
+          content: formatReminderNotice(
+            group,
+            boardUrl(state.boards[boardKey(first.guildId, first.channelId)]),
+          ),
+          allowedMentions: { parse: [] },
+        });
+        for (const ranking of group) {
+          ranking.reminderPostedAt = new Date(now).toISOString();
+          if (ranking.phase === 'active') ranking.phase = 'reminded';
+        }
+        store.save();
+      } catch (err) {
+        logger.error('[announcement-ranking] リマインドに失敗:', err);
       }
     }
   }
@@ -588,11 +829,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       }
     }
     store.save();
-    for (const ranking of rankings) {
-      await refreshRanking(ranking, { force: true }).catch((err) => {
-        logger.error('[announcement-ranking] 除外後の更新に失敗:', err);
-      });
-    }
+    await refreshRankings({ force: true }).catch((err) => {
+      logger.error('[announcement-ranking] 除外後の更新に失敗:', err);
+    });
     await replyEphemeral(
       interaction,
       exclude
@@ -607,6 +846,29 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         || interaction.isChannelSelectMenu?.()
         || interaction.isRoleSelectMenu?.()
         || interaction.isButton?.();
+      if (isComponent && interaction.customId === 'annrank:myrank') {
+        if (!interaction.guildId) return;
+        ensureLoaded();
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        let rankings = activeRankings(
+          interaction.guildId, interaction.channelId);
+        if (!rankings.length) {
+          rankings = activeRankings(interaction.guildId);
+        }
+        const items = [];
+        for (const ranking of rankings) {
+          let rows = rankingRowsCache.get(ranking.id);
+          if (!rows) {
+            rows = await aggregateForRanking(ranking).catch(() => null);
+          }
+          if (rows) items.push({ ranking, rows });
+        }
+        await interaction.editReply({
+          content: formatMyRank(items, interaction.user.id),
+          allowedMentions: { parse: [] },
+        });
+        return;
+      }
       if (isComponent && interaction.customId?.startsWith('annrank:')) {
         if (!interaction.guildId || !isAdmin(interaction)) {
           await replyEphemeral(interaction, 'この操作は管理者のみだよ。');
@@ -640,10 +902,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
           return;
         }
         const lines = active.map((r) => {
-          const link = r.messageId
-            ? `https://discord.com/channels/${r.guildId}/${r.channelId}/${r.messageId}`
-            : '（投稿準備中）';
-          return `「${r.songTitle}」 ${link}`;
+          const link = boardUrl(
+            ensureLoaded().boards[boardKey(r.guildId, r.channelId)]);
+          return `「${r.songTitle}」 ${link ?? '（ボード投稿準備中）'}`;
         });
         await replyEphemeral(interaction, lines.join('\n'));
       } else if (subcommand === 'exclude') {
