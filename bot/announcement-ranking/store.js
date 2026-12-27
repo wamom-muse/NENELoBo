@@ -9,8 +9,10 @@ export function defaultGuildSettings() {
     announcement: {
       enabled: false,
       channelId: null,
-      mention: { type: 'here', roleId: null },
     },
+    // お知らせDM通知。購読はユーザー単位のオプトインで既定OFF。
+    // アクション自体は既定ON（購読者がいる場合に送る）。
+    dm: { enabled: true },
     broadcast: { enabled: false, voiceChannelId: null },
     spoiler: {
       enabled: false,
@@ -45,7 +47,6 @@ export function migrateEnvSettings(env = process.env) {
   const guildIds = parseIdList(env.GUILD_ID);
   const channelIds = parseIdList(env.ANNOUNCEMENT_CHANNEL_ID);
   const eventChannelIds = parseIdList(env.EVENT_CHANNEL_ID);
-  const roleIds = parseIdList(env.ANNOUNCEMENT_ROLE_IDS);
   const guilds = {};
 
   const ensure = (guildId) => {
@@ -56,15 +57,14 @@ export function migrateEnvSettings(env = process.env) {
   guildIds.forEach((guildId, i) => {
     const settings = ensure(guildId);
     const channelId = cleanId(channelIds[i]);
-    const roleId = cleanId(roleIds[i]);
     settings.announcement = {
       enabled: Boolean(channelId),
       channelId,
-      // 旧仕様: ロールIDが無い/0 なら @here
-      mention: roleId
-        ? { type: 'role', roleId }
-        : { type: 'here', roleId: null },
     };
+    // 旧 ANNOUNCEMENT_ROLE_IDS のメンション先は移行しない。
+    // DM購読は本人のオプトインが前提で、ロール保持者を
+    // 自動で宛先にはしない。
+    settings.dm = { enabled: true };
     const voiceChannelId = cleanId(eventChannelIds[i]);
     settings.broadcast = {
       enabled: Boolean(voiceChannelId),
@@ -107,24 +107,28 @@ export function emptyState() {
     rankings: {},
     // `${guildId}:${channelId}` -> { guildId, channelId, messageId, lastHash, hasImage }
     boards: {},
+    // guildId -> { userId: { enabled, updatedAt } }
+    dmSubscriptions: {},
+    // `${announcementId}:${guildId}` -> DM送信記録（再起動後の再開用）
+    dmDeliveries: {},
+    // `${guildId}:${channelId}` -> 購読ボタンが付いている最新投稿
+    dmButtonMessages: {},
+    // ボタン除去に失敗した旧投稿（次回に再試行する）
+    dmButtonStale: [],
   };
 }
 
 function normalizeGuildSettings(raw) {
   const base = defaultGuildSettings();
   if (!raw || typeof raw !== 'object') return base;
-  for (const key of ['announcement', 'broadcast', 'spoiler', 'mysekai', 'ranking']) {
+  for (const key of ['announcement', 'dm', 'broadcast', 'spoiler', 'mysekai', 'ranking']) {
     if (raw[key] && typeof raw[key] === 'object') {
       base[key] = { ...base[key], ...raw[key] };
       base[key].enabled = base[key].enabled === true;
     }
   }
-  if (raw.announcement?.mention && typeof raw.announcement.mention === 'object') {
-    base.announcement.mention = {
-      ...base.announcement.mention,
-      ...raw.announcement.mention,
-    };
-  }
+  // 旧設定の announcement.mention は無視して落とす
+  delete base.announcement.mention;
   base.updatedBy = raw.updatedBy ?? null;
   base.updatedAt = raw.updatedAt ?? null;
   return base;
@@ -137,6 +141,8 @@ export function canEnableAction(settings, action) {
       return settings.announcement.channelId
         ? { ok: true }
         : { ok: false, reason: 'お知らせ投稿先チャンネルが未設定だよ' };
+    case 'dm':
+      return { ok: true };
     case 'broadcast':
       return settings.broadcast.voiceChannelId
         ? { ok: true }
@@ -197,6 +203,21 @@ export class AnnouncementRankingStore {
       if (!this.state.boards || typeof this.state.boards !== 'object') {
         this.state.boards = {};
       }
+      if (!this.state.dmSubscriptions
+          || typeof this.state.dmSubscriptions !== 'object') {
+        this.state.dmSubscriptions = {};
+      }
+      if (!this.state.dmDeliveries
+          || typeof this.state.dmDeliveries !== 'object') {
+        this.state.dmDeliveries = {};
+      }
+      if (!this.state.dmButtonMessages
+          || typeof this.state.dmButtonMessages !== 'object') {
+        this.state.dmButtonMessages = {};
+      }
+      if (!Array.isArray(this.state.dmButtonStale)) {
+        this.state.dmButtonStale = [];
+      }
       const guilds = {};
       for (const [guildId, raw] of Object.entries(this.state.guilds ?? {})) {
         guilds[guildId] = normalizeGuildSettings(raw);
@@ -250,5 +271,31 @@ export class AnnouncementRankingStore {
     settings.updatedAt = new Date().toISOString();
     this.save();
     return settings;
+  }
+
+  /** DM購読状態。未登録はOFF（オプトイン前提）。 */
+  isDmSubscribed(guildId, userId) {
+    return this.state.dmSubscriptions?.[String(guildId)]?.[String(userId)]
+      ?.enabled === true;
+  }
+
+  setDmSubscription(guildId, userId, enabled) {
+    const gid = String(guildId);
+    const uid = String(userId);
+    this.state.dmSubscriptions ??= {};
+    this.state.dmSubscriptions[gid] ??= {};
+    this.state.dmSubscriptions[gid][uid] = {
+      enabled: Boolean(enabled),
+      updatedAt: new Date().toISOString(),
+    };
+    this.save();
+    return Boolean(enabled);
+  }
+
+  dmSubscribers(guildId) {
+    const entries = this.state.dmSubscriptions?.[String(guildId)] ?? {};
+    return Object.entries(entries)
+      .filter(([, v]) => v?.enabled === true)
+      .map(([userId]) => userId);
   }
 }
