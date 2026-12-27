@@ -28,7 +28,8 @@ test('.env移行: ネタバレとマイセカイはOFF、他は現行維持', ()
     MYSEKAI_TITLE_CHANNEL: 'mc',
   });
   assert.equal(guilds.g1.announcement.enabled, true);
-  assert.deepEqual(guilds.g1.announcement.mention, { type: 'role', roleId: 'r1' });
+  assert.equal('mention' in guilds.g1.announcement, false);
+  assert.equal(guilds.g1.dm.enabled, true);
   assert.equal(guilds.g1.broadcast.enabled, true);
   assert.equal(guilds.g1.spoiler.enabled, false);
   assert.equal(guilds.g1.spoiler.channelId, 'sc');
@@ -36,8 +37,8 @@ test('.env移行: ネタバレとマイセカイはOFF、他は現行維持', ()
   assert.equal(guilds.g1.mysekai.channelId, 'mc');
   assert.equal(guilds.g1.ranking.enabled, false);
   assert.equal(guilds.g1.ranking.channelId, null);
-  // 2つ目のギルドはロール0で@here、開催VC無しで放送局OFF
-  assert.deepEqual(guilds.g2.announcement.mention, { type: 'here', roleId: null });
+  // 2つ目のギルドは開催VC無しで放送局OFF。旧ロールIDは移行しない
+  assert.equal('mention' in guilds.g2.announcement, false);
   assert.equal(guilds.g2.broadcast.enabled, false);
 });
 
@@ -78,4 +79,43 @@ test('壊れた状態ファイルは退避して初期化する', (t) => {
   assert.equal(store.state.cursorMs, 42);
   const files = fs.readdirSync(dir);
   assert.ok(files.some((f) => f.startsWith('state.json.broken-')));
+});
+
+test('DM購読は既定OFFで、ON/OFFが永続化される', (t) => {
+  const dir = tempDir(t);
+  const store = new AnnouncementRankingStore(dir, { env: {} });
+  store.load({ initialCursorMs: 0 });
+  assert.equal(store.isDmSubscribed('g1', 'user-1'), false);
+  assert.deepEqual(store.dmSubscribers('g1'), []);
+  store.setDmSubscription('g1', 'user-1', true);
+  store.setDmSubscription('g1', 'user-2', true);
+  store.setDmSubscription('g1', 'user-2', false);
+  assert.deepEqual(store.dmSubscribers('g1'), ['user-1']);
+
+  const reloaded = new AnnouncementRankingStore(dir, { env: {} });
+  reloaded.load({ initialCursorMs: 0 });
+  assert.equal(reloaded.isDmSubscribed('g1', 'user-1'), true);
+  assert.equal(reloaded.isDmSubscribed('g1', 'user-2'), false);
+});
+
+test('旧設定のmentionが残っていても無視して読める', (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
+    version: 1,
+    cursorMs: 0,
+    guilds: {
+      g1: {
+        announcement: {
+          enabled: true,
+          channelId: 'c1',
+          mention: { type: 'role', roleId: 'r1' },
+        },
+      },
+    },
+  }));
+  const store = new AnnouncementRankingStore(dir, { env: {} });
+  store.load({ initialCursorMs: 0 });
+  assert.equal(store.guildSettings('g1').announcement.channelId, 'c1');
+  assert.equal('mention' in store.guildSettings('g1').announcement, false);
+  assert.equal(store.guildSettings('g1').dm.enabled, true);
 });
