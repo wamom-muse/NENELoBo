@@ -717,7 +717,8 @@ def record_label_retry_attempt(index, elapsed_ms, perfect_count,
 
 def record_counts_tesseract(reason, *, min_confidence=None,
                             sum_match=None, adopt_path=None,
-                            attempts=None, retry_adopted=None):
+                            attempts=None, retry_adopted=None,
+                            context="counts"):
     """判定数tesseract先行の結果を trace 有効時だけ記録する。
 
     記録するのは理由（adopted / fewer_than_5 / invalid_values /
@@ -731,7 +732,7 @@ def record_counts_tesseract(reason, *, min_confidence=None,
         collector.counts_tesseract(
             reason, min_confidence=min_confidence, sum_match=sum_match,
             adopt_path=adopt_path, attempts=attempts,
-            retry_adopted=retry_adopted)
+            retry_adopted=retry_adopted, context=context)
 
 
 def record_counts_lenient_early_stop(
@@ -952,7 +953,8 @@ class TraceCollector:
 
     def counts_tesseract(self, reason, *, min_confidence=None,
                          sum_match=None, adopt_path=None,
-                         attempts=None, retry_adopted=None):
+                         attempts=None, retry_adopted=None,
+                         context="counts"):
         """判定数tesseract先行の理由・採用経路・最小confidence・合計一致だけを蓄積する。"""
         try:
             if reason not in (
@@ -981,6 +983,9 @@ class TraceCollector:
                 "retry_adopted": (
                     retry_adopted
                     if isinstance(retry_adopted, bool) else None),
+                "context": (
+                    context if context in ("counts", "versus")
+                    else "counts"),
             })
         except Exception:
             pass
