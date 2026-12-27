@@ -120,6 +120,94 @@ class TitleArbitrationTest(unittest.TestCase):
         self.assertFalse(result["conflict"])
 
 
+class JacketVeryStrongSkipTest(unittest.TestCase):
+    def skip(self, candidates, *, jacket_title="Song A",
+             is_portrait=False, label_difficulty="MASTER"):
+        return trace_logic.should_skip_song_block_ocr(
+            jacket_title=jacket_title,
+            jacket_candidates=candidates,
+            is_portrait=is_portrait,
+            label_difficulty=label_difficulty)
+
+    def candidates(self, distance, margin):
+        return [
+            {"title": "Song A", "distance": distance},
+            {"title": "Song B", "distance": distance + margin},
+        ]
+
+    def test_boundary_distance_and_margin(self):
+        self.assertTrue(self.skip(self.candidates(6, 12)))
+        self.assertTrue(self.skip(self.candidates(0, 20)))
+        self.assertFalse(self.skip(self.candidates(7, 12)))
+        self.assertFalse(self.skip(self.candidates(6, 11)))
+
+    def test_missing_jacket_or_candidates_do_not_skip(self):
+        self.assertFalse(self.skip(
+            self.candidates(6, 12), jacket_title=None))
+        self.assertFalse(self.skip([]))
+        self.assertFalse(self.skip(None))
+        # 採用曲名が候補に無い場合は省略しない
+        self.assertFalse(self.skip(
+            [{"title": "Song B", "distance": 0},
+             {"title": "Song C", "distance": 20}]))
+        # 他候補が無く margin が取れない場合は省略しない
+        self.assertFalse(self.skip([{"title": "Song A", "distance": 0}]))
+
+    def test_same_title_candidates_excluded_from_margin(self):
+        # 同名候補は margin 計算から除く（仲裁と同じ定義）
+        self.assertTrue(self.skip([
+            {"title": "Song A", "distance": 6},
+            {"title": "Song A", "distance": 7},
+            {"title": "Song B", "distance": 18},
+        ]))
+        self.assertFalse(self.skip([
+            {"title": "Song A", "distance": 6},
+            {"title": "Song A", "distance": 7},
+            {"title": "Song B", "distance": 17},
+        ]))
+
+    def test_portrait_and_missing_label_do_not_skip(self):
+        self.assertFalse(self.skip(
+            self.candidates(6, 12), is_portrait=True))
+        # ラベル候補なし・拮抗（select_label_difficulty が None）では
+        # 全文OCRの難易度情報が要るため省略しない
+        self.assertFalse(self.skip(
+            self.candidates(6, 12), label_difficulty=None))
+
+    def test_very_strong_jacket_wins_arbitration_regardless_of_ocr(self):
+        # 省略の根拠: very strong 帯では OCR の強弱によらず
+        # 最終曲名がジャケットになる
+        for ocr_title, ocr_reason in (
+                ("Song B", "levenshtein_close"),
+                ("Song B", "unique_phrase"),
+                ("Song B", "two_char_phrase"),
+                ("Song B", "levenshtein_threshold"),
+                (None, None)):
+            result = trace_logic.arbitrate_title_candidates(
+                jacket_title="Song A",
+                jacket_candidates=self.candidates(6, 12),
+                ocr_title=ocr_title,
+                ocr_reason=ocr_reason,
+                ocr_candidates=[{
+                    "title": "Song B", "method": "levenshtein",
+                    "distance": 0,
+                }] if ocr_title else [])
+            self.assertEqual(result["selected"], "Song A", ocr_reason)
+
+    def test_skip_flag_recorded_without_title_text(self):
+        collector = trace_logic.TraceCollector(
+            image_sha256="c" * 64, width=1000, height=500,
+            assets_dir="/nonexistent-assets")
+        collector.flag(
+            "song_block_ocr_skip_jacket_very_strong",
+            executed=True, adopted=True)
+        record = collector.finalize(
+            [{"player": 1}], screen_type="single")
+        flag = record["performance"]["fallbacks"][
+            "song_block_ocr_skip_jacket_very_strong"]
+        self.assertEqual(flag, {"executed": True, "adopted": True})
+
+
 class OcrTotalNotesValidationTest(unittest.TestCase):
     CHARTS = {
         "Song A": {"MASTER": 100, "EXPERT": 80},
