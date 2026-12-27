@@ -36,6 +36,10 @@ export function resolveAnnouncementRankingConfig(env = process.env) {
     guildIds: parseIdList(env.ANNOUNCEMENT_RANKING_GUILD_IDS),
     // ランキングボード画像の描画先（python-result-calc /render-card）
     ocrApiUrl: env.OCR_API_URL || 'http://python-result-calc:53744/ocr',
+    // DM送信間隔（短時間に大量のDMを開かないため。既定1秒/人）
+    dmIntervalMs: Number.parseInt(env.ANNOUNCEMENT_DM_INTERVAL_MS, 10) >= 0
+      ? Number.parseInt(env.ANNOUNCEMENT_DM_INTERVAL_MS, 10)
+      : 1000,
     env,
   };
 }
