@@ -214,6 +214,33 @@ class DetectPositionsTest(unittest.TestCase):
             [(a["scope"], a["index"]) for a in attempts],
             [("band", 0), ("band", 1), ("band", 2), ("full", 0)])
 
+    def test_retry_full_limited_to_first_5_params(self):
+        original = result_calc.preprocess_image_for_ocr
+        result_calc.preprocess_image_for_ocr = (
+            lambda image, *args, **kwargs: image)
+        try:
+            # 初期検出＋帯3種＋全画面5種が全て空振りしたら打ち切る
+            _stubs["pytesseract"].queue = [ocr_details([])] * 9
+            collector = trace_logic.TraceCollector(
+                image_sha256="e" * 64, width=1920, height=1080,
+                assets_dir="/nonexistent-assets")
+            with trace_logic.timing_collector_context(collector):
+                perfects, misses = (
+                    result_calc.extract_perfect_miss_positions(
+                        self.image))
+        finally:
+            result_calc.preprocess_image_for_ocr = original
+        self.assertEqual((perfects, misses), ([], []))
+        self.assertEqual(_stubs["pytesseract"].calls, 9)
+        record = collector.finalize(
+            [{"player": 1}], screen_type="single")
+        attempts = record["performance"]["label_retry_attempts"]
+        self.assertEqual(
+            [(a["scope"], a["index"]) for a in attempts],
+            [("band", 0), ("band", 1), ("band", 2),
+             ("full", 0), ("full", 1), ("full", 2),
+             ("full", 3), ("full", 4)])
+
 
 class ExtractAllLabelPositionsTest(unittest.TestCase):
     """黒塗りループの打ち切り（同一画像の再検出省略）を確認する。"""
