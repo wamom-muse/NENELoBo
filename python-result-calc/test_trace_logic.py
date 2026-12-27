@@ -208,6 +208,123 @@ class JacketVeryStrongSkipTest(unittest.TestCase):
         self.assertEqual(flag, {"executed": True, "adopted": True})
 
 
+class JacketFrameCropStartTest(unittest.TestCase):
+    # 2560x1170、枠 x270-443 / y22-195（マルチ実例と同程度の位置）
+    FRAME = (270, 22, 443, 195)
+
+    def crop_start(self, *, jacket_title=None, candidates=None,
+                   crop_info="default", is_portrait=False,
+                   width=2560, height=1170):
+        if crop_info == "default":
+            crop_info = {
+                "method": "pink_frame_mask",
+                "failure_reason": None,
+                "frame_bbox": self.FRAME,
+            }
+        return trace_logic.jacket_frame_song_block_crop_start(
+            jacket_title=jacket_title,
+            jacket_candidates=candidates or [],
+            jacket_crop_info=crop_info,
+            image_width=width,
+            image_height=height,
+            is_portrait=is_portrait)
+
+    def candidates(self, distance, margin):
+        return [
+            {"title": "Song A", "distance": distance},
+            {"title": "Song B", "distance": distance + margin},
+        ]
+
+    def test_frame_right_edge_minus_pad(self):
+        # 443 - 0.015*2560 = 443 - 38.4 → 404
+        self.assertEqual(self.crop_start(), 404)
+
+    def test_unmatched_jacket_still_uses_frame(self):
+        # 照合不成立（曲名None）でも枠位置だけは代替に使える
+        self.assertEqual(
+            self.crop_start(jacket_title=None,
+                            candidates=self.candidates(20, 2)),
+            404)
+        # 採用はあるが very strong でない場合も省略できる
+        self.assertEqual(
+            self.crop_start(jacket_title="Song A",
+                            candidates=self.candidates(14, 7)),
+            404)
+
+    def test_dim_frame_projection_accepted(self):
+        self.assertEqual(
+            self.crop_start(crop_info={
+                "method": "dim_frame_projection",
+                "failure_reason": None,
+                "frame_bbox": self.FRAME,
+            }),
+            404)
+
+    def test_very_strong_keeps_label_ocr(self):
+        # 全文OCR省略判定にラベル候補が要るため省略しない
+        self.assertIsNone(
+            self.crop_start(jacket_title="Song A",
+                            candidates=self.candidates(6, 12)))
+
+    def test_portrait_keeps_label_ocr(self):
+        self.assertIsNone(self.crop_start(is_portrait=True))
+
+    def test_untrusted_frame_keeps_label_ocr(self):
+        for crop_info in (
+                None,
+                {},
+                {"method": "pink_frame_mask",
+                 "failure_reason": "frame_shape_rejected",
+                 "frame_bbox": self.FRAME},
+                {"method": "custom_frame_mask",
+                 "failure_reason": None,
+                 "frame_bbox": self.FRAME},
+                {"method": "pink_frame_mask",
+                 "failure_reason": None,
+                 "frame_bbox": None},
+                {"method": "pink_frame_mask",
+                 "failure_reason": None,
+                 "frame_bbox": (270, 22, 443)},
+        ):
+            self.assertIsNone(
+                self.crop_start(crop_info=crop_info), crop_info)
+
+    def test_out_of_range_frame_keeps_label_ocr(self):
+        for frame in (
+                (270, 22, 900, 195),    # 右端が右すぎる
+                (10, 22, 100, 195),     # 右端が左すぎる
+                (270, 300, 443, 470),   # 枠が下すぎる
+                (443, 22, 270, 195),    # x0 > x1
+        ):
+            self.assertIsNone(
+                self.crop_start(crop_info={
+                    "method": "pink_frame_mask",
+                    "failure_reason": None,
+                    "frame_bbox": frame,
+                }),
+                frame)
+
+    def test_skip_flags_recorded_without_title_text(self):
+        collector = trace_logic.TraceCollector(
+            image_sha256="d" * 64, width=2560, height=1170,
+            assets_dir="/nonexistent-assets")
+        collector.flag(
+            "song_block_label_ocr_skip_jacket_frame",
+            executed=True, adopted=True)
+        collector.flag(
+            "song_block_label_ocr_fallback_after_frame_crop",
+            executed=True, adopted=False)
+        record = collector.finalize(
+            [{"player": 1}], screen_type="single")
+        fallbacks = record["performance"]["fallbacks"]
+        self.assertEqual(
+            fallbacks["song_block_label_ocr_skip_jacket_frame"],
+            {"executed": True, "adopted": True})
+        self.assertEqual(
+            fallbacks["song_block_label_ocr_fallback_after_frame_crop"],
+            {"executed": True, "adopted": False})
+
+
 class OcrTotalNotesValidationTest(unittest.TestCase):
     CHARTS = {
         "Song A": {"MASTER": 100, "EXPERT": 80},
