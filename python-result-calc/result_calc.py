@@ -76,6 +76,7 @@ from trace_logic import (
     record_versus_check,
     select_jacket_candidate,
     select_title_candidate,
+    should_skip_song_block_ocr,
     timing_collector_context,
     timing_ocr_call,
     timing_stage,
@@ -1901,19 +1902,24 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
         label_entries = _read_song_block_labels()
 
     found = []
-    difficulty_label_candidates = []
+    # 下半分ラベル候補は全文OCR省略の判定と、省略時の難易度確定に
+    # 使うため trace 有効時以外も作る。ただし difficulty_label_
+    # candidates（trace記録と通常時の難易度選択用）は従来通り
+    # trace 有効時だけにし、通常経路の挙動は変えない。
+    lower_label_candidates = []
     for text_up, x_left, conf, (x0, y0, x1, y1) in label_entries:
         found.append((text_up, x_left, conf))
-        if collector is not None:
-            difficulty_label_candidates.append({
-                "difficulty": text_up,
-                "confidence": conf,
-                "source": "song_block_lower_half",
-                "box": normalized_box(
-                    (x0, y0 + song_4h_top_block // 2,
-                     x1, y1 + song_4h_top_block // 2),
-                    original_w, original_h),
-            })
+        lower_label_candidates.append({
+            "difficulty": text_up,
+            "confidence": conf,
+            "source": "song_block_lower_half",
+            "box": normalized_box(
+                (x0, y0 + song_4h_top_block // 2,
+                 x1, y1 + song_4h_top_block // 2),
+                original_w, original_h),
+        })
+    difficulty_label_candidates = (
+        list(lower_label_candidates) if collector is not None else [])
 
     # 最も確度の高いラベルを取る
     if found:
@@ -1932,17 +1938,43 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
         song_block_x_offset = slice_start
         song_3top_block = song_3top_block[:, x_global:]
 
-    # 日本語 + 英語モードで song_3top_block を OCR し、難易度ラベルと曲名を抽出
-    # （レベル数字は認識しない。レベルは表示・送信時にマスターデータから引く）
-    reader_jp_en = get_jp_en_reader()
-    if collector is not None:
-        with collector.stage("song_block_ocr"):
-            with timing_ocr_call(
-                    "jp_en", "song_block_title",
-                    shape=song_3top_block.shape):
-                results_full = reader_jp_en.readtext(song_3top_block)
+    # ジャケットが very strong 帯（distance<=6 かつ margin>=12）では
+    # 仲裁で曲名OCRの強弱によらずジャケットが勝ち、最終曲名は
+    # 変わらない。下半分ラベル候補から難易度も一意に決まる
+    # 非portrait の場合だけ、曲ブロック全文OCRを省略する。
+    # 省略時は results_full=[] となり、other_texts 空・
+    # title_analysis/ocr_title は None、仲裁は single_source で
+    # ジャケット選択、曲名があるため広域フォールバックも発火しない。
+    skip_song_block_ocr = should_skip_song_block_ocr(
+        jacket_title=jacket_title,
+        jacket_candidates=(
+            jacket_analysis["candidates"] if jacket_analysis else []),
+        is_portrait=is_portrait_image(original_img),
+        label_difficulty=select_label_difficulty(
+            None, lower_label_candidates),
+    )
+    if skip_song_block_ocr:
+        results_full = []
+        logging.info(
+            "ジャケット照合がvery strongのため曲ブロック全文OCRを省略")
+        if collector is not None:
+            # 省略した事実だけを残す。曲名・OCR本文は記録しない。
+            collector.flag(
+                "song_block_ocr_skip_jacket_very_strong",
+                executed=True, adopted=True)
     else:
-        results_full = reader_jp_en.readtext(song_3top_block)
+        # 日本語 + 英語モードで song_3top_block を OCR し、難易度ラベルと
+        # 曲名を抽出する（レベル数字は認識しない。レベルは表示・送信時に
+        # マスターデータから引く）
+        reader_jp_en = get_jp_en_reader()
+        if collector is not None:
+            with collector.stage("song_block_ocr"):
+                with timing_ocr_call(
+                        "jp_en", "song_block_title",
+                        shape=song_3top_block.shape):
+                    results_full = reader_jp_en.readtext(song_3top_block)
+        else:
+            results_full = reader_jp_en.readtext(song_3top_block)
 
     target_labels = ["EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND"]
 
@@ -1994,9 +2026,12 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
 
     # 全文OCRでラベルを落としても、下半分OCRの候補が一意に強ければ使う。
     # マルチでは resolve_difficulties がラベルを使わないため影響しない。
+    # 全文OCR省略時は difficulty_info が無いので下半分候補を直接渡す
+    # （trace無効時は difficulty_label_candidates が空のため）。
     label_difficulty = select_label_difficulty(
         difficulty_info[0] if difficulty_info else None,
-        difficulty_label_candidates,
+        lower_label_candidates if skip_song_block_ocr
+        else difficulty_label_candidates,
     )
     if difficulty_info:
         _, diff_y, _ = difficulty_info

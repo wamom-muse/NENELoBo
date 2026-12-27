@@ -231,6 +231,67 @@ OCR_WEAK_REASONS = frozenset({
     "two_char_phrase", "levenshtein_threshold",
 })
 
+# ジャケットが曲名OCRの強弱によらず仲裁で勝つ帯（very strong）。
+# arbitrate_title_candidates の jacket_very_strong 判定と、
+# 曲ブロック全文OCR省略の判定で同じ定義を共有する。
+JACKET_VERY_STRONG_MAX_DISTANCE = 6
+JACKET_VERY_STRONG_MIN_MARGIN = 12
+
+
+def jacket_distance_and_margin(jacket_title, jacket_candidates):
+    """採用ジャケット曲名の (distance, margin, rank) を返す。
+
+    margin は同名候補を除いた最小 distance との差で、仲裁と同じ
+    定義。候補に採用曲名が無い場合は (None, None, None)、
+    他候補が無い場合は margin が None になる。
+    """
+    ordered = sorted(
+        [c for c in jacket_candidates or [] if c.get("title")],
+        key=lambda c: (c.get("distance", 10 ** 9), c.get("title") or ""))
+    for index, candidate in enumerate(ordered, start=1):
+        if candidate.get("title") == jacket_title:
+            distance = candidate.get("distance")
+            others = [c.get("distance", 10 ** 9) for c in ordered
+                      if c.get("title") != jacket_title]
+            margin = (
+                min(others) - distance
+                if others and distance is not None else None)
+            return distance, margin, index
+    return None, None, None
+
+
+def is_jacket_very_strong(jacket_title, jacket_candidates):
+    """ジャケットが very strong 帯（distance<=6 かつ margin>=12）か。
+
+    この帯では仲裁で OCR が strong でも weak/none でもジャケットが
+    勝つため、曲名OCR結果は最終曲名を変えない。
+    """
+    if not jacket_title:
+        return False
+    distance, margin, _rank = jacket_distance_and_margin(
+        jacket_title, jacket_candidates)
+    return (
+        distance is not None
+        and distance <= JACKET_VERY_STRONG_MAX_DISTANCE
+        and margin is not None
+        and margin >= JACKET_VERY_STRONG_MIN_MARGIN)
+
+
+def should_skip_song_block_ocr(*, jacket_title, jacket_candidates,
+                               is_portrait, label_difficulty):
+    """曲ブロック全文OCRを省略してよいかを返す純粋判定。
+
+    条件は次の全て:
+    - 非portrait（仲裁が定義されている範囲。portraitは既存挙動維持）
+    - ジャケットが very strong 帯で、曲名OCRが最終曲名を変えない
+    - 下半分ラベル候補から難易度が一意に決まっている
+      （label_difficulty は select_label_difficulty の結果。
+      候補なし・拮抗で None の場合は全文OCRの難易度情報が要る）
+    """
+    if is_portrait or not label_difficulty:
+        return False
+    return is_jacket_very_strong(jacket_title, jacket_candidates)
+
 
 def arbitrate_title_candidates(*, jacket_title, jacket_candidates,
                                ocr_title, ocr_reason, ocr_candidates):
@@ -241,19 +302,8 @@ def arbitrate_title_candidates(*, jacket_title, jacket_candidates,
     場合だけ勝者を決め、拮抗・両弱は誤判定よりnullを優先する。
     medleyはcalc側でsingleと区別できないため同じ扱いになる。
     """
-    ordered = sorted(
-        [c for c in jacket_candidates or [] if c.get("title")],
-        key=lambda c: (c.get("distance", 10 ** 9), c.get("title") or ""))
-    jacket_distance = jacket_margin = jacket_rank = None
-    for index, candidate in enumerate(ordered, start=1):
-        if candidate.get("title") == jacket_title:
-            jacket_distance = candidate.get("distance")
-            jacket_rank = index
-            others = [c.get("distance", 10 ** 9) for c in ordered
-                      if c.get("title") != jacket_title]
-            if others and jacket_distance is not None:
-                jacket_margin = min(others) - jacket_distance
-            break
+    jacket_distance, jacket_margin, jacket_rank = (
+        jacket_distance_and_margin(jacket_title, jacket_candidates))
     ocr_distance = ocr_phrase_length = None
     for candidate in ocr_candidates or []:
         if candidate.get("title") != ocr_title:
@@ -327,7 +377,8 @@ def arbitrate_title_candidates(*, jacket_title, jacket_candidates,
         selected, source, reason = (
             jacket_title, "jacket", "jacket_strong_ocr_weak")
     elif ocr_strong and jacket_strong:
-        if jacket_distance <= 6 and (jacket_margin or 0) >= 12:
+        if jacket_distance <= JACKET_VERY_STRONG_MAX_DISTANCE \
+                and (jacket_margin or 0) >= JACKET_VERY_STRONG_MIN_MARGIN:
             selected, source, reason = (
                 jacket_title, "jacket", "jacket_very_strong")
         elif (ocr_distance == 0 or ocr_reason == "reading_full") \
