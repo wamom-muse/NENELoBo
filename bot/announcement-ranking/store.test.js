@@ -36,7 +36,8 @@ test('.env移行: ネタバレとマイセカイはOFF、他は現行維持', ()
   assert.equal(guilds.g1.mysekai.enabled, false);
   assert.equal(guilds.g1.mysekai.channelId, 'mc');
   assert.equal(guilds.g1.ranking.enabled, false);
-  assert.equal(guilds.g1.ranking.channelId, null);
+  assert.equal(guilds.g1.ranking.resultChannelId, null);
+  assert.equal(guilds.g1.ranking.boardChannelId, null);
   // 2つ目のギルドは開催VC無しで放送局OFF。旧ロールIDは移行しない
   assert.equal('mention' in guilds.g2.announcement, false);
   assert.equal(guilds.g2.broadcast.enabled, false);
@@ -45,7 +46,11 @@ test('.env移行: ネタバレとマイセカイはOFF、他は現行維持', ()
 test('宛先が無いアクションは有効化できない', () => {
   const guilds = migrateEnvSettings({ GUILD_ID: 'g1' });
   assert.equal(canEnableAction(guilds.g1, 'ranking').ok, false);
-  guilds.g1.ranking.channelId = 'c1';
+  guilds.g1.ranking.resultChannelId = 'c1';
+  const partial = canEnableAction(guilds.g1, 'ranking');
+  assert.equal(partial.ok, false);
+  assert.match(partial.reason, /ボードチャンネル/);
+  guilds.g1.ranking.boardChannelId = 'c2';
   assert.equal(canEnableAction(guilds.g1, 'ranking').ok, true);
 });
 
@@ -57,7 +62,8 @@ test('初回ロードで移行とカーソル初期化、再ロードで復元',
   assert.equal(store.state.cursorMs, 123456);
   assert.equal(store.guildSettings('g1').announcement.channelId, 'c1');
   store.updateGuildSettings('g1', (s) => {
-    s.ranking.channelId = 'rc';
+    s.ranking.resultChannelId = 'rc';
+    s.ranking.boardChannelId = 'bc';
     s.ranking.enabled = true;
   }, 'admin-1');
 
@@ -118,4 +124,31 @@ test('旧設定のmentionが残っていても無視して読める', (t) => {
   assert.equal(store.guildSettings('g1').announcement.channelId, 'c1');
   assert.equal('mention' in store.guildSettings('g1').announcement, false);
   assert.equal(store.guildSettings('g1').dm.enabled, true);
+});
+
+test('旧ランキング設定channelIdは両チャンネルへ移行する', (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
+    version: 1,
+    cursorMs: 0,
+    guilds: {
+      g1: { ranking: { enabled: true, channelId: 'old-ch' } },
+      g2: {
+        ranking: {
+          enabled: false, channelId: 'old-ch', boardChannelId: 'board-ch',
+        },
+      },
+    },
+  }));
+  const store = new AnnouncementRankingStore(dir, { env: {} });
+  store.load({ initialCursorMs: 0 });
+  const g1 = store.guildSettings('g1').ranking;
+  assert.equal(g1.resultChannelId, 'old-ch');
+  assert.equal(g1.boardChannelId, 'old-ch');
+  assert.equal('channelId' in g1, false);
+  assert.equal(canEnableAction(store.guildSettings('g1'), 'ranking').ok, true);
+  // 新しい設定が入っている側は上書きしない
+  const g2 = store.guildSettings('g2').ranking;
+  assert.equal(g2.resultChannelId, 'old-ch');
+  assert.equal(g2.boardChannelId, 'board-ch');
 });
