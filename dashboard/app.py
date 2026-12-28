@@ -163,6 +163,11 @@ def create_app(config=None):
         "labeling_owner_id": os.environ.get("LABELING_OWNER_ID")
         or os.environ.get("TTS_OWNER_ID", ""),
         "labeling_role_cache_ttl": 600,
+        # 夜間検証レポート静的サイト（/nightly/）の生成物置き場。
+        # labeling-app の nightly_report_site.py が
+        # /app/data/labeling/nightly-site へ生成する（共有ボリューム）。
+        "nightly_site_dir": Path(os.environ.get(
+            "NIGHTLY_SITE_DIR", data_dir / "labeling" / "nightly-site")),
         "fetch_guild_member": discord_api.fetch_guild_member,
         "public_url": os.environ.get(
             "DASHBOARD_PUBLIC_URL", "https://nenelobo.wamom.f5.si").rstrip("/"),
@@ -794,6 +799,49 @@ def create_app(config=None):
             response.headers["Cache-Control"] = upstream_cache
         else:
             response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    # ---- 夜間検証レポート（/nightly/ 静的サイト） ----
+    @app.route("/nightly")
+    def nightly_redirect():
+        return redirect("/nightly/", code=302)
+
+    @app.route("/nightly/", defaults={"path": ""})
+    @app.route("/nightly/<path:path>")
+    def nightly_site(path):
+        """夜間検証レポートの静的HTMLを配信する。
+
+        認証は /labeling/ と同じ（ログイン＋鯖民ロールまたはオーナー）。
+        公開範囲は広げない。生成物は labeling-app の
+        nightly_report_site.py が nightly_site_dir へ出す集計HTMLのみで、
+        ここでは .html 以外を配信しない。
+        """
+        user = current_user()
+        if not user:
+            return redirect(url_for("login"))
+        if labeling_role(user) is None:
+            return (
+                "<!DOCTYPE html><html lang=\"ja\"><meta charset=\"utf-8\">"
+                "<title>夜間検証レポート</title>"
+                "<p>このページは Top of the SEKAI の鯖民ロール保持者"
+                "向けだよ。ロールが付いたらまた来てね。</p>"
+                "<p><a href=\"/\">ダッシュボードへ戻る</a></p>"), 403
+        site_dir = Path(cfg["nightly_site_dir"]).resolve()
+        rel = path or "index.html"
+        if rel.endswith("/"):
+            rel += "index.html"
+        target = (site_dir / rel).resolve()
+        if (target.suffix != ".html"
+                or site_dir not in target.parents
+                or not target.is_file()):
+            return (
+                "<!DOCTYPE html><html lang=\"ja\"><meta charset=\"utf-8\">"
+                "<title>夜間検証レポート</title>"
+                "<p>まだレポートが生成されていないよ。"
+                "夜間検証のあとにまた来てね。</p>"
+                "<p><a href=\"/nightly/\">レポート一覧へ</a></p>"), 404
+        response = send_file(target, mimetype="text/html; charset=utf-8")
+        response.headers["Cache-Control"] = "private, no-store"
         return response
 
     @app.route("/healthz")
