@@ -96,6 +96,19 @@ th{color:#9aa3b2;font-weight:600}
  .cards{grid-template-columns:repeat(2,minmax(0,1fr))}
  .chart-row{grid-template-columns:1fr;gap:4px}
  .chart-value{text-align:left}
+ .table-wrap{overflow-x:visible}
+ table{table-layout:fixed;font-size:.78rem}
+ th,td{padding:6px 3px;white-space:normal;overflow-wrap:anywhere;
+  vertical-align:top}
+ th:first-child,td:first-child{width:29%}
+ .cell-sub{display:block;white-space:nowrap}
+ .badge{white-space:nowrap;padding:1px 5px}
+ .history th:first-child,.history td:first-child{width:22%}
+ .history th:nth-child(2),.history td:nth-child(2){width:24%}
+ .history th:nth-child(3),.history td:nth-child(3){width:16%}
+ .history th:nth-child(4),.history td:nth-child(4){width:14%}
+ .history th:nth-child(5),.history td:nth-child(5){width:12%}
+ .history th:nth-child(6),.history td:nth-child(6){width:12%}
 }
 a{color:#8db4f2}
 footer{color:#9aa3b2;font-size:.8rem;margin-top:32px}
@@ -417,7 +430,9 @@ def _split_table(summary):
             f"<td>{_fmt_int(split.get('records'))}</td>"
             f"<td>{_fmt_int(full.get('match'))}/"
             f"{_fmt_int(full.get('total'))}"
-            f"（{_fmt_rate(full.get('match'), full.get('total'))}）</td>"
+            f'<span class="cell-sub">'
+            f"（{_fmt_rate(full.get('match'), full.get('total'))}）"
+            "</span></td>"
             f"<td>{_fmt_int(title.get('match'))}/"
             f"{_fmt_int(title.get('total'))}</td>"
             f"<td>{_fmt_int(split.get('no_result'))}</td></tr>")
@@ -476,7 +491,9 @@ def _dimension_table(summary, key):
             f"<td>{_fmt_int(group.get('records'))}</td>"
             f"<td>{_fmt_int(full.get('match'))}/"
             f"{_fmt_int(full.get('total'))}"
-            f"（{_fmt_rate(full.get('match'), full.get('total'))}）</td>"
+            f'<span class="cell-sub">'
+            f"（{_fmt_rate(full.get('match'), full.get('total'))}）"
+            "</span></td>"
             f"<td>{_esc(_fmt_ci(full.get('match'), full.get('total')))}</td>"
             f"<td>{_fmt_int(group.get('no_result'))}</td></tr>")
     if not rows:
@@ -612,7 +629,8 @@ def render_index(summaries):
         body += [f"<h2>最新: {_esc(latest['run_id'])}</h2>",
                  _progress(latest), _summary_cards(latest)]
     body.append(_trend_section(summaries))
-    body += ['<h2>過去分</h2><div class="table-wrap"><table>'
+    body += ['<h2>過去分</h2><div class="table-wrap">'
+             '<table class="history">'
              "<tr><th>run</th><th>開始</th>"
              "<th>実行/計画</th><th>完全一致率</th><th>中央値</th>"
              "<th>状態</th></tr>", "".join(rows), "</table></div>"]
