@@ -108,6 +108,17 @@ class NightlyReportSiteTest(unittest.TestCase):
         self.assertNotIn("http://", detail)
         self.assertNotIn("https://", detail)
 
+    def test_mobile_tables_wrap_instead_of_clipping(self):
+        summary = site.summarize({
+            "run_id": "mobile", "meta": {}, "analysis": _analysis()})
+        detail = site.render_run(summary)
+        self.assertIn("@media (max-width:640px)", detail)
+        self.assertIn("table{table-layout:fixed;font-size:.78rem}",
+                      detail)
+        self.assertIn("white-space:normal;overflow-wrap:anywhere",
+                      detail)
+        self.assertIn(".table-wrap{overflow-x:visible}", detail)
+
     def test_wilson_interval_widens_for_small_n(self):
         small = site._wilson_interval(2, 23)
         large = site._wilson_interval(87, 1000)
