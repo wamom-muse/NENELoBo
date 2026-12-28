@@ -326,6 +326,110 @@ class ReplaySamplingTest(unittest.TestCase):
                 len({p["_sampling"]["group_id"] for p in selected}), 2)
             self.assertIn("c.png", {p["image"] for p in selected})
 
+    def _synthetic_candidates(self, count, overrides=None):
+        overrides = overrides or {}
+        candidates = []
+        for i in range(count):
+            metadata = {
+                "label_quality": "C",
+                "split": "dev",
+                "era": "2025",
+                "aspect": "wide_16_9",
+                "screen_type": "single",
+                "source_kind": "live",
+                "group_id": f"group:{i}",
+                "failure_tags": [],
+                "primary_failure": "success",
+            }
+            metadata.update(overrides.get(i, {}))
+            candidates.append({
+                "image": f"{i:04d}.png",
+                "_sha256": hashlib.sha256(
+                    f"img-{i}".encode()).hexdigest(),
+                "_sampling": metadata,
+            })
+        return candidates
+
+    def test_stratified_execution_order_is_seed_shuffled(self):
+        candidates = self._synthetic_candidates(100)
+        first = replay_sampling.select_pairs(
+            candidates, limit=50, stratified=True, seed=7)
+        again = replay_sampling.select_pairs(
+            candidates, limit=50, stratified=True, seed=7)
+        other = replay_sampling.select_pairs(
+            candidates, limit=50, stratified=True, seed=8)
+        self.assertEqual(
+            [p["image"] for p in first],
+            [p["image"] for p in again])
+        # 実行順はファイル名順ではない（打ち切り時の代表性）。
+        self.assertNotEqual(
+            [p["image"] for p in first],
+            sorted(p["image"] for p in first))
+        self.assertNotEqual(
+            [p["image"] for p in first],
+            [p["image"] for p in other])
+
+    def test_complement_hard_counts_1463(self):
+        # 候補1463・limit1000 で補集合463＋難ケース537になる形。
+        candidates = self._synthetic_candidates(1463)
+        base = replay_sampling.select_pairs(
+            candidates, limit=1000, stratified=True, seed=20261230)
+        selected, stats = replay_sampling.select_complement_hard(
+            candidates, limit=1000, base_seed=20261230, seed=20261231)
+        self.assertEqual(len(selected), 1000)
+        self.assertEqual(stats["complement_total"], 463)
+        self.assertEqual(stats["complement_selected"], 463)
+        self.assertEqual(stats["hard_fill"], 537)
+        names = {p["image"] for p in selected}
+        complement = {p["image"] for p in candidates} - {
+            p["image"] for p in base}
+        self.assertTrue(complement.issubset(names))
+        # 1回目＋2回目で候補全体をカバーする。
+        self.assertEqual(
+            {p["image"] for p in base} | names,
+            {p["image"] for p in candidates})
+
+    def test_complement_hard_prefers_exception_layouts(self):
+        overrides = {
+            0: {"aspect": "portrait"},
+            1: {"screen_type": "multi"},
+            2: {"screen_type": "medley"},
+            3: {"primary_failure": "title_null",
+                "failure_tags": ["title_null"]},
+            4: {"label_quality": "B"},
+        }
+        candidates = self._synthetic_candidates(30, overrides)
+        base = replay_sampling.select_pairs(
+            candidates, limit=20, stratified=True, seed=1)
+        selected, stats = replay_sampling.select_complement_hard(
+            candidates, limit=20, base_seed=1, seed=2)
+        self.assertEqual(len(selected), 20)
+        self.assertEqual(
+            stats["complement_selected"] + stats["hard_fill"], 20)
+        names = {p["image"] for p in selected}
+        # 例外レイアウトは補集合か難ケース充当のどちらかで必ず入る。
+        self.assertTrue(
+            {"0000.png", "0001.png", "0002.png"}.issubset(names))
+        complement = {p["image"] for p in candidates} - {
+            p["image"] for p in base}
+        self.assertTrue(complement.issubset(names))
+
+    def test_complement_hard_large_complement_and_small_pool(self):
+        candidates = self._synthetic_candidates(100)
+        selected, stats = replay_sampling.select_complement_hard(
+            candidates, limit=30, base_seed=1, seed=2)
+        # 補集合70件 >= limit30 なので補集合から層別30件。
+        self.assertEqual(len(selected), 30)
+        self.assertEqual(stats["complement_total"], 70)
+        self.assertEqual(stats["complement_selected"], 30)
+        self.assertEqual(stats["hard_fill"], 0)
+
+        small = self._synthetic_candidates(10)
+        selected, stats = replay_sampling.select_complement_hard(
+            small, limit=30, base_seed=1, seed=2)
+        self.assertEqual(len(selected), 10)
+        self.assertEqual(stats["hard_fill"], 0)
+
     def test_manifest_missing_is_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(replay_sampling.ReplaySamplingError):
@@ -599,6 +703,27 @@ class EvaluateCliTest(unittest.TestCase):
             self.assertIn("並行数: 2", out.getvalue())
             self.assertIn("dry-run", out.getvalue())
 
+    def test_dry_run_complement_hard_shows_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_dataset(root)  # 候補3件
+            out = io.StringIO()
+            with patch.object(evaluate, "replay_pairs") as replay, \
+                    redirect_stdout(out):
+                evaluate.main([
+                    "--data-dir", str(root),
+                    "--replay", "--limit", "2", "--stratified",
+                    "--selection", "complement-hard",
+                    "--base-seed", "20261230", "--seed", "20261231",
+                    "--dry-run",
+                ])
+            replay.assert_not_called()
+            text = out.getvalue()
+            self.assertIn("選択方式: complement-hard", text)
+            # 候補3・limit2: 補集合1件＋難ケース充当1件。
+            self.assertIn("補集合: 1件（補集合全体 1件）", text)
+            self.assertIn("例外・難ケース充当: 1件", text)
+
     def test_cli_trace_collection_resumes_with_same_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -640,6 +765,13 @@ class EvaluateCliTest(unittest.TestCase):
             ["--replay", "--concurrency", "0"],
             ["--replay", "--concurrency", "4"],
             ["--concurrency", "2"],
+            ["--replay", "--limit", "2", "--stratified",
+             "--selection", "complement-hard"],
+            ["--replay", "--stratified",
+             "--selection", "complement-hard", "--base-seed", "1"],
+            ["--replay", "--limit", "2", "--stratified",
+             "--base-seed", "1"],
+            ["--selection", "complement-hard", "--base-seed", "1"],
         ]
         for argv in cases:
             with self.subTest(argv=argv):
