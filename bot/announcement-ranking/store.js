@@ -21,7 +21,7 @@ export function defaultGuildSettings() {
       noticeChannelId: null,
     },
     mysekai: { enabled: false, channelId: null },
-    ranking: { enabled: false, channelId: null },
+    ranking: { enabled: false, resultChannelId: null, boardChannelId: null },
     updatedBy: null,
     updatedAt: null,
   };
@@ -130,6 +130,14 @@ function normalizeGuildSettings(raw) {
   }
   // 旧設定の announcement.mention は無視して落とす
   delete base.announcement.mention;
+  // 旧設定の ranking.channelId は、リザルトとボードの両方に
+  // 同じチャンネルが設定されていたものとして移行する
+  const legacyRankingChannelId = cleanId(base.ranking.channelId);
+  base.ranking.resultChannelId = cleanId(base.ranking.resultChannelId)
+    ?? legacyRankingChannelId;
+  base.ranking.boardChannelId = cleanId(base.ranking.boardChannelId)
+    ?? legacyRankingChannelId;
+  delete base.ranking.channelId;
   base.updatedBy = raw.updatedBy ?? null;
   base.updatedAt = raw.updatedAt ?? null;
   return base;
@@ -156,10 +164,14 @@ export function canEnableAction(settings, action) {
       return settings.mysekai.channelId
         ? { ok: true }
         : { ok: false, reason: 'マイセカイ投稿先チャンネルが未設定だよ' };
-    case 'ranking':
-      return settings.ranking.channelId
-        ? { ok: true }
-        : { ok: false, reason: 'ランキング投稿先チャンネルが未設定だよ' };
+    case 'ranking': {
+      const missing = [];
+      if (!settings.ranking.resultChannelId) missing.push('リザルトチャンネル');
+      if (!settings.ranking.boardChannelId) missing.push('ボードチャンネル');
+      return missing.length
+        ? { ok: false, reason: `${missing.join('と')}が未設定だよ` }
+        : { ok: true };
+    }
     default:
       return { ok: false, reason: '不明なアクションだよ' };
   }

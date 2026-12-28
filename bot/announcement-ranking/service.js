@@ -642,20 +642,39 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
    * 旧集約ボード（`${guildId}:${channelId}` キー）が残っている場合は、
    * 最初に更新する曲のボードとして引き継ぎ、投稿を増やさない。
    */
+  /** エントリー対象リザルトのチャンネル（開始時点の設定で固定）。 */
+  function resultChannelIdOf(ranking) {
+    return ranking.resultChannelId ?? ranking.channelId ?? null;
+  }
+
+  /**
+   * ボード投稿先チャンネル。設定変更に追従するので、開催中に
+   * ボードチャンネルを変えると次の更新で新しいチャンネルへ移る。
+   */
+  function boardChannelIdOf(ranking) {
+    const settings = store.guildSettings(ranking.guildId);
+    return settings.ranking.boardChannelId
+      ?? ranking.boardChannelId
+      ?? ranking.channelId
+      ?? null;
+  }
+
   function boardForRanking(ranking) {
     const state = ensureLoaded();
+    const boardChannelId = boardChannelIdOf(ranking);
     let board = state.boards[ranking.id];
     if (!board) {
-      const legacyKey = `${ranking.guildId}:${ranking.channelId}`;
+      const legacyKey = `${ranking.guildId}:${boardChannelId}`;
       const legacy = state.boards[legacyKey];
-      if (legacy && !legacy.rankingId) {
+      if (legacy && !legacy.rankingId
+          && String(legacy.channelId) === String(boardChannelId)) {
         board = { ...legacy, rankingId: ranking.id, lastHash: null };
         delete state.boards[legacyKey];
       } else {
         board = {
           rankingId: ranking.id,
           guildId: ranking.guildId,
-          channelId: ranking.channelId,
+          channelId: boardChannelId,
           messageId: null,
           lastHash: null,
           hasImage: false,
@@ -665,7 +684,14 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     }
     board.rankingId = ranking.id;
     board.guildId = ranking.guildId;
-    board.channelId = ranking.channelId;
+    if (String(board.channelId) !== String(boardChannelId)) {
+      // ボードチャンネルが変わった。旧投稿はそのまま残し、
+      // 新しいチャンネルへ投稿し直してIDを更新する
+      board.channelId = boardChannelId;
+      board.messageId = null;
+      board.lastHash = null;
+      board.hasImage = false;
+    }
     return board;
   }
 
@@ -692,13 +718,16 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
 
     for (const guildId of targetGuildIds()) {
       const settings = store.guildSettings(guildId);
-      if (!settings.ranking.enabled || !settings.ranking.channelId) continue;
+      if (!settings.ranking.enabled
+          || !settings.ranking.resultChannelId
+          || !settings.ranking.boardChannelId) continue;
       const rankingId = `${guildId}:${pending.announcementId}:${song.id}`;
       if (state.rankings[rankingId]) continue;
       state.rankings[rankingId] = {
         id: rankingId,
         guildId,
-        channelId: settings.ranking.channelId,
+        resultChannelId: settings.ranking.resultChannelId,
+        boardChannelId: settings.ranking.boardChannelId,
         announcementId: pending.announcementId,
         songId: song.id,
         songTitle: song.title,
@@ -746,7 +775,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   async function aggregateForRanking(ranking) {
     const entries = await fetchRankingEntriesFn({
       guildId: ranking.guildId,
-      channelId: ranking.channelId,
+      channelId: resultChannelIdOf(ranking),
       songTitle: ranking.songTitle,
       startMs: ranking.startMs,
       endMs: ranking.endMs,
@@ -762,7 +791,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     return Object.values(ensureLoaded().rankings)
       .filter((r) => r.phase !== 'final')
       .filter((r) => !guildId || r.guildId === String(guildId))
-      .filter((r) => !channelId || r.channelId === String(channelId))
+      .filter((r) => !channelId
+        || resultChannelIdOf(r) === String(channelId))
       .sort((a, b) => a.endMs - b.endMs);
   }
 
@@ -834,9 +864,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       .update(JSON.stringify({ payload, content, phase }))
       .digest('hex');
 
-    const channel = await fetchChannel(ranking.channelId);
+    const channel = await fetchChannel(board.channelId);
     if (!channel) {
-      throw new Error(`ランキング投稿先が見つかりません: ${ranking.channelId}`);
+      throw new Error(`ボードチャンネルが見つかりません: ${board.channelId}`);
     }
     let message = null;
     if (board.messageId) {
@@ -954,7 +984,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       }
     }
 
-    // リマインドは同期限・同チャンネルの複数曲を1投稿へ集約し、
+    // リマインドは同期限・同ボードチャンネルの複数曲を1投稿へ集約し、
     // 各曲のボードへリンクする（ボード投稿は増やさない）
     const reminderRankings = remaining.filter((r) => (
       !r.reminderPostedAt
@@ -963,15 +993,15 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     ));
     const reminderGroups = new Map();
     for (const ranking of reminderRankings) {
-      const key = `${ranking.guildId}:${ranking.channelId}:${ranking.endMs}`;
+      const key = `${ranking.guildId}:${boardChannelIdOf(ranking)}:${ranking.endMs}`;
       if (!reminderGroups.has(key)) reminderGroups.set(key, []);
       reminderGroups.get(key).push(ranking);
     }
     for (const group of reminderGroups.values()) {
       const first = group[0];
       try {
-        const channel = await fetchChannel(first.channelId);
-        if (!channel) throw new Error('投稿先チャンネルが見つかりません');
+        const channel = await fetchChannel(boardChannelIdOf(first));
+        if (!channel) throw new Error('ボードチャンネルが見つかりません');
         await channel.send({
           content: formatReminderNotice(group.map((ranking) => ({
             ranking,
@@ -993,7 +1023,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   /**
    * リザルト投稿直後のイベント仕様カード装飾。
    * 開催中ランキングの対象曲でエントリー対象になる結果
-   * （ソロ／メドレー内ソロ／対戦、ランキング用チャンネル、
+   * （ソロ／メドレー内ソロ／対戦、リザルトチャンネル、
    * 曲・難易度特定、判定数一致）のときだけ装飾 payload を返す。
    * 順位は dashboard 集計へ今回の候補を仮反映した暫定値で、
    * 正式集計はボード更新周期で dashboard 統一エントリから行う。
@@ -1007,7 +1037,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     if (!Array.isArray(players) || !players.length) return null;
     const settings = store.guildSettings(String(guildId));
     if (!settings.ranking.enabled) return null;
-    if (String(settings.ranking.channelId) !== String(channelId)) return null;
+    if (String(settings.ranking.resultChannelId) !== String(channelId)) {
+      return null;
+    }
     const posted = Number(postedMs) || nowFn();
     const songs = [];
     for (const ranking of activeRankings(String(guildId), String(channelId))) {
@@ -1078,8 +1110,11 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       case 'mysekaiChannel':
         settings.mysekai.channelId = id;
         break;
-      case 'rankingChannel':
-        settings.ranking.channelId = id;
+      case 'rankingResultChannel':
+        settings.ranking.resultChannelId = id;
+        break;
+      case 'rankingBoardChannel':
+        settings.ranking.boardChannelId = id;
         break;
       default:
         break;
@@ -1108,7 +1143,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       if (!settings[key].enabled) {
         const check = canEnableAction(settings, key);
         if (!check.ok) {
-          note = `⚠️ ${check.reason}。先に投稿先を設定してね。`;
+          note = `⚠️ ${check.reason}。先にチャンネルを設定してね。`;
           await interaction.update(buildSettingsPanel(settings, null, note));
           return;
         }

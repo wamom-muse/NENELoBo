@@ -232,7 +232,8 @@ test('新曲お知らせでランキングが開始し、再処理しても増�
   });
   store.load({ initialCursorMs: 0 });
   store.updateGuildSettings('g1', (s) => {
-    s.ranking.channelId = 'ranking-ch';
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'ranking-ch';
     s.ranking.enabled = true;
   });
 
@@ -277,7 +278,8 @@ test('マスター未更新の新曲は保留され、解決後に開始する',
   });
   store.load({ initialCursorMs: 0 });
   store.updateGuildSettings('g1', (s) => {
-    s.ranking.channelId = 'ranking-ch';
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'ranking-ch';
     s.ranking.enabled = true;
   });
   await service.handleAnnouncement({
@@ -407,7 +409,8 @@ async function setupTwoSongs(t, deps = {}) {
   });
   store.load({ initialCursorMs: 0 });
   store.updateGuildSettings('g1', (s) => {
-    s.ranking.channelId = 'ranking-ch';
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'ranking-ch';
     s.ranking.enabled = true;
   });
   for (const [id, title] of [['song-a', '曲A'], ['song-b', '曲B']]) {
@@ -937,7 +940,8 @@ test('イベント仕様カード装飾は対象リザルトだけに付く', as
   });
   store.load({ initialCursorMs: 0 });
   store.updateGuildSettings('g1', (s) => {
-    s.ranking.channelId = 'ranking-ch';
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'ranking-ch';
     s.ranking.enabled = true;
   });
   const now = Date.now();
@@ -995,4 +999,83 @@ test('イベント仕様カード装飾は対象リザルトだけに付く', as
   const provisional = await service.eventDecorationForResult(base);
   assert.equal(provisional.songs[0].provisional, true);
   assert.equal(provisional.songs[0].rank, 1);
+});
+
+test('リザルトとボードのチャンネルを分けられる', async (t) => {
+  const channels = {
+    'announce-ch': fakeChannel('announce-ch'),
+    'result-ch': fakeChannel('result-ch'),
+    'board-ch': fakeChannel('board-ch'),
+    'board-ch-2': fakeChannel('board-ch-2'),
+  };
+  const publishedAt = Date.now() - 60 * 1000;
+  let now = Date.now();
+  const index = buildSongIndex(
+    [{ id: 301, title: '分離テスト曲', publishedAt }],
+    [{ musicId: 301, musicDifficulty: 'master', playLevel: 31, totalNoteCount: 100 }],
+  );
+  const fetchedChannels = [];
+  const { service, store } = makeService(t, {
+    env: ENV,
+    channels,
+    deps: {
+      nowFn: () => now,
+      loadSongIndexFn: async () => index,
+      fetchRankingEntriesFn: async ({ channelId }) => {
+        fetchedChannels.push(channelId);
+        return [];
+      },
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.resultChannelId = 'result-ch';
+    s.ranking.boardChannelId = 'board-ch';
+    s.ranking.enabled = true;
+  });
+  await service.handleAnnouncement({
+    id: 'song-sep',
+    title: '楽曲「分離テスト曲」追加！',
+    startAt: publishedAt,
+    browseType: 'internal',
+    path: '',
+  });
+  await service.tick();
+
+  // ボードはボードチャンネルだけへ投稿され、集計はリザルトチャンネル基準
+  assert.equal(channels['board-ch'].sent.length, 1);
+  assert.equal(channels['result-ch'].sent.length, 0);
+  assert.ok(fetchedChannels.length > 0);
+  assert.ok(fetchedChannels.every((id) => id === 'result-ch'));
+  const ranking = Object.values(store.state.rankings)[0];
+  assert.equal(ranking.resultChannelId, 'result-ch');
+  assert.equal(ranking.boardChannelId, 'board-ch');
+
+  // イベント仕様カードはリザルトチャンネルだけが対象
+  const player = {
+    song_title: '分離テスト曲', song_difficulty: 'MASTER',
+    perfect: 100, great: 0, good: 0, bad: 0, miss: 0,
+  };
+  const base = {
+    guildId: 'g1', userId: 'user-1', postedMs: now,
+    kind: 'single', players: [player],
+  };
+  assert.ok(await service.eventDecorationForResult(
+    { ...base, channelId: 'result-ch' }));
+  assert.equal(await service.eventDecorationForResult(
+    { ...base, channelId: 'board-ch' }), null);
+
+  // ボードチャンネルを変更すると新しいチャンネルへ投稿し直す
+  const oldMessageId = store.state.boards[ranking.id].messageId;
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.boardChannelId = 'board-ch-2';
+  });
+  now += 3 * 60 * 1000;
+  await service.tick();
+  assert.equal(channels['board-ch-2'].sent.length, 1);
+  assert.equal(channels['board-ch'].sent.length, 1);
+  const board = store.state.boards[ranking.id];
+  assert.equal(board.channelId, 'board-ch-2');
+  assert.notEqual(board.messageId, oldMessageId);
+  assert.equal(board.messageId, channels['board-ch-2'].sent[0].id);
 });
