@@ -1499,5 +1499,89 @@ class LabelingProxyTest(unittest.TestCase):
         self.assertEqual(app.config["DASH"]["labeling_owner_id"], self.OWNER)
 
 
+class NightlySiteTest(unittest.TestCase):
+    """夜間検証レポート静的サイト（/nightly/）配信のテスト。"""
+
+    ROLE_ID = "1173971997798187018"
+    OWNER = "999999999999999999"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        for name in ("images", "discarded", "card-states", "assets"):
+            (root / name).mkdir(parents=True)
+        (root / "assets" / "musics.json").write_text("[]", encoding="utf-8")
+        (root / "assets" / "musicDifficulties.json").write_text(
+            "[]", encoding="utf-8")
+        site = root / "nightly-site"
+        (site / "runs").mkdir(parents=True)
+        (site / "index.html").write_text(
+            "<html>nightly index</html>", encoding="utf-8")
+        (site / "runs" / "run1.html").write_text(
+            "<html>run1</html>", encoding="utf-8")
+        (site / "secret.json").write_text("{}", encoding="utf-8")
+        (root / "outside.html").write_text(
+            "<html>outside</html>", encoding="utf-8")
+
+        def fake_fetch_guild_member(guild_id, user_id, bot_tokens):
+            if user_id == USER:
+                return {"roles": [self.ROLE_ID]}
+            return None
+
+        self.app = create_app({
+            "images_dir": root / "images",
+            "discarded_dir": root / "discarded",
+            "card_state_dir": root / "card-states",
+            "assets_dir": root / "assets",
+            "db_path": root / "dashboard" / "db.sqlite3",
+            "api_keys_path": root / "api-keys.json",
+            "nightly_site_dir": site,
+            "labeling_owner_id": self.OWNER,
+            "fetch_guild_member": fake_fetch_guild_member,
+            "dev_login": True,
+            "internal_secret": "test-internal-secret",
+            "cipher": TokenCipher(Fernet.generate_key().decode()),
+            "sekai_post": lambda *a: None,
+            "fetch_message_author": lambda *a: None,
+            "bot_tokens": ["dummy"],
+        })
+        self.app.config["TESTING"] = True
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_login_required_redirects(self):
+        resp = self.client.get("/nightly/")
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("/login", resp.headers["Location"])
+
+    def test_member_can_read_index_and_run_page(self):
+        self.client.get(f"/dev-login?user_id={USER}")
+        resp = self.client.get("/nightly/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("nightly index", resp.get_data(as_text=True))
+        resp = self.client.get("/nightly/runs/run1.html")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("run1", resp.get_data(as_text=True))
+
+    def test_owner_can_read(self):
+        self.client.get(f"/dev-login?user_id={self.OWNER}")
+        self.assertEqual(self.client.get("/nightly/").status_code, 200)
+
+    def test_without_role_forbidden(self):
+        self.client.get("/dev-login?user_id=222222222222222222")
+        self.assertEqual(self.client.get("/nightly/").status_code, 403)
+
+    def test_non_html_and_traversal_not_served(self):
+        self.client.get(f"/dev-login?user_id={USER}")
+        self.assertEqual(
+            self.client.get("/nightly/secret.json").status_code, 404)
+        self.assertEqual(
+            self.client.get("/nightly/../outside.html").status_code, 404)
+        self.assertEqual(
+            self.client.get("/nightly/runs/missing.html").status_code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()
