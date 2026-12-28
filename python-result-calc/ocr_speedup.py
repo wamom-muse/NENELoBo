@@ -95,6 +95,22 @@ BLUR_LABEL_OCR_CANVAS_SIZE = 1280
 VERSUS_LABEL_OCR_CANVAS_SIZE = 1280
 
 
+# 判定数OCR（fixed前処理ループ＋lenient候補読み取り）の検出
+# キャンバス上限。入力は判定数列の右半分で、1800x1080正規化後の
+# 典型サイズは長辺約400px。EasyOCR既定（canvas 2560・
+# mag_ratio 1.5）では検出側が長辺約600pxまで拡大される。
+# v23集計（dev+validation）では counts_fixed 541回・合計160.3秒、
+# lenient系（fallback/selection/versus/blur）334回・合計112.0秒で、
+# portraitレイアウトでは counts_fixed_attempts 寄与が7.31秒/件、
+# multiでも4.31秒/件と裾の最大要因になっている。判定数字は
+# 入力の中で大きく（5行で長辺を占める）、検出側だけ512
+# （典型ケースで検出面積比約0.72）へ落としても文字高は十分
+# 残る想定。発火条件・受理条件・選別は変えない。採用が落ちれば
+# 300件リプレイの changed 0件・救済11件・blur採用6件ゲートで
+# 検出して戻す。
+COUNTS_OCR_CANVAS_SIZE = 512
+
+
 def extract_versus_label_boxes(results, x_offset, y_offset):
     """対戦画面OCR結果から PERFECT / MISS の最初の box を返す。
 

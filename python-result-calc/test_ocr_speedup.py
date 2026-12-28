@@ -4,6 +4,7 @@ import unittest
 
 from ocr_speedup import (
     BLUR_LABEL_OCR_CANVAS_SIZE,
+    COUNTS_OCR_CANVAS_SIZE,
     VERSUS_LABEL_OCR_CANVAS_SIZE,
     cap_counts_resize_ratio,
     evaluate_tesseract_counts,
@@ -200,6 +201,16 @@ class VersusLabelCanvasSizeTest(unittest.TestCase):
         self.assertTrue(should_fallback_versus_labels(box, None))
         self.assertTrue(should_fallback_versus_labels(None, box))
         self.assertTrue(should_fallback_versus_labels(None, None))
+
+
+class CountsOcrCanvasSizeTest(unittest.TestCase):
+    def test_canvas_caps_default_magnification(self):
+        # 判定数列の右半分は1800x1080正規化後で長辺約400px。
+        # 既定 mag_ratio 1.5 では検出長辺約600になるため、上限は
+        # それ未満で、かつ元画像の長辺以上（縮小はしない）に保つ。
+        self.assertEqual(COUNTS_OCR_CANVAS_SIZE, 512)
+        self.assertGreaterEqual(COUNTS_OCR_CANVAS_SIZE, 400)
+        self.assertLess(COUNTS_OCR_CANVAS_SIZE, 400 * 1.5)
 
 
 class StopLenientRecipesTest(unittest.TestCase):
