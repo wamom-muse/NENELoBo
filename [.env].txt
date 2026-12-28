@@ -218,6 +218,11 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # この明示許可が両方揃った場合だけ trace=1 が有効になり、公開API・
 # ユーザーキー・匿名へは出ない。収集時だけ一時的に有効化する想定
 # OCR_ALLOW_TRACE=1
+# 深夜メンテ枠（「ちょっと待ってね」表示の対象時間帯、JST）。
+# 既定は03:00-06:00。HH:MM形式が *_HOUR より優先する。
+# 夜間検証を06:30まで回す場合は END=06:30 にする。
+# NIGHTLY_MAINTENANCE_START=03:00
+# NIGHTLY_MAINTENANCE_END=06:30
 # アップロード上限MB（既定10）とデコード後ピクセル数上限（既定40000000）
 # OCR_MAX_UPLOAD_MB=10
 # OCR_MAX_PIXELS=40000000
