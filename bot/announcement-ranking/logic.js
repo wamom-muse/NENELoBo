@@ -166,7 +166,7 @@ export function effectiveRecord(entry, ranking) {
     const postedMs = toMs(record.posted_at ?? record.postedAt);
     if (postedMs == null) continue;
     if (postedMs < ranking.startMs || postedMs > ranking.endMs) continue;
-    if (String(record.channel_id ?? '') !== String(ranking.channelId)) continue;
+    if (String(record.channel_id ?? '') !== String(ranking.resultChannelId ?? ranking.channelId)) continue;
     // 旧記録は guild_id が欠けることがある。チャンネル一致を正とし、
     // guild_id がある場合だけ不一致を弾く。
     if (record.guild_id && String(record.guild_id) !== String(ranking.guildId)) {
