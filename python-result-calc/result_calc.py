@@ -86,7 +86,6 @@ from trace_logic import (
 )
 from ocr_speedup import (
     BLUR_LABEL_OCR_CANVAS_SIZE,
-    COUNTS_OCR_CANVAS_SIZE,
     COUNTS_TESSERACT_THRESHOLDS,
     VERSUS_LABEL_OCR_CANVAS_SIZE,
     cap_counts_resize_ratio,
@@ -860,10 +859,7 @@ def try_tesseract_counts(right_half, totals, context="counts"):
 
 def extract_score_with_easyocr(image):
     with timing_ocr_call("en", "counts_fixed", shape=image.shape):
-        # 検出キャンバスだけ上限を付け、既定拡大（mag_ratio 1.5）の
-        # ピクセル数を削る。根拠は ocr_speedup の定数コメント。
-        results = reader.readtext(
-            image, detail=0, canvas_size=COUNTS_OCR_CANVAS_SIZE)
+        results = reader.readtext(image, detail=0)
     numbers = [re.sub(r"\D", "", text) for text in results]
     numbers = [num for num in numbers if num]
     return numbers
@@ -898,10 +894,8 @@ def _read_counts_candidate(gray, median_ksize, ocr_purpose="counts_lenient_candi
     numbers = []
     confidences = []
     with timing_ocr_call("en", ocr_purpose, shape=denoised.shape):
-        # fixed側と同じ検出キャンバス上限（ocr_speedup 参照）。
         count_results = reader.readtext(
-            denoised, detail=1, allowlist="0123456789",
-            canvas_size=COUNTS_OCR_CANVAS_SIZE)
+            denoised, detail=1, allowlist="0123456789")
     for _, text, conf in count_results:
         digits = re.sub(r"\D", "", text)
         if digits:
