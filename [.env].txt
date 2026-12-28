@@ -365,3 +365,6 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # LABELING_OWNER_ID=
 # ラベリング部門ランキングが読む監査ログの場所（既定 /app/data/labeling/audit.jsonl）
 # LABELING_AUDIT_LOG_PATH=/app/data/labeling/audit.jsonl
+# 夜間検証の集計全文を置くホスト側muse-drop（既定 ~/muse-drop。
+# labeling-appへ /app/muse-drop としてmountされ、変更時は再作成が要る）
+# MUSE_DROP_DIR=/home/wamom/muse-drop
