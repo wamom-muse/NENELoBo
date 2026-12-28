@@ -39,8 +39,13 @@ export const TARGETS = {
     kind: 'channel',
     channelTypes: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
   },
-  rankingChannel: {
-    label: `${EVENT_NAME}投稿先チャンネル`,
+  rankingResultChannel: {
+    label: `${EVENT_NAME} リザルトチャンネル`,
+    kind: 'channel',
+    channelTypes: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
+  },
+  rankingBoardChannel: {
+    label: `${EVENT_NAME} ボードチャンネル`,
     kind: 'channel',
     channelTypes: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
   },
@@ -63,7 +68,7 @@ export function buildSettingsPanel(settings, selectedTarget = null, note = null)
     .setTitle('お知らせ連動設定')
     .setDescription(
       '連動アクションを選ぶとON/OFFが切り替わるよ。'
-      + '投稿先は下のセレクトから変更できる。'
+      + 'チャンネルは下のセレクトから変更できる。'
       + (note ? `\n\n${note}` : ''),
     )
     .addFields(
@@ -89,7 +94,8 @@ export function buildSettingsPanel(settings, selectedTarget = null, note = null)
       },
       {
         name: `${ACTION_LABELS.ranking}: ${onOff(settings.ranking.enabled)}`,
-        value: `投稿先 ${channelText(settings.ranking.channelId)}`,
+        value: `リザルトチャンネル ${channelText(settings.ranking.resultChannelId)}\n`
+          + `ボードチャンネル ${channelText(settings.ranking.boardChannelId)}`,
       },
     );
 
@@ -104,7 +110,7 @@ export function buildSettingsPanel(settings, selectedTarget = null, note = null)
 
   const targetSelect = new StringSelectMenuBuilder()
     .setCustomId('annrank:target')
-    .setPlaceholder('投稿先を変更する項目を選ぶ')
+    .setPlaceholder('チャンネルを変更する項目を選ぶ')
     .addOptions(Object.entries(TARGETS).map(([key, target]) => ({
       label: target.label,
       value: key,
