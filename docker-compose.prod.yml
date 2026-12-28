@@ -158,6 +158,9 @@ services:
     volumes:
       - /mnt/hdd1/services/nenelobo-data:/app/data
       - /mnt/hdd1/services/nenelobo-assets:/app/assets
+      # nightly_publish.pyが集計全文をホスト ~/muse-drop へ置くため。
+      # mount追加の反映にはlabeling-appコンテナの再作成が要る。
+      - ${MUSE_DROP_DIR:-/home/wamom/muse-drop}:/app/muse-drop
     ports:
       # 直接公開しない。dashboard 配下 /labeling/ から中継する
       # （署名付きヘッダー必須。LABELING_REQUIRE_AUTH=1）
