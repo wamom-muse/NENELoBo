@@ -43,6 +43,7 @@ import {
   intEnv,
   parseIdList,
 } from './mini-core.js';
+import { WAIT_MESSAGE, inNightlyWindow, maybeShowNightlyWait } from './nightly-wait.js';
 
 // 環境変数から設定を読み込む
 const token = process.env.MINI_DISCORD_TOKEN;
@@ -362,6 +363,13 @@ async function processImageAttachment({
   const followup = sendFollowup || sendReply;
   let savedImageName = null;
   try {
+    // 深夜メンテ枠でキュー待ちが見えたら保険表示（全経路共通）。
+    // interaction 経路では editReply が先に使われ、結果は followUp で返る。
+    await maybeShowNightlyWait({
+      ocrApiUrl: OCR_API_URL,
+      headers: ocrApiKeyHeaders(),
+      send: (text) => sendReply(text),
+    });
     const ac = new AbortController();
     const dlTimeout = setTimeout(() => ac.abort(), 15000);
     const response = await fetch(attachment.url, { signal: ac.signal });
@@ -396,7 +404,9 @@ async function processImageAttachment({
       if (savedImageName) {
         await fs.unlink(`${LABELING_DIR}/${savedImageName}`).catch(() => null);
       }
-      await sendReply('いまOCRが混雑しています。少し待ってからもう一度送ってください。');
+      await sendReply(inNightlyWindow()
+        ? `${WAIT_MESSAGE}（混雑のため未処理だよ。少し待ってからもう一度送ってね）`
+        : 'いまOCRが混雑しています。少し待ってからもう一度送ってください。');
       return 'busy';
     }
 

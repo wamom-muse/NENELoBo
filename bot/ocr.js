@@ -22,6 +22,7 @@ import {
   handleSekaiSendInteraction,
 } from './sekai-send.js';
 import { classifyOCRResults, skippedImagesNote } from './result-classification.js';
+import { WAIT_MESSAGE, inNightlyWindow, maybeShowNightlyWait } from './nightly-wait.js';
 import { getEventDecorationProvider } from './announcement-ranking/event-hook.js';
 import {
   createHashCache,
@@ -554,6 +555,13 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
   if (imageAttachments.length === 0) return;
 
   try {
+    // 深夜メンテ枠でキュー待ちが見えたら保険の「ちょっと待ってね」を先に出す。
+    // 通常処理は止めず、結果はこのあと通常通り返す。
+    await maybeShowNightlyWait({
+      ocrApiUrl: OCR_API_URL,
+      headers: OCR_API_KEY ? { 'X-API-Key': OCR_API_KEY } : {},
+      send: (text) => message.reply(text),
+    });
     const ocrResults = await processMultipleOCR(
       imageAttachments.map(att => att.url),
       { isDebug }
@@ -568,7 +576,9 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
     if (kind === 'failed') {
       await message.react('<:ocr_error_api:1389800393332101311>');
       const failText = ocrResults.some(r => r && r.busy)
-        ? 'いまOCRが混雑しています。少し待ってからもう一度送ってください。'
+        ? (inNightlyWindow()
+          ? `${WAIT_MESSAGE}（混雑のため未処理だよ。少し待ってからもう一度送ってね）`
+          : 'いまOCRが混雑しています。少し待ってからもう一度送ってください。')
         : `<@${mentionDeveloper}> OCR処理に失敗しました。`;
       const failMsg = await message.channel.send(failText);
       // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
