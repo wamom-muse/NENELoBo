@@ -2,7 +2,7 @@ import { Client, GatewayIntentBits, Partials } from 'discord.js';
 import { setupBumpNoticeHandler, setupNextBumpOnStartup } from './BumpNotice.js';
 import { token } from './config.js';
 import { registerCommands, handleInteraction } from './commands.js';
-import { startAnnouncementScheduler } from './announcements.js';
+import { initAnnouncementRanking } from './announcement-ranking/index.js';
 import { registerMentionOCRHandler, registerOCRAlwaysHandler, registerRateToggleHandler, registerSekaiSendHandler } from './ocr.js';
 import { initVerify } from './verify/index.js';
 import { initLevel } from './level/index.js';
@@ -30,7 +30,6 @@ registerCommands();
 // Botが起動したらログ出力
 client.once('clientReady', async () => {
   console.log('Bot is online!');
-  startAnnouncementScheduler(client);
   console.log('📦 BumpNotice handler を登録します');
   setupBumpNoticeHandler(client);
 
@@ -66,6 +65,13 @@ initLevel(client).catch((e) => {
 // 初期化失敗でも本体は落とさない（initTempChannels 内で握る）。
 initTempChannels(client).catch((e) => {
   console.error('[temp-channels] 初期化で予期しないエラー:', e);
+});
+
+// お知らせ連動・新曲チャレンジ機能。連動アクションはサーバーごとに
+// /announce settings で設定し、状態はデータボリュームへ保存する。
+// 初期化失敗でも本体は落とさない（initAnnouncementRanking 内で握る）。
+initAnnouncementRanking(client).catch((e) => {
+  console.error('[announcement-ranking] 初期化で予期しないエラー:', e);
 });
 
 // 自動モデレーション（automod、検知専用）機能。AUTOMOD_LOG_CHANNEL_ID

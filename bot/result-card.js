@@ -46,11 +46,14 @@ export function renderCardUrl(ocrApiUrl) {
   return String(ocrApiUrl).replace(/\/ocr\/?$/, '/render-card');
 }
 
-/** /render-card へ送る payload を組み立てる。type は single / team / medley。 */
-export function buildCardPayload(type, players, rateMode = '100') {
+/** /render-card へ送る payload を組み立てる。type は single / team / medley。
+ * event は開催中ランキング対象リザルトのイベント仕様装飾
+ * （announcement-ranking が組み立てる。対象外では null で従来通り）。 */
+export function buildCardPayload(type, players, rateMode = '100', event = null) {
   return {
     type,
     rate_mode: rateMode === '101' ? '101' : '100',
+    ...(event ? { event } : {}),
     players: players.map((player, i) => {
       const picked = {};
       for (const field of PLAYER_FIELDS) {
@@ -76,7 +79,7 @@ function playerSummary(player) {
 }
 
 /** 添付画像の alt text（要約）。Discord の上限 1024 文字に収める。 */
-export function cardDescription(type, players) {
+export function cardDescription(type, players, event = null) {
   let text;
   if (type === 'single') {
     text = `スコア・達成率: ${playerSummary(players[0])}`;
@@ -87,6 +90,15 @@ export function cardDescription(type, players) {
     text = `${players.length}曲メドレースコア: ` +
       players.map((p, i) => `${i + 1}曲目 ${playerSummary(p)}`).join(' / ');
   }
+  if (event?.songs?.length) {
+    const parts = event.songs.map((song) => (
+      `${event.name || 'イベント'}開催中「${song.title}」`
+      + (song.rank != null ? ` 現在${song.rank}位` : '')
+      + ` ${Number(song.points || 0).toFixed(2)}点`
+      + (song.provisional ? '（暫定）' : '')
+    ));
+    text = `${text} / ${parts.join(' / ')}`;
+  }
   return text.length > 1024 ? `${text.slice(0, 1023)}…` : text;
 }
 
@@ -94,8 +106,11 @@ export function cardDescription(type, players) {
  * 画像カードを描画して AttachmentBuilder を返す。失敗時は null。
  * ocrApiUrl は既存の OCR_API_URL 設定をそのまま渡す。
  */
-export async function fetchResultCard(ocrApiUrl, type, players, rateMode = '100') {
-  return fetchCardAttachment(ocrApiUrl, buildCardPayload(type, players, rateMode));
+export async function fetchResultCard(
+  ocrApiUrl, type, players, rateMode = '100', event = null,
+) {
+  return fetchCardAttachment(
+    ocrApiUrl, buildCardPayload(type, players, rateMode, event));
 }
 
 /** payload そのままで描画して AttachmentBuilder を返す。失敗時は null。 */
@@ -115,7 +130,7 @@ export async function fetchCardAttachment(ocrApiUrl, payload) {
     if (buffer.length === 0) return null;
     return new AttachmentBuilder(buffer, {
       name: 'result-card.png',
-      description: cardDescription(payload.type, payload.players),
+      description: cardDescription(payload.type, payload.players, payload.event),
     });
   } catch (e) {
     console.error('画像カード描画に失敗:', e);

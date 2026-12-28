@@ -1,0 +1,387 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  aggregateRanking,
+  difficultyPoints,
+  formatRankingMessage,
+  parseSongAnnouncementTitle,
+  rankingPeriod,
+} from './logic.js';
+
+test('楽曲追加タイトルから曲名を取り出す', () => {
+  assert.equal(parseSongAnnouncementTitle('楽曲「テスト曲」追加！'), 'テスト曲');
+  assert.equal(
+    parseSongAnnouncementTitle('楽曲「a」b」追加！'),
+    'a」b',
+  );
+  assert.equal(parseSongAnnouncementTitle('イベント「x」開催！'), null);
+  assert.equal(parseSongAnnouncementTitle('楽曲「」追加！'), null);
+});
+
+test('期間は公開日から数えて7日目の23:59 JSTまで', () => {
+  // 2026-12-27 15:00 JST = 06:00 UTC
+  const published = Date.UTC(2026, 11, 27, 6, 0, 0);
+  const period = rankingPeriod(published);
+  assert.equal(period.startMs, published);
+  // 2027-01-02 23:59:59.999 JST = 14:59:59.999 UTC
+  assert.equal(period.endMs, Date.UTC(2027, 0, 2, 14, 59, 59, 999));
+});
+
+test('点数は達成率＋AP2点・FC1点', () => {
+  const ap = difficultyPoints(
+    { perfect: 100, great: 0, good: 0, bad: 0, miss: 0 }, 100);
+  assert.equal(ap.rate, 101);
+  assert.equal(ap.points, 103);
+  const fc = difficultyPoints(
+    { perfect: 99, great: 1, good: 0, bad: 0, miss: 0 }, 100);
+  assert.equal(fc.ap, false);
+  assert.equal(fc.fc, true);
+  assert.ok(Math.abs(fc.points - (100.7475 + 1)) < 1e-9);
+});
+
+function makeRanking() {
+  const difficulties = {};
+  for (const d of ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'MASTER', 'APPEND']) {
+    difficulties[d] = { level: 30, totalNotes: 100 };
+  }
+  return {
+    guildId: 'g1',
+    channelId: 'c1',
+    songTitle: 'テスト曲',
+    startMs: 1000,
+    endMs: 100000,
+    difficulties,
+  };
+}
+
+function entry(userId, difficulty, counts, postedMs, overrides = {}) {
+  return {
+    key: `img:${userId}-${difficulty}-${postedMs}.png`,
+    kind: 'solo',
+    song_title: 'テスト曲',
+    image_name: `${userId}-${difficulty}-${postedMs}.png`,
+    players: [{ difficulty, ...counts }],
+    records: [{
+      author_id: userId,
+      guild_id: 'g1',
+      channel_id: 'c1',
+      posted_at: new Date(postedMs).toISOString(),
+      original_message_id: `m-${userId}-${postedMs}`,
+      message_id: `r-${userId}-${postedMs}`,
+    }],
+    ...overrides,
+  };
+}
+
+const AP = { perfect: 100, great: 0, good: 0, bad: 0, miss: 0 };
+const ALL = ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'MASTER', 'APPEND'];
+
+test('全難易度APは全員1位で達成順に並ぶ', () => {
+  const ranking = makeRanking();
+  const entries = [];
+  // user-b が先に全AP、user-a が後に全AP
+  ALL.forEach((d, i) => entries.push(entry('user-b', d, AP, 2000 + i)));
+  ALL.forEach((d, i) => entries.push(entry('user-a', d, AP, 5000 + i)));
+  entries.push(entry('user-c', 'MASTER', AP, 3000));
+  const rows = aggregateRanking(entries, ranking);
+  assert.deepEqual(
+    rows.map((r) => [r.rank, r.userId]),
+    [[1, 'user-b'], [1, 'user-a'], [2, 'user-c']],
+  );
+  assert.equal(rows[0].points, 618);
+});
+
+test('自己ベストだけが残り、同点は同順位になる', () => {
+  const ranking = makeRanking();
+  const weak = { perfect: 90, great: 10, good: 0, bad: 0, miss: 0 };
+  const entries = [
+    entry('u1', 'MASTER', AP, 2000),
+    entry('u1', 'MASTER', weak, 3000),
+    entry('u2', 'MASTER', AP, 4000),
+  ];
+  const rows = aggregateRanking(entries, ranking);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].rank, 1);
+  assert.equal(rows[1].rank, 1);
+  assert.equal(rows[0].userId, 'u1');
+});
+
+test('対象外形式・整合性NG・期間外・別チャンネルは入らない', () => {
+  const ranking = makeRanking();
+  const entries = [
+    entry('u1', 'MASTER', AP, 2000, { kind: 'multi' }),
+    entry('u2', 'MASTER', { ...AP, perfect: 99 }, 2000),
+    entry('u3', 'MASTER', AP, 999999),
+    entry('u4', 'MASTER', AP, 2000, {
+      records: [{
+        author_id: 'u4', guild_id: 'g1', channel_id: 'other',
+        posted_at: new Date(2000).toISOString(),
+      }],
+    }),
+    entry('u5', 'MASTER', AP, 2000, { kind: 'medley' }),
+  ];
+  const rows = aggregateRanking(entries, ranking);
+  assert.deepEqual(rows.map((r) => r.userId), ['u5']);
+});
+
+test('同じ画像の再投稿は重複排除され、最初の投稿で判定する', () => {
+  const ranking = makeRanking();
+  const first = entry('u1', 'MASTER', AP, 2000);
+  const repost = entry('u2', 'MASTER', AP, 3000, {
+    key: first.key,
+    image_name: first.image_name,
+  });
+  const rows = aggregateRanking([repost, first], ranking);
+  assert.deepEqual(rows.map((r) => r.userId), ['u1']);
+});
+
+test('管理者除外はメッセージIDとキーで効く', () => {
+  const ranking = makeRanking();
+  const e1 = entry('u1', 'MASTER', AP, 2000);
+  const e2 = entry('u2', 'MASTER', AP, 3000);
+  const rows = aggregateRanking([e1, e2], ranking, {
+    keys: [],
+    messageIds: ['m-u1-2000'],
+  });
+  assert.deepEqual(rows.map((r) => r.userId), ['u2']);
+});
+
+test('ランキング表示は2000文字以内で内訳を含む', () => {
+  const ranking = makeRanking();
+  const entries = [];
+  for (let i = 0; i < 30; i += 1) {
+    entries.push(entry(`user-${i}`, 'MASTER', AP, 2000 + i));
+  }
+  const rows = aggregateRanking(entries, ranking);
+  const text = formatRankingMessage(ranking, rows);
+  assert.ok(text.length <= 2000);
+  assert.match(text, /618点満点/);
+  assert.match(text, /M:AP/);
+  assert.match(text, /ほか10人/);
+});
+
+import {
+  boardDescription,
+  boardDisplayRows,
+  buildBoardPayload,
+  buildMyRankPayload,
+  difficultySegments,
+  formatBoardFallback,
+  formatMyRank,
+  formatReminderNotice,
+  formatStartNotice,
+  remainingLabel,
+} from './logic.js';
+
+test('ボードpayloadは1〜3位が大きい行、4〜5位が小さい行でセグメント付き', () => {
+  const ranking = makeRanking();
+  const entries = [];
+  // user-0: 全AP（618点）、user-1..11: MASTER APのみ（103点、同順位）
+  ALL.forEach((d, i) => entries.push(entry('user-0', d, AP, 2000 + i)));
+  for (let i = 1; i < 12; i += 1) {
+    entries.push(entry(`user-${i}`, 'MASTER', AP, 3000 + i));
+  }
+  const rows = aggregateRanking(entries, ranking);
+  const names = new Map(rows.map((r) => [r.userId, `名前${r.userId}`]));
+
+  const payload = buildBoardPayload(
+    [{ ranking, rows }], names, { nowMs: 1000 });
+  const song = payload.songs[0];
+  assert.equal(song.phase, 'active');
+  assert.equal(song.participants, 12);
+  assert.equal(song.all_ap_count, 1);
+  assert.equal(song.max_points, 618);
+  // 1位1人＋2位（同順位）の大きい行は最大6行、残りは要約へ
+  assert.equal(song.rows.filter((r) => r.size === 'large').length, 6);
+  assert.equal(song.omitted_rows, 4);
+  const top = song.rows[0];
+  assert.equal(top.points, 618);
+  assert.equal(top.segments.length, 6);
+  assert.ok(top.segments.every(
+    (seg) => seg.status === 'ap' && seg.points === 103));
+  // セグメント合計が満点と一致する（バー100%）
+  assert.equal(
+    top.segments.reduce((sum, seg) => sum + seg.points, 0), 618);
+  const second = song.rows[1];
+  const master = second.segments.find((seg) => seg.difficulty === 'MASTER');
+  assert.equal(master.status, 'ap');
+  assert.equal(
+    second.segments.find((seg) => seg.difficulty === 'EASY').status,
+    'missing');
+});
+
+test('boardDisplayRowsは同順位を大きい行へ最大6行まで入れる', () => {
+  const rows = [
+    ...Array.from({ length: 7 }, (_, i) => ({ rank: 1, userId: `a${i}` })),
+    { rank: 2, userId: 'b' },
+    { rank: 4, userId: 'c' },
+    { rank: 5, userId: 'd' },
+    { rank: 6, userId: 'e' },
+  ];
+  const { large, small, omitted } = boardDisplayRows(rows);
+  assert.equal(large.length, 6);
+  assert.deepEqual(small.map((r) => r.userId), ['a6', 'b']);
+  assert.equal(omitted, 3); // 4位・5位・6位
+});
+
+test('APPEND無し曲は515点満点でセグメントが5つ', () => {
+  const ranking = makeRanking();
+  delete ranking.difficulties.APPEND;
+  const entries = ALL.slice(0, 5)
+    .map((d, i) => entry('user-1', d, AP, 2000 + i));
+  const rows = aggregateRanking(entries, ranking);
+  const segments = difficultySegments(rows[0], ranking);
+  assert.equal(segments.length, 5);
+  assert.equal(segments.reduce((sum, seg) => sum + seg.points, 0), 515);
+  const payload = buildBoardPayload([{ ranking, rows }], new Map());
+  assert.equal(payload.songs[0].max_points, 515);
+});
+
+test('残り表示と最終結果payloadのphase', () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(remainingLabel(3 * day, 0), 'あと3日');
+  assert.equal(remainingLabel(12 * 60 * 60 * 1000, 0), 'あと12時間');
+  assert.equal(remainingLabel(0, 1), '終了');
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const final = buildBoardPayload(
+    [{ ranking, rows }], new Map(), { phase: 'final', nowMs: 200000 });
+  assert.equal(final.songs[0].phase, 'final');
+  assert.equal(final.songs[0].remaining, '終了');
+});
+
+test('自分の順位payloadは未参加でも空セグメントを持つ', () => {
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const mine = buildMyRankPayload(
+    [{ ranking, rows }], 'user-1', 'わも', { nowMs: 1000 });
+  assert.equal(mine.mode, 'my-rank');
+  assert.equal(mine.songs[0].rows[0].rank, 1);
+  assert.deepEqual(
+    mine.songs[0].missing,
+    ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'APPEND']);
+  const empty = buildMyRankPayload(
+    [{ ranking, rows }], 'nobody', 'だれか', { nowMs: 1000 });
+  assert.equal(empty.songs[0].rows[0].rank, null);
+  assert.ok(empty.songs[0].rows[0].segments.every(
+    (seg) => seg.status === 'missing' && seg.points === 0));
+  assert.equal(empty.songs[0].missing.length, 6);
+});
+
+test('ボードのテキストフォールバックとalt textに順位要約が入る', () => {
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const items = [{ ranking, rows }];
+  assert.match(formatBoardFallback(items), /1位 <@user-1> 103\.00点/);
+  assert.match(boardDescription(items), /参加者1人/);
+  assert.match(boardDescription([]), /開催中のランキングはありません/);
+});
+
+test('開始・リマインド通知は複数曲を1投稿へ集約できる', () => {
+  const rankings = [
+    { songTitle: '曲A', endMs: 100000 },
+    { songTitle: '曲B', endMs: 100000 },
+  ];
+  const start = formatStartNotice(rankings, 'https://example.com/board');
+  assert.match(start, /新曲「曲A」追加/);
+  assert.match(start, /新曲「曲B」追加/);
+  assert.match(start, /投稿しよう/);
+  const reminder = formatReminderNotice([
+    { ranking: rankings[0], boardUrl: 'https://example.com/a' },
+    { ranking: rankings[1], boardUrl: 'https://example.com/b' },
+  ]);
+  assert.match(reminder, /「曲A」.*残り1日.*https:\/\/example\.com\/a/);
+  assert.match(reminder, /「曲B」.*残り1日.*https:\/\/example\.com\/b/);
+});
+
+test('自分の順位は未投稿難易度と未参加曲が分かる', () => {
+  const ranking = makeRanking();
+  const rows = aggregateRanking(
+    [entry('user-1', 'MASTER', AP, 2000)], ranking);
+  const other = { ...ranking, songTitle: '別の曲' };
+  const text = formatMyRank(
+    [{ ranking, rows }, { ranking: other, rows: [] }], 'user-1');
+  assert.match(text, /「テスト曲」: 1位 103\.00点/);
+  assert.match(text, /未投稿: EASY, NORMAL, HARD, EXPERT, APPEND/);
+  assert.match(text, /「別の曲」: 未参加/);
+});
+
+import {
+  EVENT_NAME,
+  applyEventCandidates,
+  buildEventSongDecoration,
+  eventCandidateForPlayer,
+  formatSongBoardContent,
+} from './logic.js';
+
+test('イベント名は新曲チャレンジで開始通知に使われる', () => {
+  assert.equal(EVENT_NAME, '新曲チャレンジ');
+  const ranking = makeRanking();
+  assert.match(formatSongBoardContent(ranking), /新曲チャレンジ「テスト曲」/);
+  const payload = buildBoardPayload([{ ranking, rows: [] }], new Map());
+  assert.equal(payload.event_name, EVENT_NAME);
+});
+
+test('バー内訳はAPだけAP表記で、それ以外は達成率4桁', () => {
+  const ranking = makeRanking();
+  // MASTER: FC（99P+1G）→ 達成率100.7475。FC表記は出ない
+  const fc = { perfect: 99, great: 1, good: 0, bad: 0, miss: 0 };
+  const rows = aggregateRanking([
+    entry('u1', 'EASY', AP, 2000),
+    entry('u1', 'MASTER', fc, 3000),
+  ], ranking);
+  const segments = difficultySegments(rows[0], ranking);
+  const master = segments.find((seg) => seg.difficulty === 'MASTER');
+  assert.equal(master.status, 'fc');
+  assert.equal(master.rate, 100.7475);
+  const text = formatMyRank([{ ranking, rows }], 'u1');
+  assert.match(text, /E:AP/);
+  assert.match(text, /M:100\.7475/);
+  assert.doesNotMatch(text, /FC(?![×])/);
+});
+
+test('イベント候補は対象曲・難易度・判定数一致のときだけ通る', () => {
+  const ranking = makeRanking();
+  const player = {
+    song_title: 'テスト曲', song_difficulty: 'MASTER', ...AP,
+  };
+  const candidate = eventCandidateForPlayer(player, ranking, 5000);
+  assert.equal(candidate.difficulty, 'MASTER');
+  assert.equal(candidate.points, 103);
+  assert.equal(eventCandidateForPlayer(
+    { ...player, song_title: '別の曲' }, ranking, 5000), null);
+  assert.equal(eventCandidateForPlayer(
+    { ...player, song_difficulty: null }, ranking, 5000), null);
+  assert.equal(eventCandidateForPlayer(
+    { ...player, perfect: 99 }, ranking, 5000), null);
+});
+
+test('投稿直後の候補を仮反映して順位と自己ベスト更新が分かる', () => {
+  const ranking = makeRanking();
+  const rows = aggregateRanking([
+    entry('u2', 'MASTER', AP, 2000),
+    entry('u1', 'EASY', AP, 2500),
+  ], ranking);
+  const candidate = eventCandidateForPlayer({
+    song_title: 'テスト曲', song_difficulty: 'MASTER', ...AP,
+  }, ranking, 5000);
+  const applied = applyEventCandidates(rows, 'u1', [candidate]);
+  assert.deepEqual(applied.improved, ['MASTER']);
+  assert.equal(applied.row.rank, 1);
+  assert.equal(applied.row.points, 206);
+  // 元のrowsは書き換えない（正式集計キャッシュを汚さない）
+  assert.equal(rows.find((r) => r.userId === 'u1').points, 103);
+
+  const decoration = buildEventSongDecoration(ranking, applied.row, {
+    improved: applied.improved, provisional: true, nowMs: 5000,
+  });
+  assert.equal(decoration.rank, 1);
+  assert.equal(decoration.provisional, true);
+  assert.deepEqual(decoration.improved, ['MASTER']);
+  assert.deepEqual(
+    decoration.missing, ['NORMAL', 'HARD', 'EXPERT', 'APPEND']);
+  assert.equal(decoration.max_points, 618);
+});

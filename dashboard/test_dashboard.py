@@ -784,6 +784,65 @@ class DashboardFlowTest(unittest.TestCase):
             self.assertTrue(resp.get_json()["ok"])
         self.assertEqual(len(self.sent), 2)
 
+    def test_internal_ranking_entries_filters_and_applies_correction(self):
+        # 対象: 設定チャンネル・期間内・ソロ。修正で曲名が対象曲へ
+        # 変わったものも含む。別チャンネルとマルチは含まない。
+        self.write_image("rank1.png", {
+            "recognized_at": iso(NOW),
+            "results": [new_player(title="誤認識曲", difficulty="MASTER",
+                                   counts=(1295, 0, 0, 0, 0))],
+            "discord": {"channel_id": "10", "message_id": "60",
+                        "original_message_id": "59", "author_id": USER,
+                        "guild_id": "555", "posted_at": iso(NOW),
+                        "format": "single-card"},
+            "discord_history": [{
+                "channel_id": "10", "message_id": "58",
+                "original_message_id": "57", "author_id": USER,
+                "guild_id": "555",
+                "posted_at": iso(NOW - timedelta(hours=1)),
+            }],
+        })
+        store = self.app.config["STORE"]
+        store.upsert_entry_state(
+            "img:rank1.png", USER,
+            corrected_json=json.dumps({
+                "song_title": "Calc.",
+                "players": [{"difficulty": "MASTER", "perfect": 1290,
+                             "great": 5, "good": 0, "bad": 0, "miss": 0}],
+            }))
+        self.write_image("rank-other-channel.png", {
+            "recognized_at": iso(NOW),
+            "results": [new_player()],
+            "discord": {"channel_id": "99", "message_id": "61",
+                        "original_message_id": "60", "author_id": USER,
+                        "guild_id": "555", "posted_at": iso(NOW),
+                        "format": "single-card"},
+        })
+        self.write_image("rank-multi.png", {
+            "recognized_at": iso(NOW),
+            "results": [new_player(), new_player()],
+            "discord": {"channel_id": "10", "message_id": "62",
+                        "original_message_id": "61", "author_id": USER,
+                        "guild_id": "555", "posted_at": iso(NOW),
+                        "format": "team-card"},
+        })
+        resp = self.internal("POST", "/internal/ranking-entries", {
+            "guild_id": "555",
+            "channel_id": "10",
+            "song_title": "Calc.",
+            "start_at": iso(NOW - timedelta(days=1)),
+            "end_at": iso(NOW + timedelta(days=6)),
+        })
+        self.assertEqual(resp.status_code, 200)
+        entries = resp.get_json()["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["key"], "img:rank1.png")
+        # 修正後の判定数が返る
+        self.assertEqual(entries[0]["players"][0]["perfect"], 1290)
+        # 再投稿履歴も含めて投稿記録が返る
+        self.assertEqual(len(entries[0]["records"]), 2)
+        self.assertEqual(entries[0]["records"][0]["author_id"], USER)
+
     def test_derive_internal_secret(self):
         self.assertIsNone(derive_internal_secret({}))
         self.assertEqual(

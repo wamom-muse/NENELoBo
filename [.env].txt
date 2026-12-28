@@ -25,14 +25,19 @@ BUMP_SURVEIL_GUILD=
 # メインBumpチャンネルID（bumpが送信されたか判定に使用）
 MAIN_BUMP_CHANNEL_ID=
 
-# ゲーム内お知らせをするチャンネルID(,で複数入力可)
+# お知らせ連動の初期設定（初回起動時に取り込まれる。以後の変更は
+# Discord の /announce settings で行う。docs/announcement-ranking.md 参照）
+# ゲーム内お知らせをするチャンネルID(GUILD_IDと同じ順で,区切り)
 ANNOUNCEMENT_CHANNEL_ID=
 
-# ゲーム内お知らせをするチャンネルID(ANNOUNCEMENT_CHANNEL_IDと同じ数入力。0にしたら@hereになる)
-ANNOUNCEMENT_ROLE_IDS=
+# お知らせDM通知の送信間隔ミリ秒(省略時1000。購読は /notify で各自ON/OFF)
+# ANNOUNCEMENT_DM_INTERVAL_MS=1000
 
-#生放送イベントを同時視聴するボイスチャンネルID(ANNOUNCEMENT_CHANNEL_IDと同じ数入力。)
+#生放送イベントを同時視聴するボイスチャンネルID(GUILD_IDと同じ順で,区切り)
 EVENT_CHANNEL_ID=
+
+# ネタバレ自動更新の対象サーバーID（初期値は自動OFF。手動 /event set でも使う）
+SPOILER_GUILD_ID=
 
 # ネタバレチャンネルID
 SPOILER_CHANNEL_ID=
@@ -40,7 +45,10 @@ SPOILER_CHANNEL_ID=
 # ネタバレチャンネルを見れたりするロールID(イベント開催時に剥奪)
 SPOILER_ROLE_ID=
 
-# マイセカイコンテスト宣伝機能の通知を送るチャンネルID
+# ネタバレ更新の通知チャンネルID
+SPOILER_NOTICE_CHANNEL_ID=
+
+# マイセカイ区切り投稿の対象サーバーID（初期値は自動OFF。手動 /event mysekai でも使う）
 MYSEKAI_GUILD_ID=
 
 # マイセカイコンテスト宣伝機能の通知を送るチャンネルID

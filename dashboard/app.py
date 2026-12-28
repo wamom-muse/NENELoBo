@@ -1132,6 +1132,92 @@ def create_app(config=None):
             "entries": entries,
         }
 
+    @app.route("/internal/ranking-entries", methods=["POST"])
+    def internal_ranking_entries():
+        """新曲チャレンジ集計用。設定チャンネル・期間・対象曲の
+        統一エントリ（修正・ラベル反映済み）を返す。
+
+        走査はファイル名/snowflake 時刻の window で期間近辺に絞り、
+        候補だけに修正適用（decorate）を行う。曲名フィルタは
+        修正で曲名が変わる場合があるため decorate の後で行う。
+        """
+        guard = internal_guard()
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        guild_id = str(body.get("guild_id") or "")
+        channel_id = str(body.get("channel_id") or "")
+        song_title = body.get("song_title")
+        start_at = entries_mod.parse_datetime(body.get("start_at"))
+        end_at = entries_mod.parse_datetime(body.get("end_at"))
+        if not guild_id or not channel_id or not song_title \
+                or start_at is None or end_at is None or end_at < start_at:
+            return {"error": "invalid_params"}, 400
+        if end_at - start_at > timedelta(days=31):
+            return {"error": "range_too_large"}, 400
+
+        _titles, table = song_data()
+        # ファイル名時刻と投稿時刻のずれ・再投稿履歴を見込んで広げる
+        window = (start_at - timedelta(days=2), end_at + timedelta(days=2))
+        loaded = entries_mod.load_entries(
+            cfg["images_dir"], cfg["card_state_dir"],
+            song_table=table, window=window)
+
+        def record_matches(record):
+            if record.get("bot") == "mini":
+                return False
+            posted_at = record.get("posted_at")
+            if posted_at is None or not (start_at <= posted_at <= end_at):
+                return False
+            if str(record.get("channel_id") or "") != channel_id:
+                return False
+            record_guild = record.get("guild_id")
+            return not record_guild or str(record_guild) == guild_id
+
+        candidates = []
+        for entry in loaded:
+            if entry.get("kind") not in ("solo", "medley"):
+                continue
+            records = entry.get("discord_records") or []
+            if any(record_matches(r) for r in records):
+                candidates.append(entry)
+
+        resolve_authors(candidates)
+        now = datetime.now(timezone.utc)
+        decorate_entries(candidates, now)
+
+        def serialize_ranking_entry(entry):
+            records = []
+            for record in entry.get("discord_records") or []:
+                records.append({
+                    "author_id": record.get("author_id") or entry.get("author_id"),
+                    "guild_id": record.get("guild_id"),
+                    "channel_id": record.get("channel_id"),
+                    "message_id": record.get("message_id"),
+                    "original_message_id": record.get("original_message_id"),
+                    "posted_at": (
+                        record["posted_at"].astimezone(timezone.utc).isoformat()
+                        if record.get("posted_at") else None
+                    ),
+                    "bot": record.get("bot"),
+                })
+            return {
+                "key": entry["key"],
+                "kind": entry["kind"],
+                "format": entry.get("format"),
+                "song_title": entry.get("song_title"),
+                "image_name": entry.get("image_name"),
+                "players": [
+                    {"difficulty": p.get("difficulty"),
+                     **{k: p.get(k) for k in COUNT_KEYS}}
+                    for p in entry["players"]
+                ],
+                "records": records,
+            }
+
+        matched = [e for e in candidates if e.get("song_title") == song_title]
+        return {"entries": [serialize_ranking_entry(e) for e in matched]}
+
     @app.route("/internal/send", methods=["POST"])
     def internal_send():
         guard = internal_guard()

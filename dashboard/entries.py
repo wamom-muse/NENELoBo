@@ -203,14 +203,66 @@ def _load_json(path):
 
 
 def _filename_datetime(name):
-    # bot が保存する画像名は ISO 時刻の ':' '.' を '-' に置換したもの
+    # bot が保存する画像名は ISO 時刻の ':' '.' を '-' に置換したもの。
+    # 現在の形式は "<時刻>-<ハッシュ先頭8文字>.<拡張子>" なので
+    # 先頭24文字だけでも時刻として読める。
     stem = Path(name).stem
+    for candidate in (stem, stem[:24]):
+        try:
+            return datetime.strptime(
+                candidate, "%Y-%m-%dT%H-%M-%S-%fZ").replace(
+                tzinfo=timezone.utc
+            )
+        except ValueError:
+            continue
+    return None
+
+
+def _snowflake_datetime(message_id):
+    """Discord snowflake から投稿時刻を取り出す。読めなければ None。"""
     try:
-        return datetime.strptime(stem, "%Y-%m-%dT%H-%M-%S-%fZ").replace(
-            tzinfo=timezone.utc
-        )
-    except ValueError:
+        value = int(message_id)
+    except (TypeError, ValueError):
         return None
+    if value <= 0:
+        return None
+    ms = (value >> 22) + 1420070400000
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+
+
+def _normalize_discord_record(raw):
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "author_id": str(raw["author_id"]) if raw.get("author_id") else None,
+        "guild_id": str(raw["guild_id"]) if raw.get("guild_id") else None,
+        "channel_id": str(raw["channel_id"]) if raw.get("channel_id") else None,
+        "message_id": str(raw["message_id"]) if raw.get("message_id") else None,
+        "original_message_id": (
+            str(raw["original_message_id"])
+            if raw.get("original_message_id") else None
+        ),
+        "posted_at": parse_datetime(raw.get("posted_at")),
+        "bot": raw.get("bot") if isinstance(raw.get("bot"), str) else None,
+    }
+
+
+def _discord_records(prediction):
+    """現在の discord 情報と discord_history（再投稿前の記録）を返す。
+
+    同じ画像の再投稿では discord が最新へ上書きされ、旧記録は
+    discord_history へ退避される。新曲チャレンジのように
+    「期間内の最初の投稿」で判定したい側のために両方を渡す。
+    """
+    records = []
+    current = _normalize_discord_record((prediction or {}).get("discord"))
+    if current:
+        records.append(current)
+    for raw in (prediction or {}).get("discord_history") or []:
+        record = _normalize_discord_record(raw)
+        if record:
+            records.append(record)
+    return records
 
 
 def _entry_from_image(image_path, prediction, label, song_table=None):
@@ -301,6 +353,7 @@ def _entry_from_image(image_path, prediction, label, song_table=None):
         "format": fmt or None,
         "label_source": label_source,
         "has_label": label is not None,
+        "discord_records": _discord_records(prediction),
     }, song_table)
 
 
@@ -325,6 +378,15 @@ def _entries_from_card_state(message_id, state, song_table=None):
         "label_source": None,
         "has_label": False,
     }
+    base["discord_records"] = [{
+        "author_id": base["author_id"],
+        "guild_id": base["guild_id"],
+        "channel_id": base["channel_id"],
+        "message_id": base["message_id"],
+        "original_message_id": base["original_message_id"],
+        "posted_at": base["posted_at"],
+        "bot": state.get("bot") if isinstance(state.get("bot"), str) else None,
+    }]
     def card_player(raw):
         player = normalize_player(raw)
         if isinstance(raw, dict) and "song_difficulty" in raw:
@@ -370,21 +432,35 @@ def _entries_from_card_state(message_id, state, song_table=None):
     }, song_table)]
 
 
-def load_entries(images_dir, card_state_dir, song_table=None):
+def load_entries(images_dir, card_state_dir, song_table=None, window=None):
     """全エントリを読み込む（投稿者フィルタ・期限フィルタは呼び出し側）。
 
     song_table は load_song_data の表 {(曲名, 難易度): {level,
     total_notes}}。旧形式の難易度逆引きと level 付与に使う。
     無ければ逆引き・level 付与なしで読む。
+
+    window=(開始, 終了) を渡すと、ファイル名の時刻（画像）と
+    snowflake の時刻（card-state）で範囲外を読み飛ばす。
+    ランキング集計のように期間が決まっている読み取りで、
+    全件走査を避けるためのもの。時刻が読めないファイルは
+    安全側で読み込む。呼び出し側は投稿時刻とのずれを見込んで
+    window を少し広げて渡すこと。
     """
     images_dir = Path(images_dir)
     card_state_dir = Path(card_state_dir)
     entries = []
     covered_message_ids = set()
 
+    def in_window(moment):
+        if window is None or moment is None:
+            return True
+        return window[0] <= moment <= window[1]
+
     if images_dir.is_dir():
         for image_path in sorted(images_dir.iterdir()):
             if not image_path.is_file() or image_path.suffix.lower() not in IMAGE_EXTS:
+                continue
+            if not in_window(_filename_datetime(image_path.name)):
                 continue
             prediction = _load_json(
                 images_dir / (image_path.name + ".ocr.json"))
@@ -401,6 +477,8 @@ def load_entries(images_dir, card_state_dir, song_table=None):
         for state_path in sorted(card_state_dir.glob("*.json")):
             message_id = state_path.stem
             if message_id in covered_message_ids:
+                continue
+            if not in_window(_snowflake_datetime(message_id)):
                 continue
             state = _load_json(state_path)
             if state is None:

@@ -36,9 +36,6 @@ export const OCR_CACHE_EPOCH = process.env.OCR_CACHE_EPOCH || '1';
 
 export const mentionDeveloper = process.env.MENTION_USER_USUALLY_YOU
 
-export const roleIds = process.env.ANNOUNCEMENT_ROLE_IDS
-  ? process.env.ANNOUNCEMENT_ROLE_IDS.split(',').map(id => id.trim())
-  : [];
 
 // ダッシュボード（リザルト確認・SEKAI rec連携）の公開URL
 export const dashboardUrl = process.env.DASHBOARD_URL || 'https://nenelobo.wamom.f5.si';
