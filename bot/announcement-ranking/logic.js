@@ -14,7 +14,7 @@ export const DIFFICULTY_SHORT = {
   APPEND: 'APD',
 };
 
-// イベント名（仮称）。ユーザーに見える名称はここを差し替える。
+// イベント名。ユーザーに見える名称はここで管理する。
 export const EVENT_NAME = '新曲チャレンジ';
 
 export const ACTION_KEYS = [
