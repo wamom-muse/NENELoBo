@@ -102,6 +102,7 @@ from ocr_speedup import (
     should_stop_lenient_recipes,
 )
 from versus_check import classify_versus_tokens, scaled_strip_size
+from nightly_wait import in_nightly_window, wait_message_if_needed
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1711,8 +1712,28 @@ def healthz():
 
     認証は掛けない（状態とキュー件数だけのため）。
     """
+    maintenance = {"in_window": in_nightly_window()}
+    message = wait_message_if_needed(busy=True)
+    if message:
+        maintenance["wait_message"] = message
     return jsonify({"status": "ok", "api_version": API_VERSION,
-                    "queue": OCR_GATE.stats()})
+                    "queue": OCR_GATE.stats(), "maintenance": maintenance})
+
+
+def _attach_wait_message(resp, queue_wait_ms):
+    """深夜枠でキュー待ちが長かった成功応答に表示用文面を載せる。"""
+    message = wait_message_if_needed(queue_wait_ms=queue_wait_ms)
+    if not message:
+        return resp
+    try:
+        payload = resp.get_json(silent=True)
+        if isinstance(payload, dict):
+            payload["maintenance_wait_message"] = message
+            resp.set_data(json.dumps(payload, ensure_ascii=False))
+            resp.content_type = "application/json"
+    except Exception:
+        pass
+    return resp
 
 
 @app.route("/ocr", methods=["POST"])
@@ -1799,6 +1820,7 @@ def ocr_endpoint():
                 image_decode_ms=image_decode_ms)
             # 自動調整の正規化用に人数を伝える（ソロ1・マルチ最大5）。
             # 認識失敗で results が空なら1人分として扱う。
+            resp = _attach_wait_message(resp, slot.wait_seconds * 1000)
             try:
                 results = resp.get_json(silent=True).get("results") or []
                 slot.report_work(max(1, len(results)))
@@ -1812,6 +1834,8 @@ def ocr_endpoint():
             "api_version": API_VERSION,
             "message": "OCRが混雑しています。しばらくしてから再度お試しください。",
             "queue": OCR_GATE.stats(),
+            **({"maintenance_wait_message": m}
+               if (m := wait_message_if_needed(busy=True)) else {}),
         })
         resp.status_code = 429
         resp.headers["Retry-After"] = "30"
@@ -1825,6 +1849,8 @@ def ocr_endpoint():
             "api_version": API_VERSION,
             "message": "OCRが混雑しています。しばらくしてから再度お試しください。",
             "queue": OCR_GATE.stats(),
+            **({"maintenance_wait_message": m}
+               if (m := wait_message_if_needed(busy=True)) else {}),
         })
         resp.status_code = 503
         resp.headers["Retry-After"] = "30"
