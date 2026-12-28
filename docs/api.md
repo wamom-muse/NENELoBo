@@ -97,8 +97,10 @@
 - 待ち行列が満杯なら `429`（`code: "queue_full"`、Retry-After 付き）、
   待ち時間超過なら `503`（`code: "queue_timeout"`）。どちらも
   `{"error": "busy", "message": "...", "queue": {...}}` 形式。
-- 深夜メンテ枠（既定 03:00-06:00 JST、`NIGHTLY_MAINTENANCE_START_HOUR` /
-  `NIGHTLY_MAINTENANCE_END_HOUR` で変更可）では、busy 応答とキュー待ちが
+- 深夜メンテ枠（既定 03:00-06:00 JST、`NIGHTLY_MAINTENANCE_START` /
+  `NIGHTLY_MAINTENANCE_END` の `HH:MM` 形式で分精度に変更可。
+  旧 `*_START_HOUR` / `*_END_HOUR` も使えるが `HH:MM` が優先）では、
+  busy 応答とキュー待ちが
   長かった成功応答に表示用文面 `maintenance_wait_message` が付く。
   `GET /healthz` の `maintenance.in_window` / `wait_message` でも確認できる。
 - 同時実行数は処理時間を見て自動調整される（初期2、範囲1〜3）。
