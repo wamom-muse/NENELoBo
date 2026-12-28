@@ -27,6 +27,25 @@ class NightlyWindowTest(unittest.TestCase):
         self.assertFalse(in_nightly_window(at(6, 0)))
         self.assertFalse(in_nightly_window(at(15, 0)))
 
+    def test_window_minute_precision_env(self):
+        env = {
+            "NIGHTLY_MAINTENANCE_START": "03:00",
+            "NIGHTLY_MAINTENANCE_END": "06:30",
+        }
+        self.assertFalse(in_nightly_window(at(2, 59), env))
+        self.assertTrue(in_nightly_window(at(3, 0), env))
+        self.assertTrue(in_nightly_window(at(6, 29), env))
+        self.assertFalse(in_nightly_window(at(6, 30), env))
+        # HH:MM が *_HOUR より優先する。
+        env2 = dict(env, NIGHTLY_MAINTENANCE_START_HOUR="0",
+                    NIGHTLY_MAINTENANCE_END_HOUR="6")
+        self.assertFalse(in_nightly_window(at(0, 30), env2))
+        self.assertTrue(in_nightly_window(at(6, 15), env2))
+        # 不正な HH:MM は *_HOUR / 既定へ落ちる。
+        env3 = {"NIGHTLY_MAINTENANCE_END": "25:99"}
+        self.assertTrue(in_nightly_window(at(5, 59), env3))
+        self.assertFalse(in_nightly_window(at(6, 0), env3))
+
     def test_window_from_utc(self):
         # 18:30 UTC = 03:30 JST
         utc = datetime(2026, 12, 28, 18, 30, tzinfo=timezone.utc)
