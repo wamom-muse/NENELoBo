@@ -102,7 +102,7 @@ class TitleFallbackTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_wide_ocr_limits_detection_canvas_size(self):
-        # 広域OCRだけ検出キャンバスを1920へ落とす（速度対策）。
+        # 広域OCRだけ検出キャンバスを1600へ落とす（裾対策）。
         # 帯の切り出し範囲と選別は変えない。
         seen = {}
 
@@ -130,7 +130,12 @@ class TitleFallbackTest(unittest.TestCase):
         )
         self.assertEqual(
             seen, {"canvas_size": title_fallback.TITLE_WIDE_OCR_CANVAS_SIZE})
-        self.assertEqual(title_fallback.TITLE_WIDE_OCR_CANVAS_SIZE, 1920)
+        self.assertEqual(title_fallback.TITLE_WIDE_OCR_CANVAS_SIZE, 1600)
+        # 既定2560・従来1920より小さく、帯幅1920の文字高が
+        # 検出側で大きく潰れない範囲に収める。
+        self.assertLess(title_fallback.TITLE_WIDE_OCR_CANVAS_SIZE, 1920)
+        self.assertGreaterEqual(
+            title_fallback.TITLE_WIDE_OCR_CANVAS_SIZE, 1280)
         self.assertEqual(analysis["selected"], "Wide Song")
         self.assertEqual(selected["label_difficulty"], "EXPERT")
 
