@@ -30,7 +30,7 @@ payload 形式:
 含めなくてよい。player に "first_phrase" 文字列があればそれを優先し、
 空文字列なら表示しない（公開 API 利用者向けの上書き口）。
 
-新曲チャレンジ（仮称）のボードは type="ranking-board" で、songs に開催中の曲
+新曲チャレンジのボードは type="ranking-board" で、songs に開催中の曲
 （曲名・期限ラベル・残り表示・phase・参加者数・全AP達成者数・
 ジャケットの assetbundleName・上位行）を持つ。曲ブロックを縦積みし、
 開催中は外枠＋「開催中」バッジ、1〜3位は難易度別カラーの
