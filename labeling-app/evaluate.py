@@ -7,6 +7,9 @@
   python3 evaluate.py --replay --limit 300 --stratified --seed 20261223 \
       --manifest /app/data/labeling/tuning/phase0/manifest.json \
       --trace-output traces.jsonl --dry-run
+  python3 evaluate.py --replay --limit 1000 --stratified \
+      --selection complement-hard --base-seed 20261230 --seed 20261231 \
+      --manifest /app/data/labeling/tuning/phase0/manifest.json --dry-run
 
 既定では保存済みの予測（bot が記録した OCR 結果）と正解ラベルを突き合わせる。
 --replay ではラベル画像を現在の result-calc に送り直して計測するので、
@@ -109,6 +112,16 @@ def print_selection_summary(summary, stream=None):
         print(f"上限: {summary['limit']}件", file=stream)
     if summary.get("stratified"):
         print(f"層別: seed={summary['seed']}", file=stream)
+    if summary.get("selection"):
+        print(f"選択方式: {summary['selection']}", file=stream)
+    if summary.get("selection") == "complement-hard":
+        print(
+            f"補集合: {summary['complement_selected']}件"
+            f"（補集合全体 {summary['complement_total']}件）",
+            file=stream)
+        print(
+            f"例外・難ケース充当: {summary['hard_fill']}件",
+            file=stream)
     if summary.get("trace_output"):
         print(f"トレース出力先: {summary['trace_output']}", file=stream)
         print(
@@ -148,6 +161,15 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=None,
                     help="層別サンプルのseed"
                          f"（既定: {replay_sampling.DEFAULT_SEED}）")
+    ap.add_argument("--selection",
+                    choices=("stratified", "complement-hard"),
+                    default=None,
+                    help="選択方式（既定: stratified）。"
+                         "complement-hard は --base-seed の層別選択の"
+                         "補集合＋例外・難ケースで上限件数を埋める")
+    ap.add_argument("--base-seed", type=int, default=None,
+                    help="complement-hard で再現する1回目の層別seed"
+                         "（--selection complement-hard 必須）")
     ap.add_argument("--manifest", default=None,
                     help="Phase 0 manifest.json。指定時は"
                          "evaluation_representativeだけを候補にする")
@@ -186,13 +208,32 @@ def main(argv=None):
         replay_only.append("--overwrite-trace")
     if args.concurrency is not None:
         replay_only.append("--concurrency")
+    if args.selection is not None:
+        replay_only.append("--selection")
+    if args.base_seed is not None:
+        replay_only.append("--base-seed")
     if replay_only and not args.replay:
         ap.error(
             ", ".join(replay_only)
             + " は --replay と一緒に指定してください")
+    selection = args.selection or "stratified"
     if args.stratified and args.limit is None:
         ap.error("--stratified には --limit の指定が必要です")
-    if args.seed is not None and not args.stratified:
+    if selection == "complement-hard":
+        if args.base_seed is None:
+            ap.error(
+                "--selection complement-hard には"
+                " --base-seed の指定が必要です")
+        if args.limit is None:
+            ap.error(
+                "--selection complement-hard には"
+                " --limit の指定が必要です")
+    elif args.base_seed is not None:
+        ap.error(
+            "--base-seed は --selection complement-hard と"
+            "一緒に指定してください")
+    if args.seed is not None and not args.stratified \
+            and selection != "complement-hard":
         ap.error("--seed は --stratified と一緒に指定してください")
     if args.overwrite_trace and not args.trace_output:
         ap.error("--overwrite-trace には --trace-output が必要です")
@@ -204,9 +245,11 @@ def main(argv=None):
     total_notes_map = label_format.default_total_notes_map(args.assets_dir)
     pairs = load_pairs(images_dir, total_notes_map)
     mode = "保存済み予測"
+    selection_stats = {}
     if args.replay:
         try:
             if not args.manifest and not args.stratified \
+                    and selection == "stratified" \
                     and args.limit is not None:
                 # 単純上限では全画像のハッシュ・寸法走査を避け、
                 # ファイル名順の先頭だけを注釈する。
@@ -221,10 +264,17 @@ def main(argv=None):
                     images_dir, pairs, manifest_path=args.manifest,
                     dedupe_candidates=(
                         True if args.manifest or args.stratified
+                        or selection == "complement-hard"
                         else None))
-                selected = replay_sampling.select_pairs(
-                    candidates, limit=args.limit,
-                    stratified=args.stratified, seed=seed)
+                if selection == "complement-hard":
+                    selected, selection_stats = \
+                        replay_sampling.select_complement_hard(
+                            candidates, limit=args.limit,
+                            base_seed=args.base_seed, seed=seed)
+                else:
+                    selected = replay_sampling.select_pairs(
+                        candidates, limit=args.limit,
+                        stratified=args.stratified, seed=seed)
             existing_ids = set()
             if args.trace_output:
                 existing_ids = trace_cache.load_existing_trace_ids(
@@ -243,7 +293,11 @@ def main(argv=None):
             "concurrency": args.concurrency or 1,
             "limit": args.limit,
             "stratified": args.stratified,
-            "seed": seed if args.stratified else None,
+            "seed": seed if args.stratified
+            or selection == "complement-hard" else None,
+            "selection": selection,
+            "base_seed": args.base_seed,
+            **selection_stats,
             "trace_output": args.trace_output,
             "overwrite_trace": args.overwrite_trace,
             "existing_trace_records": len(existing_ids),
