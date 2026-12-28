@@ -51,3 +51,19 @@ test('maybeShowNightlyWait は条件成立時のみ1回送り、失敗しても�
     fetchImpl: async () => { throw new Error('down'); }, now: inWindow, env: {},
   }), false);
 });
+
+test('HH:MM 形式で 06:30 終了を表現でき、*_HOUR より優先する', () => {
+  const env = {
+    NIGHTLY_MAINTENANCE_START: '03:00',
+    NIGHTLY_MAINTENANCE_END: '06:30',
+    NIGHTLY_MAINTENANCE_START_HOUR: '0',
+    NIGHTLY_MAINTENANCE_END_HOUR: '6',
+  };
+  // JST 02:59 / 03:00 / 06:29 / 06:30 = UTC 前日 17:59 / 18:00 / 21:29 / 21:30
+  assert.equal(inNightlyWindow(new Date('2026-12-28T17:59:00Z'), env), false);
+  assert.equal(inNightlyWindow(new Date('2026-12-28T18:00:00Z'), env), true);
+  assert.equal(inNightlyWindow(new Date('2026-12-28T21:29:00Z'), env), true);
+  assert.equal(inNightlyWindow(new Date('2026-12-28T21:30:00Z'), env), false);
+  // *_HOUR の 0時開始より HH:MM が優先する（JST 00:30 は枠外）。
+  assert.equal(inNightlyWindow(new Date('2026-12-28T15:30:00Z'), env), false);
+});

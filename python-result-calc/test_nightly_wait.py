@@ -17,6 +17,21 @@ class NightlyWaitTest(unittest.TestCase):
         self.assertTrue(in_nightly_window(
             early, {"NIGHTLY_MAINTENANCE_START_HOUR": "0"}))
 
+    def test_window_minute_precision_env(self):
+        env = {
+            "NIGHTLY_MAINTENANCE_START": "03:00",
+            "NIGHTLY_MAINTENANCE_END": "06:30",
+            # HH:MM が *_HOUR より優先する。
+            "NIGHTLY_MAINTENANCE_START_HOUR": "0",
+            "NIGHTLY_MAINTENANCE_END_HOUR": "6",
+        }
+        at = lambda h, m: datetime(2026, 12, 29, h, m, tzinfo=JST)
+        self.assertFalse(in_nightly_window(at(2, 59), env))
+        self.assertTrue(in_nightly_window(at(3, 0), env))
+        self.assertTrue(in_nightly_window(at(6, 29), env))
+        self.assertFalse(in_nightly_window(at(6, 30), env))
+        self.assertFalse(in_nightly_window(at(0, 30), env))
+
     def test_message_conditions(self):
         self.assertEqual(wait_message_if_needed(busy=True, now=IN, env={}), WAIT_MESSAGE)
         self.assertIsNone(wait_message_if_needed(busy=True, now=OUT, env={}))

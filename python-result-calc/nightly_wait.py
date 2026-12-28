@@ -5,6 +5,7 @@ busy 応答、キュー待ちが長かった成功応答に maintenance_wait_mes
 を載せ、呼び出し側が表示できるようにする。
 """
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
@@ -21,12 +22,27 @@ def _hour_env(env, name, fallback):
     return value if 0 <= value <= 23 else fallback
 
 
+def _time_env(env, name):
+    """ "HH:MM" を0時からの分数へ。不正なら None。"""
+    match = re.fullmatch(
+        r"(\d{1,2}):(\d{2})", str(env.get(name, "")).strip())
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    return hour * 60 + minute if hour <= 23 and minute <= 59 else None
+
+
 def maintenance_window(env=None):
+    """窓を0時からの分数で返す。HH:MM形式が *_HOUR より優先。"""
     env = os.environ if env is None else env
-    start = _hour_env(env, "NIGHTLY_MAINTENANCE_START_HOUR", 3)
-    end = _hour_env(env, "NIGHTLY_MAINTENANCE_END_HOUR", 6)
+    start = _time_env(env, "NIGHTLY_MAINTENANCE_START")
+    if start is None:
+        start = _hour_env(env, "NIGHTLY_MAINTENANCE_START_HOUR", 3) * 60
+    end = _time_env(env, "NIGHTLY_MAINTENANCE_END")
+    if end is None:
+        end = _hour_env(env, "NIGHTLY_MAINTENANCE_END_HOUR", 6) * 60
     if start >= end:
-        start, end = 3, 6
+        start, end = 3 * 60, 6 * 60
     return start, end
 
 
@@ -35,7 +51,8 @@ def in_nightly_window(now=None, env=None):
     if now.tzinfo is None:
         now = now.replace(tzinfo=JST)
     start, end = maintenance_window(env)
-    return start <= now.astimezone(JST).hour < end
+    local = now.astimezone(JST)
+    return start <= local.hour * 60 + local.minute < end
 
 
 def wait_message_if_needed(queue_wait_ms=None, now=None, env=None, busy=False):

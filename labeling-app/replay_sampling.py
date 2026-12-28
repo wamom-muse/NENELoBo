@@ -504,9 +504,19 @@ def _unique_stratified_candidates(candidates):
     return sorted(unique, key=lambda p: p["image"])
 
 
+def _shuffle_order(pairs, seed):
+    """seed由来の決定的シャッフル順。打ち切り時も完了分が代表になる。"""
+    return sorted(
+        pairs, key=lambda p: (_seed_rank(seed, p), p["image"]))
+
+
 def select_pairs(candidates, limit=None, stratified=False,
                  seed=DEFAULT_SEED):
-    """上限・層別条件で候補を選ぶ。戻り値はファイル名順。"""
+    """上限・層別条件で候補を選ぶ。
+
+    層別選択の戻り値はseed由来のシャッフル順（実行順）。選択集合は
+    従来の層別選択と同じで、順序だけがファイル名順と異なる。
+    """
     ordered = sorted(candidates, key=lambda p: p["image"])
     if limit is not None and (not isinstance(limit, int)
                               or isinstance(limit, bool) or limit <= 0):
@@ -518,7 +528,7 @@ def select_pairs(candidates, limit=None, stratified=False,
             "--stratified には --limit の指定が必要です")
     ordered = _unique_stratified_candidates(ordered)
     if limit >= len(ordered):
-        return ordered
+        return _shuffle_order(ordered, seed)
 
     strata = defaultdict(list)
     for pair in ordered:
@@ -631,7 +641,76 @@ def select_pairs(candidates, limit=None, stratified=False,
         if remaining_allocation.get(stratum, 0) > 0:
             remaining_allocation[stratum] -= 1
 
-    return sorted(selected.values(), key=lambda p: p["image"])
+    return _shuffle_order(list(selected.values()), seed)
+
+
+def _hard_priority_key(seed, pair):
+    """例外・難ケース優先の並び替えキー。小さいほど優先。"""
+    metadata = pair["_sampling"]
+    aspect = metadata["aspect"]
+    screen_type = metadata["screen_type"]
+    failure = metadata["primary_failure"]
+    failure_rank = (
+        _FAILURE_PRIORITY.index(failure)
+        if failure in _FAILURE_PRIORITY else len(_FAILURE_PRIORITY))
+    # 難ケースとしては未検証のBを検証済みAより先に見る。
+    quality_rank = {"B": 0, "A": 1, "C": 2}.get(
+        metadata["label_quality"], 3)
+    era = metadata["era"]
+    era_rank = int(era) if era.isdigit() else 9999
+    if aspect == "portrait" or screen_type in ("multi", "medley"):
+        tier = 0
+    elif failure != "success":
+        tier = 1
+    elif (metadata["label_quality"] in ("A", "B")
+          or era_rank <= 2023 or aspect == "squareish"):
+        tier = 2
+    else:
+        tier = 3
+    return (tier, failure_rank, quality_rank, era_rank,
+            _seed_rank(seed, pair), pair["image"])
+
+
+def select_complement_hard(candidates, limit, base_seed,
+                           seed=DEFAULT_SEED):
+    """1回目の補集合＋例外・難ケースでlimit件を選ぶ。
+
+    候補全体から base_seed の層別limit件（=1回目）を再現し、その
+    補集合を全件入れる。補集合がlimit未満なら不足分を1回目の選択内
+    から例外・難ケース優先で埋める。補集合がlimit以上なら補集合から
+    層別limit件。候補がlimit未満なら全件。戻り値は
+    (seedシャッフル順の選択, 内訳dict)。
+    """
+    if not isinstance(limit, int) or isinstance(limit, bool) \
+            or limit <= 0:
+        raise ReplaySamplingError("limit は正の整数で指定してください")
+    ordered = _unique_stratified_candidates(
+        sorted(candidates, key=lambda p: p["image"]))
+    base = select_pairs(
+        ordered, limit=limit, stratified=True, seed=base_seed)
+    base_names = {p["image"] for p in base}
+    complement = [p for p in ordered if p["image"] not in base_names]
+    stats = {
+        "candidate_total": len(ordered),
+        "base_selected": len(base),
+        "complement_total": len(complement),
+        "complement_selected": 0,
+        "hard_fill": 0,
+    }
+    if len(ordered) <= limit:
+        stats["complement_selected"] = len(complement)
+        return _shuffle_order(ordered, seed), stats
+    if len(complement) >= limit:
+        selected = select_pairs(
+            complement, limit=limit, stratified=True, seed=seed)
+        stats["complement_selected"] = len(selected)
+        return selected, stats
+    fill_count = limit - len(complement)
+    fill = sorted(
+        base, key=lambda p: _hard_priority_key(seed, p))[:fill_count]
+    stats["complement_selected"] = len(complement)
+    stats["hard_fill"] = len(fill)
+    return _shuffle_order(complement + fill, seed), stats
 
 
 def breakdown(pairs):
