@@ -9,24 +9,38 @@ function hourEnv(env, name, fallback) {
   return Number.isInteger(value) && value >= 0 && value <= 23 ? value : fallback;
 }
 
+// "HH:MM" を 0時からの分数へ。不正なら null。
+function timeEnv(env, name) {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(String(env?.[name] ?? '').trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  return hour <= 23 && minute <= 59 ? hour * 60 + minute : null;
+}
+
+// 窓は 0時からの分数で返す。HH:MM 形式が *_HOUR より優先。
 export function maintenanceWindow(env = process.env) {
-  let start = hourEnv(env, 'NIGHTLY_MAINTENANCE_START_HOUR', 3);
-  let end = hourEnv(env, 'NIGHTLY_MAINTENANCE_END_HOUR', 6);
-  if (start >= end) ({ start, end } = { start: 3, end: 6 });
+  let start = timeEnv(env, 'NIGHTLY_MAINTENANCE_START')
+    ?? hourEnv(env, 'NIGHTLY_MAINTENANCE_START_HOUR', 3) * 60;
+  let end = timeEnv(env, 'NIGHTLY_MAINTENANCE_END')
+    ?? hourEnv(env, 'NIGHTLY_MAINTENANCE_END_HOUR', 6) * 60;
+  if (start >= end) ({ start, end } = { start: 3 * 60, end: 6 * 60 });
   return { start, end };
 }
 
-export function jstHour(now = new Date()) {
+export function jstMinutes(now = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Tokyo', hour: 'numeric', hourCycle: 'h23',
+    timeZone: 'Asia/Tokyo', hour: 'numeric', minute: 'numeric', hourCycle: 'h23',
   }).formatToParts(now);
-  return Number(parts.find((p) => p.type === 'hour')?.value);
+  const hour = Number(parts.find((p) => p.type === 'hour')?.value);
+  const minute = Number(parts.find((p) => p.type === 'minute')?.value);
+  return hour * 60 + minute;
 }
 
 export function inNightlyWindow(now = new Date(), env = process.env) {
   const { start, end } = maintenanceWindow(env);
-  const hour = jstHour(now);
-  return start <= hour && hour < end;
+  const minutes = jstMinutes(now);
+  return start <= minutes && minutes < end;
 }
 
 export function queueIsWaiting(healthz) {
