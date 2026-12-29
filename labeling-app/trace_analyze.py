@@ -80,11 +80,33 @@ def _aspect_bucket(ratio):
 
 
 def _screen_dimension(value):
-    text = _safe_token(value).lower()
-    if text.startswith("single"):
-        return "single"
-    if text in ("multi", "medley", "versus"):
-        return text
+    # 画面種別は single/multi/versus/unknown。medley は投稿形式なので
+    # single へ寄せる（旧 manifest の medley もここで吸収する）。
+    return label_format.normalize_screen_type(value)
+
+
+def _chart_type(trace, label, manifest_record, pred_rows):
+    """譜面種別（official/custom/unknown）を集計用に取り出す。
+
+    calc 側が chart_type を出す前は記録が無いため unknown になる。
+    trace → label → manifest の順で、最初に読めた値を採用する。
+    """
+    candidates = [trace.get("chart_type")]
+    final = trace.get("final")
+    if isinstance(final, dict):
+        candidates.append(final.get("chart_type"))
+    candidates.extend(row.get("chart_type") for row in pred_rows)
+    if isinstance(label, dict):
+        candidates.append(label.get("chart_type"))
+        prediction = label.get("prediction")
+        if isinstance(prediction, dict):
+            candidates.append(prediction.get("chart_type"))
+    if manifest_record:
+        candidates.append(manifest_record.get("chart_type"))
+    for candidate in candidates:
+        chart_type = label_format.normalize_chart_type(candidate)
+        if chart_type != "unknown":
+            return chart_type
     return "unknown"
 
 
@@ -363,11 +385,19 @@ def _record_view(record, manifest_by_sha256):
         aspect = _safe_token(manifest_record.get("aspect_bucket"))
     if aspect == "unknown":
         aspect = _aspect_bucket(image.get("aspect_ratio"))
-    screen_type = "unknown"
-    if manifest_record:
-        screen_type = _screen_dimension(manifest_record.get("screen_type"))
-    if screen_type == "unknown":
-        screen_type = _screen_dimension(trace.get("screen_type"))
+    # ランクマは manifest では single に埋もれるため、trace 側の
+    # screen_type / performance.layout / versus_check 陽性を優先する。
+    if label_format.has_versus_signal(trace) or (
+            label is not None
+            and label_format.has_versus_signal(label)):
+        screen_type = "versus"
+    else:
+        screen_type = "unknown"
+        if manifest_record:
+            screen_type = _screen_dimension(
+                manifest_record.get("screen_type"))
+        if screen_type == "unknown":
+            screen_type = _screen_dimension(trace.get("screen_type"))
 
     return {
         "trace": trace,
@@ -378,6 +408,8 @@ def _record_view(record, manifest_by_sha256):
         "era": _era(label, manifest_record),
         "aspect": aspect,
         "screen_type": screen_type,
+        "chart_type": _chart_type(
+            trace, label, manifest_record, pred_rows),
         "label_quality": _label_quality(label, manifest_record),
         "source_kind": _source_kind(label, manifest_record),
         "primary_failure": primary_failure,
@@ -976,8 +1008,7 @@ def _counts_analysis(views):
         trace = view["trace"]
         trace_players = trace.get("players") or []
         if not view["pred_rows"]:
-            result["no_result_screen_type"][
-                _safe_token(trace.get("screen_type"))] += 1
+            result["no_result_screen_type"][view["screen_type"]] += 1
             regions = trace.get("regions") or {}
             result["no_result_label_detection_failure_reason"][
                 _safe_token(
@@ -2289,10 +2320,10 @@ def _structural_gate_scope(views):
     x0 が閾値より十分右にあれば、ゲートで見逃さない根拠になる。
     """
     # manifest の screen_type は対戦画像でも single 等になるため、
-    # 対戦判定は trace 側の screen_type / performance.layout で行う。
+    # view 構築時に trace 側の versus 判定を優先済み。
     def is_versus(view):
         return (
-            _safe_token(view["trace"].get("screen_type")) == "versus"
+            view["screen_type"] == "versus"
             or _performance_view(view)["layout"] == "versus")
 
     standard = [view for view in views if not is_versus(view)]
@@ -2641,8 +2672,8 @@ def analyze_records(records, manifest=None):
         "dimensions": {
             dimension: _summarize_groups(views, dimension)
             for dimension in (
-                "era", "aspect", "screen_type", "label_quality",
-                "source_kind", "primary_failure")
+                "era", "aspect", "screen_type", "chart_type",
+                "label_quality", "source_kind", "primary_failure")
         },
         "failure_tags": _counter_dict(failure_tags),
         "title_failures": {
@@ -2839,13 +2870,15 @@ def render_text(result):
         "era": "時期",
         "aspect": "アスペクト比",
         "screen_type": "画面種別",
+        "chart_type": "譜面種別",
         "label_quality": "ラベル品質",
         "source_kind": "取得元",
         "primary_failure": "主要失敗",
     }
     for dimension, label in dimension_labels.items():
         lines.append(f"{label}:")
-        for name, summary in result["dimensions"][dimension].items():
+        for name, summary in result["dimensions"].get(
+                dimension, {}).items():
             lines.append("  " + _summary_line(name, summary))
 
     lines.append("")

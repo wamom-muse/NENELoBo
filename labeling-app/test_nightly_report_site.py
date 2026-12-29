@@ -108,6 +108,36 @@ class NightlyReportSiteTest(unittest.TestCase):
         self.assertNotIn("http://", detail)
         self.assertNotIn("https://", detail)
 
+    def test_legacy_medley_merges_into_single_and_chart_type(self):
+        analysis = _analysis()
+        analysis["dimensions"]["screen_type"] = {
+            "single": _group(900, 800),
+            "medley": _group(54, 50),
+            "multi": _group(40, 5),
+            "versus": _group(6, 4),
+        }
+        analysis["dimensions"]["chart_type"] = {
+            "official": _group(990, 855),
+            "custom": _group(10, 4),
+        }
+        summary = site.summarize({
+            "run_id": "legacy", "meta": {}, "analysis": analysis})
+        screen = summary["dimensions"]["screen_type"]
+        self.assertNotIn("medley", screen)
+        self.assertEqual(screen["single"]["records"], 954)
+        self.assertEqual(screen["single"]["full_match"]["match"], 850)
+        # 元の run JSON は書き換えない。
+        self.assertIn(
+            "medley", analysis["dimensions"]["screen_type"])
+        detail = site.render_run(summary)
+        self.assertIn("ソロ（single）", detail)
+        self.assertIn("マルチ（multi）", detail)
+        self.assertIn("ランクマ（versus）", detail)
+        self.assertNotIn("メドレー", detail)
+        self.assertIn("譜面種別", detail)
+        self.assertIn("公式（official）", detail)
+        self.assertIn("カスタム（custom）", detail)
+
     def test_mobile_tables_wrap_instead_of_clipping(self):
         summary = site.summarize({
             "run_id": "mobile", "meta": {}, "analysis": _analysis()})

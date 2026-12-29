@@ -131,8 +131,12 @@ _DIMENSION_LABELS = {
     "screen_type": {
         "single": "ソロ（single）",
         "multi": "マルチ（multi）",
-        "medley": "メドレー（medley）",
-        "versus": "対戦（versus）",
+        "versus": "ランクマ（versus）",
+        "unknown": "不明（unknown）",
+    },
+    "chart_type": {
+        "official": "公式（official）",
+        "custom": "カスタム（custom）",
         "unknown": "不明（unknown）",
     },
     "label_quality": {
@@ -147,7 +151,8 @@ _DIMENSION_LABELS = {
 _DIMENSION_ORDER = {
     "aspect": ("portrait", "ultrawide", "landscape", "wide_16_9",
                "squareish", "unknown"),
-    "screen_type": ("single", "multi", "medley", "versus", "unknown"),
+    "screen_type": ("single", "multi", "versus", "unknown"),
+    "chart_type": ("official", "custom", "unknown"),
     "label_quality": ("B", "C", "A", "X", "unknown"),
 }
 
@@ -223,6 +228,65 @@ def load_run(path):
     return {"run_id": run_id, "meta": meta, "analysis": analysis}
 
 
+def _canonical_dimension_value(key, name):
+    """旧 run JSON の区分値を現行taxonomyへ寄せる。
+
+    medley は投稿形式であり画面種別ではないため single へ合算する。
+    """
+    text = str(name or "").strip().lower()
+    if key == "screen_type":
+        if text.startswith(("single", "medley")):
+            return "single"
+        if text.startswith(("multi", "team")):
+            return "multi"
+        if text.startswith("versus"):
+            return "versus"
+        return "unknown"
+    if key == "chart_type":
+        if text.startswith("official"):
+            return "official"
+        if text.startswith("custom"):
+            return "custom"
+        return "unknown"
+    return name
+
+
+def _merge_group(target, group):
+    """集計グループ同士を数値だけ再帰的に合算する。"""
+    for field, value in group.items():
+        current = target.get(field)
+        if isinstance(value, dict) and isinstance(current, dict):
+            _merge_group(current, value)
+        elif _num(value) is not None and _num(current) is not None:
+            target[field] = current + value
+        elif field not in target:
+            target[field] = value
+    return target
+
+
+def _normalized_dimensions(dimensions):
+    if not isinstance(dimensions, dict):
+        return {}
+    normalized = {}
+    for key, groups in dimensions.items():
+        if key not in ("screen_type", "chart_type") \
+                or not isinstance(groups, dict):
+            normalized[key] = groups
+            continue
+        merged = {}
+        for name, group in groups.items():
+            if not isinstance(group, dict):
+                continue
+            canonical = _canonical_dimension_value(key, name)
+            if canonical in merged:
+                _merge_group(merged[canonical], group)
+            else:
+                # 元の run JSON を書き換えないよう複製してから合算する。
+                merged[canonical] = json.loads(json.dumps(group))
+        normalized[key] = merged
+    return normalized
+
+
 def summarize(run):
     """表示用の集計値だけを取り出す。生データは持ち回らない。"""
     meta, analysis = run["meta"], run["analysis"]
@@ -248,7 +312,8 @@ def summarize(run):
         "labeled": _num(analysis.get("labeled_records")),
         "overall": overall,
         "by_split": analysis.get("by_split") or {},
-        "dimensions": analysis.get("dimensions") or {},
+        "dimensions": _normalized_dimensions(
+            analysis.get("dimensions") or {}),
         "execution": execution,
         "test_records_excluded": _num(
             (analysis.get("performance") or {}).get(
@@ -543,6 +608,7 @@ def render_run(summary):
         _speed_chart(summary),
         _split_section(summary),
         _dimension_section(summary, "screen_type", "画面種別"),
+        _dimension_section(summary, "chart_type", "譜面種別"),
         _dimension_section(summary, "aspect", "アスペクト比別"),
         _dimension_section(
             summary, "label_quality", "ラベル品質別",
