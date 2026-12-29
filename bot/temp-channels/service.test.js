@@ -314,6 +314,44 @@ async function leaveVoice(world, member) {
   );
 }
 
+test('他機能のコマンドは無視する（サブコマンドなしでも例外・返信しない）', async () => {
+  const world = makeWorld();
+  const { service, members, panelChannel } = world;
+  try {
+    // /pomodoro のようなサブコマンドなしコマンドでは、discord.js の
+    // getSubcommand()（引数なし＝必須）が例外を投げる。再現する。
+    const pomodoro = fakeInteraction(world, {
+      member: members.user1,
+      channel: panelChannel,
+      commandName: 'pomodoro',
+    });
+    pomodoro.options.getSubcommand = (required = true) => {
+      if (required) {
+        const err = new Error('No subcommand');
+        err.code = 'CommandInteractionOptionNoSubcommand';
+        throw err;
+      }
+      return null;
+    };
+    await service.handleInteraction(pomodoro);
+    assert.equal(pomodoro.replied, false);
+    assert.equal(pomodoro.replies.length, 0);
+
+    // サブコマンド持ちの他機能コマンドも同様に素通りさせる
+    const level = fakeInteraction(world, {
+      member: members.user1,
+      channel: panelChannel,
+      commandName: 'level',
+      subcommand: 'rank',
+    });
+    await service.handleInteraction(level);
+    assert.equal(level.replied, false);
+    assert.equal(level.replies.length, 0);
+  } finally {
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
 test('チケット: パネル投稿→作成（重複防止）→担当→クローズで記録が残る', async () => {
   const world = makeWorld();
   const { service, members, panelChannel, logChannel, category } = world;

@@ -1825,7 +1825,17 @@ export function createTempChannelsService(client, config, deps = {}) {
       }
 
       if (!interaction.isChatInputCommand?.()) return undefined;
-      const subcommand = interaction.options.getSubcommand();
+      // 自分のコマンド以外は素通りさせる。他機能のサブコマンドなし
+      // コマンド（/pomodoro 等）で getSubcommand() を呼ぶと例外になり、
+      // catch のエラー返信が interaction を消費してしまうため、
+      // コマンド名の確認を先に行う。
+      if (
+        interaction.commandName !== 'ticket' &&
+        interaction.commandName !== 'temp-voice'
+      ) {
+        return undefined;
+      }
+      const subcommand = interaction.options.getSubcommand(false);
 
       if (interaction.commandName === 'ticket') {
         if (subcommand === 'panel') return await handleTicketPanel(interaction);
