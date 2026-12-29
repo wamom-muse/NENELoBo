@@ -47,6 +47,7 @@ from pathlib import Path
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 COUNT_KEYS = ("perfect", "great", "good", "bad", "miss")
 DIFFICULTIES = ("EASY", "NORMAL", "HARD", "EXPERT", "MASTER", "APPEND")
+CHART_TYPES = ("official", "custom", "unknown")
 EXPIRY_DAYS = 30
 
 
@@ -76,6 +77,60 @@ def normalize_difficulty(value):
         return None
     difficulty = value.strip().upper()
     return difficulty if difficulty in DIFFICULTIES else None
+
+
+def normalize_chart_type(value):
+    """譜面種別を正規化する。不明・不正値は "unknown"。"""
+    if isinstance(value, str) and value.strip().lower() in CHART_TYPES:
+        return value.strip().lower()
+    return "unknown"
+
+
+def chart_fields(*holders):
+    """chart_type 系フィールドを優先順に拾う。
+
+    戻り値: {chart_type（手動ラベル優先の実効値）, chart_type_auto
+    （画像マーカー等の自動判定）, custom_chart_confirmed（マーカー確定。
+    手動でofficialへ変えてもランキング除外が解けない）,
+    chart_type_reasons}。holders は優先順（ラベル→予測→カード等）。
+    確定フラグはどの holder にあっても拾う（画像由来を正とする）。
+    """
+    chart_type = "unknown"
+    chart_type_auto = "unknown"
+    reasons = []
+    confirmed = False
+    for holder in holders:
+        if not isinstance(holder, dict):
+            continue
+        if holder.get("custom_chart_confirmed") is True:
+            confirmed = True
+        value = normalize_chart_type(holder.get("chart_type"))
+        if chart_type == "unknown" and value != "unknown":
+            chart_type = value
+        raw_reasons = holder.get("chart_type_reasons")
+        if isinstance(raw_reasons, list):
+            for reason in raw_reasons:
+                if isinstance(reason, str) and reason not in reasons:
+                    reasons.append(reason)
+    # 自動判定は確定フラグ・理由を持つ側（予測/カード）を正とする
+    for holder in holders:
+        if not isinstance(holder, dict):
+            continue
+        if holder.get("custom_chart_confirmed") is True or \
+                holder.get("chart_type_reasons"):
+            chart_type_auto = normalize_chart_type(
+                holder.get("chart_type"))
+            break
+    if confirmed:
+        chart_type_auto = "custom"
+        if chart_type == "unknown":
+            chart_type = "custom"
+    return {
+        "chart_type": chart_type,
+        "chart_type_auto": chart_type_auto,
+        "custom_chart_confirmed": confirmed,
+        "chart_type_reasons": reasons,
+    }
 
 
 def normalize_player(raw, default_name=None):
@@ -166,6 +221,11 @@ def apply_corrected(entry, corrected, song_table=None):
     if not isinstance(corrected, dict):
         return entry
     entry["song_title"] = corrected.get("song_title")
+    # 手動の譜面種別は実効値へ反映するが、マーカー確定
+    # (custom_chart_confirmed) は画像由来を正として消さない。
+    if "chart_type" in corrected:
+        entry["chart_type"] = normalize_chart_type(
+            corrected.get("chart_type"))
     rows = corrected.get("players") or []
     if rows:
         legacy_top_difficulty = normalize_difficulty(
@@ -353,6 +413,8 @@ def _entry_from_image(image_path, prediction, label, song_table=None):
         "format": fmt or None,
         "label_source": label_source,
         "has_label": label is not None,
+        **chart_fields(label, ok_results[0] if ok_results else None,
+                       prediction),
         "discord_records": _discord_records(prediction),
     }, song_table)
 
@@ -408,6 +470,7 @@ def _entries_from_card_state(message_id, state, song_table=None):
                 "image_name": image_names[i] if i < len(image_names) else None,
                 "medley_index": i,
                 "song_title": raw.get("song_title"),
+                **chart_fields(raw, state),
                 "players": [card_player(raw)],
             }, song_table))
         return entries
@@ -428,6 +491,7 @@ def _entries_from_card_state(message_id, state, song_table=None):
         "kind": "multi" if card_type == "team" or len(players_raw) > 1 else "solo",
         "image_name": image_names[0] if image_names else None,
         "song_title": song_title,
+        **chart_fields(first, state),
         "players": players,
     }, song_table)]
 
