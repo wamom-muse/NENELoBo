@@ -17,6 +17,7 @@ from card_render import (
     BG,
     CARD,
     DIFFICULTY_COLORS,
+    TRACK,
     _segment_label,
     _difficulty_text,
     _first_phrase,
@@ -281,6 +282,59 @@ class RenderCardTest(unittest.TestCase):
                 "type": "ranking-board", "mode": "my-rank",
                 "songs": [empty_song]}))[0], 1280)
 
+
+    def test_ranking_board_jacket_missing_omits_frame(self):
+        # ジャケット資産が無い／読めないときは枠も豆腐も出さず、
+        # タイトルが左端（ブロック内側 x=80）から始まる
+        base_song = {
+            "title": "BOSS",
+            "deadline": "2027/01/04 23:59 JST",
+            "remaining": "あと7日",
+            "phase": "active",
+            "participants": 2,
+            "all_ap_count": 0,
+            "max_points": 515,
+            "omitted_rows": 0,
+            "rows": [],
+        }
+        # ブロック開始 y=104、ジャケット枠は x=80..172, y=124..216
+        for jacket in (None, "jacket_missing_dummy"):
+            song = dict(base_song, jacket=jacket)
+            img = Image.open(BytesIO(render_card(
+                {"type": "ranking-board", "songs": [song]}))).convert("RGB")
+            region = [img.getpixel((x, y))
+                      for x in range(80, 172) for y in range(124, 216)]
+            self.assertNotIn(TRACK, region, jacket)
+            # 左端付近にタイトル文字（背景でない画素）がある
+            title_region = [img.getpixel((x, y))
+                            for x in range(80, 110) for y in range(126, 162)]
+            self.assertTrue(any(px != BG for px in title_region), jacket)
+
+        # 資産があればジャケットが貼られ、タイトルは右へ寄る
+        jackets_dir = os.path.join(_fixture_dir, "jackets")
+        os.makedirs(jackets_dir, exist_ok=True)
+        Image.new("RGB", (200, 200), (220, 40, 40)).save(
+            os.path.join(jackets_dir, "jacket_dummy.png"))
+        song = dict(base_song, jacket="jacket_dummy")
+        img = Image.open(BytesIO(render_card(
+            {"type": "ranking-board", "songs": [song]}))).convert("RGB")
+        self.assertEqual(img.getpixel((126, 170)), (220, 40, 40))
+        jacket_region = [img.getpixel((x, y))
+                         for x in range(90, 162) for y in range(140, 206)]
+        self.assertTrue(all(px == (220, 40, 40) for px in jacket_region))
+
+        # 「あなたの順位」も同じブロック描画で枠を出さない
+        my_song = dict(base_song, jacket=None, rows=[{
+            "rank": 1, "name": "わも", "points": 103.0,
+            "ap_count": 1, "fc_count": 0, "size": "large",
+            "segments": [],
+        }], missing=[])
+        img = Image.open(BytesIO(render_card({
+            "type": "ranking-board", "mode": "my-rank",
+            "songs": [my_song]}))).convert("RGB")
+        region = [img.getpixel((x, y))
+                  for x in range(80, 172) for y in range(124, 216)]
+        self.assertNotIn(TRACK, region)
 
     def test_segment_label_ap_only_and_rate_4decimals(self):
         self.assertEqual(_segment_label(
