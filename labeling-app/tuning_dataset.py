@@ -66,7 +66,7 @@ _DIMENSION_VALUE_ORDERS = {
     "resolution": (
         "under_1mp", "1_to_2mp", "2_to_4mp", "4mp_or_more",
         "unknown"),
-    "screen_type": ("single", "multi", "medley", "unknown"),
+    "screen_type": ("single", "multi", "versus", "unknown"),
     "master_title": ("present", "absent", "unknown"),
     "label_quality": ("A", "B", "C", "unknown"),
     "recent_period": ("recent", "older_or_unknown"),
@@ -295,17 +295,42 @@ def _source_kind(supplied, metadata):
     return "unknown"
 
 
-def _screen_type(metadata, label, prediction):
+def _posting_format(metadata):
+    """投稿形式（single-card / team-card / medley-card 等）を残す。
+
+    medley は画面種別ではなく投稿形式なので、screen_type とは別に
+    ここへ保持し、既存の format 情報（discord.format）を壊さない。
+    """
     for item in metadata:
         discord = item.get("discord")
-        fmt = str(discord.get("format") or "") if isinstance(
-            discord, dict) else ""
-        if fmt.startswith("medley"):
-            return "medley"
-        if fmt.startswith("team"):
-            return "multi"
-        if fmt.startswith("single"):
-            return "single"
+        fmt = str(discord.get("format") or "").strip().lower() \
+            if isinstance(discord, dict) else ""
+        if fmt and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", fmt):
+            return fmt
+    return None
+
+
+def _screen_type(metadata, label, prediction):
+    """画面種別 single/multi/versus/unknown。
+
+    medley 投稿の各画像はソロ画面なので single。ランクマは投稿形式
+    では single に埋もれるため、versus 判定の記録を先に見る。
+    """
+    containers = list(metadata)
+    if isinstance(label, dict):
+        containers.append(label)
+    if any(label_format.has_versus_signal(c) for c in containers):
+        return "versus"
+    for item in containers:
+        explicit = label_format.normalize_screen_type(
+            item.get("screen_type"))
+        if explicit != "unknown":
+            return explicit
+    posting_format = _posting_format(metadata)
+    if posting_format:
+        screen_type = label_format.normalize_screen_type(posting_format)
+        if screen_type != "unknown":
+            return screen_type
     players = label.get("players") if isinstance(label, dict) else None
     if isinstance(players, list) and players:
         return "multi" if len(players) > 1 else "single"
@@ -505,6 +530,7 @@ def _scan_directory(images_dir, prefix, supplied_source, total_notes_map,
             "bytes": len(data),
             "image_readable": info["image_readable"],
             "screen_type": _screen_type(metadata, label, prediction),
+            "posting_format": _posting_format(metadata),
             "player_count_truth": (
                 len(players) if isinstance(players, list) else None),
             "label_status": label_status,
@@ -665,9 +691,11 @@ def assign_groups(records, near_duplicate_threshold=
             and isinstance(r.get("player_count_truth"), int)
         }
         screen_types = {
-            r["screen_type"] for r in unit_records
+            label_format.normalize_screen_type(r["screen_type"])
+            for r in unit_records
             if r.get("label_status") == "labeled"
-            and r.get("screen_type") not in (None, "unknown")
+            and label_format.normalize_screen_type(
+                r.get("screen_type")) != "unknown"
         }
         units.append({
             "sha256": sha256,
@@ -813,11 +841,24 @@ def assign_splits(records, dataset_version=DATASET_VERSION):
     groups = defaultdict(list)
     for record in records:
         groups[record["group_id"]].append(record)
+
+    def legacy_screen_type(record):
+        # taxonomy 変更（medley→single、versus 新設）で既存グループの
+        # split が動かないよう、割当ハッシュの層キーだけ旧区分で固定
+        # する。集計・表示の screen_type は新区分を使う。
+        posting_format = str(record.get("posting_format") or "")
+        if posting_format.startswith("medley") or str(
+                record.get("screen_type") or "").startswith("medley"):
+            return "medley"
+        screen_type = label_format.normalize_screen_type(
+            record.get("screen_type"))
+        return "single" if screen_type == "versus" else screen_type
+
     for group_id, group_records in groups.items():
         stratum = "|".join([
             _majority([r["era_bucket"] for r in group_records]),
             _majority([r["aspect_bucket"] for r in group_records]),
-            _majority([r["screen_type"] for r in group_records]),
+            _majority([legacy_screen_type(r) for r in group_records]),
             _majority([r["source_kind"] for r in group_records]),
         ])
         digest = hashlib.sha256(
@@ -1072,7 +1113,11 @@ def _dimension_value(record, dimension):
     if dimension == "recent_period":
         return str(record.get("_recent_period") or "older_or_unknown")
     field = _DIMENSION_FIELDS.get(dimension, dimension)
-    return str(record.get(field) or "unknown")
+    value = str(record.get(field) or "unknown")
+    if dimension == "screen_type":
+        # 旧 manifest レコードの medley も single として集計する。
+        return label_format.normalize_screen_type(value)
+    return value
 
 
 def _dimension_sort_key(dimension, value):
