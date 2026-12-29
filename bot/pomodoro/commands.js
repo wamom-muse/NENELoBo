@@ -21,10 +21,10 @@ export function buildPomodoroCommands() {
       sub
         .setName('start')
         .setDescription('今いるVCでポモドーロを開始します（既定: 集中25分/休憩5分/長休憩15分×4）');
-      integerOption(sub, 'work', '集中の分数（既定: 25）', 'workMinutes');
-      integerOption(sub, 'break', '休憩の分数（既定: 5）', 'breakMinutes');
-      integerOption(sub, 'long_break', '長休憩の分数（既定: 15）', 'longBreakMinutes');
-      integerOption(sub, 'cycles', 'サイクル数（既定: 4）', 'cycles');
+      integerOption(sub, 'work', '集中の分数（既定: 25、一般は5分以上）', 'workMinutes');
+      integerOption(sub, 'break', '休憩の分数（既定: 5、一般は3分以上）', 'breakMinutes');
+      integerOption(sub, 'long_break', '長休憩の分数（既定: 15、一般は3分以上）', 'longBreakMinutes');
+      integerOption(sub, 'cycles', 'サイクル数（既定: 4、一般は4まで）', 'cycles');
       sub.addStringOption((opt) =>
         opt
           .setName('sound')
