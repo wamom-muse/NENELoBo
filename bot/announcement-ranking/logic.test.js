@@ -385,3 +385,25 @@ test('投稿直後の候補を仮反映して順位と自己ベスト更新が�
     decoration.missing, ['NORMAL', 'HARD', 'EXPERT', 'APPEND']);
   assert.equal(decoration.max_points, 618);
 });
+
+test('難易度不明でも判定合計が一意なら手入力修正として入る', () => {
+  const ranking = makeRanking();
+  ranking.difficulties = {
+    EASY: { level: 5, totalNotes: 100 },
+    MASTER: { level: 31, totalNotes: 200 },
+  };
+  const counts = { perfect: 200, great: 0, good: 0, bad: 0, miss: 0 };
+  const rows = aggregateRanking(
+    [entry('u1', null, counts, 2000)], ranking);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].best.MASTER.points, 103);
+  // 難易度が入っていて合計が合わない場合は救済しない
+  const wrong = aggregateRanking(
+    [entry('u1', 'EASY', counts, 2000)], ranking);
+  assert.equal(wrong.length, 0);
+  // 合計が複数難易度に一致する場合は決められない
+  ranking.difficulties.APPEND = { level: 32, totalNotes: 200 };
+  const ambiguous = aggregateRanking(
+    [entry('u1', null, counts, 2000)], ranking);
+  assert.equal(ambiguous.length, 0);
+});

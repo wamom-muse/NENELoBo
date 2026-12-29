@@ -112,6 +112,10 @@ export function emptyState() {
     dmSubscriptions: {},
     // `${announcementId}:${guildId}` -> DM送信記録（再起動後の再開用）
     dmDeliveries: {},
+    // messageId -> { playersHash, updatedAt }
+    // イベント装飾を付け直し済みのリザルトカード内容ハッシュ。
+    // 手入力修正で内容が変わったときだけ再判定するための記録
+    cardDecorations: {},
     // `${guildId}:${channelId}` -> 購読ボタンが付いている最新投稿
     dmButtonMessages: {},
     // ボタン除去に失敗した旧投稿（次回に再試行する）
@@ -223,6 +227,10 @@ export class AnnouncementRankingStore {
       if (!this.state.dmDeliveries
           || typeof this.state.dmDeliveries !== 'object') {
         this.state.dmDeliveries = {};
+      }
+      if (!this.state.cardDecorations
+          || typeof this.state.cardDecorations !== 'object') {
+        this.state.cardDecorations = {};
       }
       if (!this.state.dmButtonMessages
           || typeof this.state.dmButtonMessages !== 'object') {

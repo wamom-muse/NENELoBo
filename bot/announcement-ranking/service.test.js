@@ -129,7 +129,7 @@ function makeService(t, { env, channels, deps = {}, users = {}, store: givenStor
     fetchBoardImageFn: async () => ({ name: 'ranking-board.png' }),
     ...deps,
   });
-  return { service, store, client };
+  return { service, store, client, dir, config };
 }
 
 const ENV = {
@@ -393,7 +393,7 @@ async function setupTwoSongs(t, deps = {}) {
   );
   const entriesBySong = { 曲A: [], 曲B: [] };
   const boardPayloads = [];
-  const { service, store } = makeService(t, {
+  const { service, store, dir } = makeService(t, {
     env: ENV,
     channels,
     deps: {
@@ -425,6 +425,7 @@ async function setupTwoSongs(t, deps = {}) {
   return {
     service,
     store,
+    dir,
     channels,
     entriesBySong,
     boardPayloads,
@@ -1078,4 +1079,108 @@ test('リザルトとボードのチャンネルを分けられる', async (t) =
   assert.equal(board.channelId, 'board-ch-2');
   assert.notEqual(board.messageId, oldMessageId);
   assert.equal(board.messageId, channels['board-ch-2'].sent[0].id);
+});
+
+test('ジャケット資産が後から届いたらボードを再描画する', async (t) => {
+  const ctx = await setupTwoSongs(t);
+  await ctx.service.tick();
+  const sent = ctx.channels['ranking-ch'].sent;
+  assert.equal(sent.length, 2);
+  // 資産が無い間は差分なしで編集しない
+  await ctx.service.tick();
+  assert.equal(sent[0].edits.length, 0);
+  // 曲Aのジャケットだけ同期が追いついたら曲Aのボードだけ編集する
+  fs.mkdirSync(path.join(ctx.dir, 'jackets'), { recursive: true });
+  fs.writeFileSync(path.join(ctx.dir, 'jackets', 'jacket_a.png'), 'png');
+  await ctx.service.tick();
+  assert.equal(sent[0].edits.length, 1);
+  assert.equal(sent[1].edits.length, 0);
+  assert.equal(ctx.boardPayloads.length, 3);
+  assert.equal(ctx.boardPayloads[2].songs[0].jacket, 'jacket_a');
+});
+
+test('手入力修正で対象曲になったカードへ装飾を付け直し、外れたら外す', async (t) => {
+  const channels = { 'ranking-ch': fakeChannel('ranking-ch') };
+  const cardDir = fs.mkdtempSync(path.join(process.cwd(), '.cardstate-test-'));
+  t.after(() => fs.rmSync(cardDir, { recursive: true, force: true }));
+  const rendered = [];
+  const { service, store } = makeService(t, {
+    env: ENV,
+    channels,
+    deps: {
+      fetchRankingEntriesFn: async () => [],
+      cardStateDir: cardDir,
+      fetchResultCardAttachmentFn: async (payload) => {
+        rendered.push(payload);
+        return { name: 'result-card.png' };
+      },
+      saveCardStateFn: async (messageId, payload, channelId, meta) => {
+        const file = path.join(cardDir, `${messageId}.json`);
+        const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+        fs.writeFileSync(file, JSON.stringify(
+          { ...existing, ...payload, channel_id: channelId, ...meta }));
+      },
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'ranking-ch';
+    s.ranking.enabled = true;
+  });
+  const now = Date.now();
+  const difficulties = {
+    EASY: { level: 5, totalNotes: 50 },
+    MASTER: { level: 31, totalNotes: 100 },
+  };
+  store.state.rankings.r1 = {
+    id: 'r1', guildId: 'g1', resultChannelId: 'ranking-ch',
+    boardChannelId: 'ranking-ch', songId: 99, songTitle: '新曲テスト',
+    jacket: null, difficulties,
+    startMs: now - 1000, endMs: now + 7 * 24 * 60 * 60 * 1000,
+    phase: 'active', exclusions: { keys: [], messageIds: [] },
+  };
+  // 曲名不明で投稿されたカード（装飾なし）
+  const messageId = String(
+    (BigInt(now - 1420070400000) << 22n) + 1n);
+  const cardMessage = {
+    id: messageId,
+    content: '',
+    edits: [],
+    async edit(next) { this.edits.push(next); },
+  };
+  channels['ranking-ch'].sent.push(cardMessage);
+  const writeCard = (songTitle, difficulty) => {
+    fs.writeFileSync(path.join(cardDir, `${messageId}.json`), JSON.stringify({
+      type: 'single', rate_mode: '100', channel_id: 'ranking-ch',
+      guild_id: 'g1', author_id: 'user-1', bot: 'main',
+      posted_at: new Date(now).toISOString(),
+      players: [{
+        song_title: songTitle, song_difficulty: difficulty,
+        perfect: 100, great: 0, good: 0, bad: 0, miss: 0,
+      }],
+    }));
+  };
+  writeCard(null, 'MASTER');
+  await service.tick();
+  assert.equal(cardMessage.edits.length, 0);
+  assert.equal(rendered.length, 0);
+
+  // 手入力で対象曲へ修正（難易度は不明のまま。判定合計で一意に決まる）
+  writeCard('新曲テスト', null);
+  await service.tick();
+  assert.equal(cardMessage.edits.length, 1);
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].event.songs[0].title, '新曲テスト');
+  assert.equal(rendered[0].event.songs[0].rank, 1);
+
+  // 内容が変わらなければ再編集しない
+  await service.tick();
+  assert.equal(cardMessage.edits.length, 1);
+
+  // 対象外の曲へ直したら装飾を外す
+  writeCard('別の曲', 'MASTER');
+  await service.tick();
+  assert.equal(cardMessage.edits.length, 2);
+  assert.equal(rendered[1].event, undefined);
 });
