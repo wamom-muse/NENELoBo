@@ -60,6 +60,11 @@ export function labelToPrediction(label) {
       player: i + 1,
       song_title: label.song_title ?? null,
       song_difficulty: difficulty ? String(difficulty).toUpperCase() : null,
+      // 創作譜面フラグはラベル（手動）＋予測由来の確定を引き継ぐ。
+      // 確定分は手動でofficialへ変えてもランキング除外が解けない。
+      ...(label.chart_type ? { chart_type: label.chart_type } : {}),
+      ...(label.custom_chart_confirmed
+        ? { custom_chart_confirmed: true } : {}),
       ...counts,
       score: counts.perfect * 3 + counts.great * 2 + counts.good,
     });
