@@ -1374,10 +1374,68 @@ logger.info(
     started = false;
   }
 
+  // --- ポモドーロ完遂EXP（pomodoro 機能からの依頼口） ---
+  // レートは logic.json の pomodoroXp.xpPerFocusMinute（既定0で無効）。
+  // 対象ギルド以外・レベル未起動・レート0では静かに無効を返す。
+  function isPomodoroXpEnabled(targetGuildId) {
+    return Boolean(
+      started &&
+        db &&
+        String(targetGuildId) === String(guildId) &&
+        logic.pomodoroXpPerFocusMinute() > 0,
+    );
+  }
+
+  // entries: [{ userId, focusSeconds }]（資格判定は pomodoro 側）。
+  // ボイスXPとして既存 updateXp 経路（レベルアップ報酬・合計報酬・
+  // DBキュー）を通す。戻り値 { enabled, grants: [{userId, displayName, xp}] }
+  async function grantPomodoroXp({ guildId: targetGuildId, entries, originChannel = null } = {}) {
+    if (!isPomodoroXpEnabled(targetGuildId)) {
+      return { enabled: false, grants: [] };
+    }
+    const guild = client.guilds?.cache?.get?.(String(guildId));
+    if (!guild) return { enabled: false, grants: [] };
+    const grants = [];
+    for (const entry of entries ?? []) {
+      const xp = logic.calculatePomodoroXp(entry?.focusSeconds);
+      if (xp < 1) continue;
+      let member = guild.members?.cache?.get?.(String(entry.userId)) ?? null;
+      if (!member) {
+        try {
+          member = await getMemberSafely(guild, String(entry.userId));
+        } catch (err) {
+          logger.error(
+            `[pomodoro-xp] メンバー取得に失敗 (${entry.userId}):`,
+            err?.message ?? err,
+          );
+          continue;
+        }
+      }
+      if (!member || member.user?.bot) continue;
+      await updateXp(member, xp, 'voice', originChannel);
+      grants.push({
+        userId: String(entry.userId),
+        displayName:
+          member.displayName ?? member.user?.username ?? member.user?.tag ?? String(entry.userId),
+        xp,
+      });
+    }
+    if (grants.length > 0) {
+      logger.info(
+        `[pomodoro-xp] 完遂EXPを付与: ${grants
+          .map((grant) => `${grant.displayName} +${grant.xp}`)
+          .join(', ')}`,
+      );
+    }
+    return { enabled: true, grants };
+  }
+
   return {
     start,
     stop,
     shutdown,
+    isPomodoroXpEnabled,
+    grantPomodoroXp,
     // テスト・確認用
     flushDbQueue,
     activeVoiceUsers,
