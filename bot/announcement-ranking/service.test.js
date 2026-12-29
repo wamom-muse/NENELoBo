@@ -1097,6 +1097,24 @@ test('ジャケット資産が後から届いたらボードを再描画する',
   assert.equal(sent[1].edits.length, 0);
   assert.equal(ctx.boardPayloads.length, 3);
   assert.equal(ctx.boardPayloads[2].songs[0].jacket, 'jacket_a');
+
+  // ジャケット未確認の曲Bは、対象リザルト投稿をきっかけに
+  // 順位内容が変わらなくてもボードを描き直して資産を再確認する
+  const decoration = await ctx.service.eventDecorationForResult({
+    guildId: 'g1', channelId: 'ranking-ch', userId: 'user-1',
+    postedMs: ctx.getNow(), kind: 'single',
+    players: [{
+      song_title: '曲B', song_difficulty: 'MASTER',
+      perfect: 100, great: 0, good: 0, bad: 0, miss: 0,
+    }],
+  });
+  assert.ok(decoration);
+  await ctx.service.tick();
+  assert.equal(sent[0].edits.length, 1);
+  assert.equal(sent[1].edits.length, 1);
+  // 再確認は1回で済み、差分なしの編集は繰り返さない
+  await ctx.service.tick();
+  assert.equal(sent[1].edits.length, 1);
 });
 
 test('手入力修正で対象曲になったカードへ装飾を付け直し、外れたら外す', async (t) => {
