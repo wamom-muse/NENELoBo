@@ -52,6 +52,35 @@ class FakeVoiceChannel {
       id: 'bot1',
       user: { id: 'bot1', bot: true },
     });
+    // VCのテキストチャット（ダッシュボードのフォールバック表示先）
+    this.sent = [];
+    this.messageMap = new Map();
+    this.messages = {
+      fetch: async (messageId) => {
+        const message = this.messageMap.get(String(messageId));
+        if (!message) throw new Error('Unknown Message');
+        return message;
+      },
+    };
+  }
+
+  async send(payload) {
+    const message = new FakeMessage(this, payload);
+    this.sent.push(message);
+    this.messageMap.set(message.id, message);
+    return message;
+  }
+
+  setHumans(memberIds) {
+    for (const [id, member] of [...this.members]) {
+      if (!member.user.bot) this.members.delete(id);
+    }
+    for (const memberId of memberIds) {
+      this.members.set(memberId, {
+        id: memberId,
+        user: { id: memberId, bot: false },
+      });
+    }
   }
 }
 
@@ -149,14 +178,19 @@ class FakeInteraction {
     button = null,
     checkinCycle = null,
     panelAction = null,
+    dashboardAction = null,
+    dashboardModal = false,
     prefs = { sound: 'cuckoo', statusMode: 'guild' },
     modalKind = null,
     fields = {},
     channel = null,
+    channelId = 't1',
+    message = null,
   } = {}) {
     this.guildId = 'g1';
-    this.channelId = 't1';
+    this.channelId = channelId;
     this.channel = channel;
+    this.message = message;
     this.user = { id: userId };
     this.member = {
       voice: { channelId: voiceChannelId },
@@ -209,11 +243,15 @@ class FakeInteraction {
       ? `pomodoro-checkin:v1:${checkinCycle}`
       : button
         ? `pomodoro:${button}:v1`
-        : panelAction
-        ? `pomodoro-panel:${panelAction}:${prefs.sound}:${prefs.statusMode}`
-        : modalKind
-          ? `pomodoro-panel-modal:${modalKind}:${prefs.sound}:${prefs.statusMode}`
-          : null;
+        : dashboardAction
+          ? `pomodoro-dash:${dashboardAction}:v1:${prefs.sound}:${prefs.statusMode}`
+          : dashboardModal
+            ? `pomodoro-dash-modal:custom:v1:${prefs.sound}:${prefs.statusMode}`
+            : panelAction
+              ? `pomodoro-panel:${panelAction}:${prefs.sound}:${prefs.statusMode}`
+              : modalKind
+                ? `pomodoro-panel-modal:${modalKind}:${prefs.sound}:${prefs.statusMode}`
+                : null;
     this.fields = {
       getTextInputValue: (id) =>
         fields[id] == null ? '' : String(fields[id]),
@@ -224,10 +262,12 @@ class FakeInteraction {
       getString: (name) => options[name] ?? null,
       getBoolean: (name) => options[name] ?? null,
     };
-    this.isButton = () => Boolean(button || panelAction || checkinCycle != null);
-    this.isModalSubmit = () => Boolean(modalKind);
-    this.isFromMessage = () => Boolean(modalKind);
-    this.isChatInputCommand = () => !button && !panelAction && !modalKind;
+    this.isButton = () =>
+      Boolean(button || panelAction || dashboardAction || checkinCycle != null);
+    this.isModalSubmit = () => Boolean(modalKind || dashboardModal);
+    this.isFromMessage = () => Boolean(modalKind || dashboardModal);
+    this.isChatInputCommand = () =>
+      !button && !panelAction && !modalKind && !dashboardAction && !dashboardModal;
     this.replies = [];
     this.deferReplies = [];
     this.editReplies = [];
@@ -286,6 +326,7 @@ function makeHarness({
   ttsResult = { ok: true, status: 'queued' },
   seedSessions = null,
   seedSettings = null,
+  seedDashboards = null,
   guildIds = [],
   botPermissions = null,
   restError = null,
@@ -293,15 +334,20 @@ function makeHarness({
   // 一般ユーザーの下限テストは userId: 'u2' で行う。
   ownerId = 'u1',
   levelService = null,
+  // 一時VCの生成部屋モック。null なら temp-channels 未配線（ダッシュボード無効）。
+  // 配列で渡すと getTempVoiceRoom / listTempVoiceRooms がその内容を返す
+  // （テスト中に書き換え可能）。
+  tempRooms = null,
 } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pomodoro-service-'));
-  if (seedSessions || seedSettings) {
+  if (seedSessions || seedSettings || seedDashboards) {
     fs.writeFileSync(
       path.join(dataDir, 'state.json'),
       JSON.stringify({
         version: 1,
         sessions: seedSessions ?? {},
         ...(seedSettings ? { settings: seedSettings } : {}),
+        ...(seedDashboards ? { dashboards: seedDashboards } : {}),
       }),
     );
   }
@@ -352,6 +398,20 @@ function makeHarness({
         registeredGuilds.push(guildId);
       },
       levelService,
+      tempChannels: tempRooms
+        ? {
+            getTempVoiceRoom: (guildId, voiceChannelId) =>
+              tempRooms.find(
+                (room) =>
+                  String(room.guildId) === String(guildId) &&
+                  String(room.voiceChannelId) === String(voiceChannelId),
+              ) ?? null,
+            listTempVoiceRooms: (guildId) =>
+              tempRooms.filter(
+                (room) => String(room.guildId) === String(guildId),
+              ),
+          }
+        : null,
     },
   );
 
@@ -364,7 +424,18 @@ function makeHarness({
     registeredGuilds,
     restCalls: client.restCalls,
     voiceChannel,
+    tempRooms,
     dataDir,
+    // 入退室イベントを実ハンドラ経由で流し、完了まで待つ
+    async voiceMove(userId, fromChannelId, toChannelId, bot = false) {
+      const state = (channelId) => ({
+        id: userId,
+        channelId,
+        guild: { id: 'g1' },
+        member: { user: { id: userId, bot } },
+      });
+      await service.onVoiceStateUpdate(state(fromChannelId), state(toChannelId));
+    },
     setNow(value) {
       now = value;
     },
@@ -984,7 +1055,8 @@ test('config: 表示は誰でも可、変更はManageGuildのみ、保存と即�
   const viewFields = Object.fromEntries(
     viewEmbed.fields.map((field) => [field.name, field.value]),
   );
-  assert.equal(viewFields['表示'], '有効');
+  assert.equal(viewFields['ステータス表示'], '有効');
+  assert.equal(viewFields['一時VC入室時の自動表示'], '有効');
   assert.match(viewFields['集中中'], /🍅 集中中 \{cycle\}\/\{cycles\}/);
   assert.match(viewFields['Botの権限'], /権限はそろってる/);
   assert.match(viewEmbed.description, /閲覧のみ/);
@@ -1801,4 +1873,497 @@ test('復元: 停止中の空白は滞在に数えず基準点を取り直す', 
   const session = h.service.state.sessions['g1:v1'];
   assert.equal(session.participants.u1.focusSeconds, 60);
   assert.equal(session.attendanceSettledAt, T0 + 10 * MIN);
+});
+
+// ---- 一時VC入室時ダッシュボード ----
+
+const TEMP_ROOM = {
+  guildId: 'g1',
+  voiceChannelId: 'v1',
+  textChannelId: 't1',
+  mode: 'owner',
+  ownerId: 'u1',
+};
+
+function dashboardMessages(channel) {
+  return channel.sent.filter(
+    (message) =>
+      message.payload.embeds?.[0]?.data?.title === '🍅 ポモドーロやる？',
+  );
+}
+
+function liveDashboards(channel) {
+  return dashboardMessages(channel).filter((message) => !message.deleted);
+}
+
+// 空室の生成部屋で起動したハーネス（復元表示と入室表示を分けるため）
+async function makeDashboardHarness(opts = {}) {
+  const h = makeHarness({ tempRooms: [{ ...TEMP_ROOM }], ...opts });
+  h.voiceChannel.setHumans([]);
+  await h.start();
+  return h;
+}
+
+async function joinRoom(h, userIds = ['u1']) {
+  h.voiceChannel.setHumans(userIds);
+  await h.voiceMove(userIds.at(-1), null, 'v1');
+}
+
+test('ダッシュボード: 最初の入室で聞き専テキストへ表示、2人目では出ない', async () => {
+  const h = await makeDashboardHarness();
+  await joinRoom(h);
+  const shown = liveDashboards(h.channel);
+  assert.equal(shown.length, 1);
+  const buttons = shown[0].payload.components.flatMap((row) =>
+    row.components.map((button) => button.data),
+  );
+  assert.deepEqual(
+    buttons.map((button) => button.custom_id),
+    [
+      'pomodoro-dash:start:v1:cuckoo:guild',
+      'pomodoro-dash:custom:v1:cuckoo:guild',
+      'pomodoro-dash:dismiss:v1:cuckoo:guild',
+      'pomodoro-dash:toggle-sound:v1:cuckoo:guild',
+      'pomodoro-dash:toggle-status:v1:cuckoo:guild',
+    ],
+  );
+  assert.match(buttons[0].label, /開始（既定25\/5\/15×4）/);
+  const entry = h.service.state.dashboards['g1:v1'];
+  assert.equal(entry.messageId, shown[0].id);
+  assert.equal(entry.textChannelId, 't1');
+  assert.equal(entry.suppressed, false);
+  // 状態ファイルにも保存される（再起動後の掃除・抑制用）
+  const saved = JSON.parse(
+    fs.readFileSync(path.join(h.dataDir, 'state.json'), 'utf8'),
+  );
+  assert.equal(saved.dashboards['g1:v1'].messageId, shown[0].id);
+
+  // 2人目の入室では増えない
+  await joinRoom(h, ['u1', 'u2']);
+  assert.equal(dashboardMessages(h.channel).length, 1);
+});
+
+test('ダッシュボード: 聞き専テキストが無ければVCのテキストチャットへ表示', async () => {
+  const h = await makeDashboardHarness({
+    tempRooms: [{ ...TEMP_ROOM, textChannelId: null, mode: 'overflow', ownerId: null }],
+  });
+  await joinRoom(h);
+  assert.equal(liveDashboards(h.voiceChannel).length, 1);
+  assert.equal(h.service.state.dashboards['g1:v1'].textChannelId, 'v1');
+});
+
+test('ダッシュボード: 通常VC・temp-channels未配線では出ない', async () => {
+  const normal = await makeDashboardHarness({ tempRooms: [] });
+  await joinRoom(normal);
+  assert.equal(dashboardMessages(normal.channel).length, 0);
+  assert.deepEqual(normal.service.state.dashboards, {});
+
+  const unwired = makeHarness();
+  unwired.voiceChannel.setHumans([]);
+  await unwired.start();
+  await joinRoom(unwired);
+  assert.equal(dashboardMessages(unwired.channel).length, 0);
+});
+
+test('ダッシュボード: セッション実行中は入室しても出ない', async () => {
+  const h = await makeDashboardHarness();
+  h.voiceChannel.setHumans(['u1']);
+  await h.service.handleInteraction(h.interaction({ panelAction: 'start' }));
+  assert.ok(h.service.state.sessions['g1:v1']);
+  await joinRoom(h, ['u1', 'u2']);
+  assert.equal(dashboardMessages(h.channel).length, 0);
+});
+
+test('ダッシュボード: 同時入室でも二重投稿されない', async () => {
+  const h = await makeDashboardHarness();
+  h.voiceChannel.setHumans(['u1', 'u2']);
+  await Promise.all([
+    h.voiceMove('u1', null, 'v1'),
+    h.voiceMove('u2', null, 'v1'),
+  ]);
+  assert.equal(dashboardMessages(h.channel).length, 1);
+});
+
+test('ダッシュボード: 表示処理と開始操作が競合しても消し残らない', async () => {
+  const h = await makeDashboardHarness();
+  // 投稿をゲートで止めて「表示中」に開始操作を割り込ませる
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const originalSend = h.channel.send.bind(h.channel);
+  h.channel.send = async (payload) => {
+    await gate;
+    return originalSend(payload);
+  };
+  h.voiceChannel.setHumans(['u1']);
+  const joinPromise = h.voiceMove('u1', null, 'v1');
+  await flush();
+  const startPromise = h.service.handleInteraction(
+    h.interaction({ panelAction: 'start' }),
+  );
+  await flush();
+  release();
+  await Promise.all([joinPromise, startPromise]);
+  assert.ok(h.service.state.sessions['g1:v1'], 'セッションは開始している');
+  assert.equal(liveDashboards(h.channel).length, 0, 'ダッシュボードは削除済み');
+  assert.equal(h.service.state.dashboards['g1:v1'].messageId, null);
+});
+
+test('ダッシュボード: やらないで削除＋抑制、空室でリセットして再表示', async () => {
+  const h = await makeDashboardHarness();
+  await joinRoom(h);
+  const shown = liveDashboards(h.channel)[0];
+
+  // VC外の人は消せない
+  const outsider = h.interaction({
+    dashboardAction: 'dismiss',
+    userId: 'u9',
+    voiceChannelId: null,
+  });
+  await h.service.handleInteraction(outsider);
+  assert.match(outsider.replies[0].content, /VCにいるメンバーだけ/);
+  assert.equal(shown.deleted, undefined);
+
+  const dismiss = h.interaction({ dashboardAction: 'dismiss', message: shown });
+  await h.service.handleInteraction(dismiss);
+  assert.equal(shown.deleted, true);
+  assert.match(dismiss.followUps[0].content, /空になるまで/);
+  assert.equal(h.service.state.dashboards['g1:v1'].suppressed, true);
+
+  // 抑制中は2人目が入っても出ない
+  await joinRoom(h, ['u1', 'u2']);
+  assert.equal(dashboardMessages(h.channel).length, 1);
+
+  // 空になったら抑制リセット（エントリごと消える）
+  h.voiceChannel.setHumans([]);
+  await h.voiceMove('u1', 'v1', null);
+  assert.equal(h.service.state.dashboards['g1:v1'], undefined);
+
+  // 次の入室でまた出る
+  await joinRoom(h, ['u2']);
+  assert.equal(liveDashboards(h.channel).length, 1);
+  assert.equal(dashboardMessages(h.channel).length, 2);
+});
+
+test('ダッシュボード: 空室で削除、部屋削除でも状態を掃除する', async () => {
+  const h = await makeDashboardHarness();
+  await joinRoom(h);
+  const shown = liveDashboards(h.channel)[0];
+  h.voiceChannel.setHumans([]);
+  await h.voiceMove('u1', 'v1', null);
+  assert.equal(shown.deleted, true);
+  assert.equal(h.service.state.dashboards['g1:v1'], undefined);
+
+  // 部屋自体が削除された場合
+  await joinRoom(h);
+  const shownAgain = liveDashboards(h.channel)[0];
+  await h.service.handleDashboardChannelDelete({
+    id: 'v1',
+    guild: { id: 'g1' },
+  });
+  assert.equal(shownAgain.deleted, true);
+  assert.equal(h.service.state.dashboards['g1:v1'], undefined);
+});
+
+test('ダッシュボード: 開始で削除（ダッシュボード経由・パネル経由とも）', async () => {
+  const h = await makeDashboardHarness();
+  await joinRoom(h);
+  const shown = liveDashboards(h.channel)[0];
+
+  // トグルは公開メッセージを更新し、状態にも残る
+  const toggle = h.interaction({ dashboardAction: 'toggle-sound' });
+  await h.service.handleInteraction(toggle);
+  const toggleButtons = toggle.updates[0].components.flatMap((row) =>
+    row.components.map((button) => button.data),
+  );
+  assert.match(
+    toggleButtons.find((button) => button.custom_id.includes('toggle-sound'))
+      .label,
+    /音: なし/,
+  );
+  assert.equal(h.service.state.dashboards['g1:v1'].prefs.sound, 'none');
+
+  // VC外は開始できない
+  const outsider = h.interaction({
+    dashboardAction: 'start',
+    userId: 'u9',
+    voiceChannelId: null,
+  });
+  await h.service.handleInteraction(outsider);
+  assert.match(outsider.replies[0].content, /VCにいるメンバーだけ/);
+  assert.deepEqual(h.service.state.sessions, {});
+
+  const start = h.interaction({
+    dashboardAction: 'start',
+    prefs: { sound: 'none', statusMode: 'guild' },
+  });
+  await h.service.handleInteraction(start);
+  const session = h.service.state.sessions['g1:v1'];
+  assert.ok(session);
+  assert.equal(session.workMinutes, 25);
+  assert.equal(session.breakMinutes, 5);
+  assert.equal(session.longBreakMinutes, 15);
+  assert.equal(session.cycles, 4);
+  assert.equal(session.sound, 'none', 'トグルが開始に反映される');
+  assert.equal(shown.deleted, true, '開始でダッシュボード削除');
+  assert.match(start.followUps[0].content, /開始したよ/);
+
+  // パネル経由の開始でも消える
+  const h2 = await makeDashboardHarness();
+  await joinRoom(h2);
+  const shown2 = liveDashboards(h2.channel)[0];
+  await h2.service.handleInteraction(h2.interaction({ panelAction: 'start' }));
+  assert.equal(shown2.deleted, true);
+  assert.ok(h2.service.state.sessions['g1:v1']);
+});
+
+test('ダッシュボード: カスタム開始の一般ユーザー制限が効く', async () => {
+  const h = await makeDashboardHarness();
+  await joinRoom(h, ['u2']);
+  const modal = h.interaction({
+    dashboardModal: true,
+    userId: 'u2',
+    fields: { work: '1', break: '1', long_break: '1', cycles: '1', volume: '15' },
+  });
+  await h.service.handleInteraction(modal);
+  assert.match(modal.followUps[0].content, /一般ユーザー/);
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.equal(liveDashboards(h.channel).length, 1, '失敗時は残る');
+});
+
+test('ダッシュボード: 完了で再表示、手動stopでは再表示しない', async () => {
+  const h = await makeDashboardHarness();
+  await joinRoom(h);
+  // オーナーの短時間カスタム開始（集中1分→長休憩1分→完了）
+  await h.service.handleInteraction(
+    h.interaction({
+      dashboardModal: true,
+      fields: { work: '1', break: '1', long_break: '1', cycles: '1', volume: '15' },
+    }),
+  );
+  assert.ok(h.service.state.sessions['g1:v1']);
+  assert.equal(liveDashboards(h.channel).length, 0);
+
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  assert.equal(h.service.state.sessions['g1:v1'].phase, 'long_break');
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.equal(liveDashboards(h.channel).length, 1, '完了で再表示');
+
+  // 再表示から開始して手動stop → 再表示なし・抑制される
+  await h.service.handleInteraction(
+    h.interaction({ dashboardAction: 'start' }),
+  );
+  assert.ok(h.service.state.sessions['g1:v1']);
+  await h.service.handleInteraction(h.interaction({ panelAction: 'stop' }));
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.equal(liveDashboards(h.channel).length, 0, 'stopでは再表示しない');
+  assert.equal(h.service.state.dashboards['g1:v1'].suppressed, true);
+
+  // その後ほかの人が入っても出ない（空になるまで）
+  await joinRoom(h, ['u1', 'u2']);
+  assert.equal(liveDashboards(h.channel).length, 0);
+});
+
+test('ダッシュボード: 設定OFFで出ず、ON/OFF切替が即時反映される', async () => {
+  const h = await makeDashboardHarness({
+    seedSettings: { g1: { autoDashboard: false } },
+  });
+  await joinRoom(h);
+  assert.equal(dashboardMessages(h.channel).length, 0, 'OFFでは出ない');
+
+  // 非管理者は切り替えられない
+  const denied = h.interaction({
+    panelAction: 'config-toggle-auto',
+    userId: 'u2',
+  });
+  await h.service.handleInteraction(denied);
+  assert.match(denied.replies[0].content, /ManageGuild/);
+  assert.equal(h.service.state.settings.g1.autoDashboard, false);
+
+  // ONにすると在室中の部屋へ表示される
+  const enable = h.interaction({
+    panelAction: 'config-toggle-auto',
+    userId: 'u3',
+    manageGuild: true,
+  });
+  await h.service.handleInteraction(enable);
+  assert.equal(h.service.state.settings.g1.autoDashboard, true);
+  assert.match(enable.editReplies[0].content, /自動表示を有効/);
+  assert.equal(liveDashboards(h.channel).length, 1);
+
+  // OFFにすると表示中が削除される
+  const disable = h.interaction({
+    panelAction: 'config-toggle-auto',
+    userId: 'u3',
+    manageGuild: true,
+  });
+  await h.service.handleInteraction(disable);
+  assert.equal(h.service.state.settings.g1.autoDashboard, false);
+  assert.equal(liveDashboards(h.channel).length, 0);
+  assert.equal(h.service.state.dashboards['g1:v1'].messageId, null);
+
+  // 既定に戻すと自動表示も有効へ戻り、再表示される
+  const reset = h.interaction({
+    panelAction: 'config-reset',
+    userId: 'u3',
+    manageGuild: true,
+  });
+  await h.service.handleInteraction(reset);
+  assert.equal(h.service.state.settings.g1.autoDashboard, true);
+  assert.equal(liveDashboards(h.channel).length, 1);
+});
+
+test('ダッシュボード: 表示先へ送れない場合はVCへフォールバック、両方失敗でも落ちない', async () => {
+  const h = await makeDashboardHarness();
+  h.channel.send = async () => {
+    throw new Error('Missing Permissions');
+  };
+  await joinRoom(h);
+  assert.equal(liveDashboards(h.voiceChannel).length, 1);
+  assert.equal(h.service.state.dashboards['g1:v1'].textChannelId, 'v1');
+
+  const h2 = await makeDashboardHarness();
+  h2.channel.send = async () => {
+    throw new Error('Missing Permissions');
+  };
+  h2.voiceChannel.send = async () => {
+    throw new Error('Missing Permissions');
+  };
+  await joinRoom(h2);
+  assert.deepEqual(h2.service.state.dashboards, {});
+});
+
+test('ダッシュボード: 再起動復元（在室中は表示・抑制尊重・空室と残骸は掃除）', async () => {
+  // 在室中・状態なし → 表示する（停止中の入室を拾う）
+  const occupied = makeHarness({ tempRooms: [{ ...TEMP_ROOM }] });
+  await occupied.start();
+  assert.equal(liveDashboards(occupied.channel).length, 1);
+
+  // 抑制が保存されていれば出さない
+  const suppressed = makeHarness({
+    tempRooms: [{ ...TEMP_ROOM }],
+    seedDashboards: {
+      'g1:v1': {
+        guildId: 'g1',
+        voiceChannelId: 'v1',
+        textChannelId: 't1',
+        messageId: null,
+        suppressed: true,
+        prefs: { sound: 'cuckoo', statusMode: 'guild' },
+      },
+    },
+  });
+  await suppressed.start();
+  assert.equal(dashboardMessages(suppressed.channel).length, 0);
+  assert.equal(suppressed.service.state.dashboards['g1:v1'].suppressed, true);
+
+  // 空室なら表示中メッセージごと掃除する
+  const empty = makeHarness({
+    tempRooms: [{ ...TEMP_ROOM }],
+    seedDashboards: {
+      'g1:v1': {
+        guildId: 'g1',
+        voiceChannelId: 'v1',
+        textChannelId: 't1',
+        messageId: 'm-old',
+        suppressed: false,
+        prefs: { sound: 'cuckoo', statusMode: 'guild' },
+      },
+    },
+  });
+  const oldMessage = new FakeMessage(empty.channel, { content: 'old' });
+  oldMessage.id = 'm-old';
+  empty.channel.messageMap.set('m-old', oldMessage);
+  empty.channel.sent.push(oldMessage);
+  empty.voiceChannel.setHumans([]);
+  await empty.start();
+  assert.equal(oldMessage.deleted, true);
+  assert.deepEqual(empty.service.state.dashboards, {});
+
+  // 表示中のはずのメッセージが消えていたら出し直す
+  const stale = makeHarness({
+    tempRooms: [{ ...TEMP_ROOM }],
+    seedDashboards: {
+      'g1:v1': {
+        guildId: 'g1',
+        voiceChannelId: 'v1',
+        textChannelId: 't1',
+        messageId: 'm-gone',
+        suppressed: false,
+        prefs: { sound: 'none', statusMode: 'off' },
+      },
+    },
+  });
+  await stale.start();
+  assert.equal(liveDashboards(stale.channel).length, 1);
+  assert.notEqual(stale.service.state.dashboards['g1:v1'].messageId, 'm-gone');
+  assert.equal(
+    stale.service.state.dashboards['g1:v1'].prefs.sound,
+    'none',
+    'トグル状態を引き継ぐ',
+  );
+
+  // 生成部屋でなくなったエントリは掃除する
+  const orphan = makeHarness({
+    tempRooms: [],
+    seedDashboards: {
+      'g1:v1': {
+        guildId: 'g1',
+        voiceChannelId: 'v1',
+        textChannelId: 't1',
+        messageId: 'm-orphan',
+        suppressed: false,
+        prefs: { sound: 'cuckoo', statusMode: 'guild' },
+      },
+    },
+  });
+  const orphanMessage = new FakeMessage(orphan.channel, { content: 'old' });
+  orphanMessage.id = 'm-orphan';
+  orphan.channel.messageMap.set('m-orphan', orphanMessage);
+  orphan.channel.sent.push(orphanMessage);
+  await orphan.start();
+  assert.equal(orphanMessage.deleted, true);
+  assert.deepEqual(orphan.service.state.dashboards, {});
+});
+
+test('ダッシュボード: 再起動時にセッション実行中なら表示中を消す', async () => {
+  const h = makeHarness({
+    tempRooms: [{ ...TEMP_ROOM }],
+    seedSessions: { 'g1:v1': seedSession() },
+    seedDashboards: {
+      'g1:v1': {
+        guildId: 'g1',
+        voiceChannelId: 'v1',
+        textChannelId: 't1',
+        messageId: 'm-dash',
+        suppressed: false,
+        prefs: { sound: 'cuckoo', statusMode: 'guild' },
+      },
+    },
+  });
+  const dashMessage = new FakeMessage(h.channel, { content: 'dash' });
+  dashMessage.id = 'm-dash';
+  h.channel.messageMap.set('m-dash', dashMessage);
+  h.channel.sent.push(dashMessage);
+  await h.start();
+  assert.ok(h.service.state.sessions['g1:v1'], 'セッションは復元される');
+  assert.equal(dashMessage.deleted, true);
+  assert.equal(h.service.state.dashboards['g1:v1'].messageId, null);
+});
+
+test('ダッシュボード: 同時操作で先に消えていても開始操作は壊れない', async () => {
+  const h = await makeDashboardHarness();
+  await joinRoom(h);
+  const start = h.interaction({ dashboardAction: 'start' });
+  start.deferUpdate = async () => {
+    throw new Error('Unknown Message');
+  };
+  await h.service.handleInteraction(start);
+  assert.ok(h.service.state.sessions['g1:v1']);
+  assert.match(start.editReplies[0].content, /開始したよ/);
+  assert.equal(liveDashboards(h.channel).length, 0);
 });
