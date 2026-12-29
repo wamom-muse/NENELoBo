@@ -17,6 +17,7 @@
  */
 export function classifyOCRResults(ocrResults) {
   const validImages = []; // { imageIndex, players: [{ imageIndex, playerIndex, ... }] }
+  const skippedImageIndexes = [];
   const errors = [];
   let skippedCount = 0;
 
@@ -24,6 +25,7 @@ export function classifyOCRResults(ocrResults) {
     if (!result || !Array.isArray(result.results)) {
       errors.push({ imageIndex, type: 'no_results', message: 'APIレスポンスが無効です' });
       skippedCount += 1;
+      skippedImageIndexes.push(imageIndex);
       return;
     }
     const players = [];
@@ -36,6 +38,7 @@ export function classifyOCRResults(ocrResults) {
     });
     if (players.length === 0) {
       skippedCount += 1;
+      skippedImageIndexes.push(imageIndex);
       return;
     }
     validImages.push({ imageIndex, players });
@@ -43,6 +46,7 @@ export function classifyOCRResults(ocrResults) {
 
   const base = {
     validImageIndexes: validImages.map(v => v.imageIndex),
+    skippedImageIndexes,
     skippedCount,
     errors,
   };
