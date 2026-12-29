@@ -125,23 +125,60 @@ export function isFc(counts) {
   return Number(counts?.bad) === 0 && Number(counts?.miss) === 0;
 }
 
-/** 難易度1つ分の点数。達成率 + AP 2点 / APでないFC 1点。 */
-export function difficultyPoints(counts, totalNotes) {
+/**
+ * 難易度ごとの枠（満点）。譜面レベル^1.5 ÷ 4 で、難しい曲ほど
+ * 満点が高くなる（正規化しない）。レベル不明なら null。
+ */
+export function difficultyCap(level) {
+  const value = Number(level);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return (value ** 1.5) / 4;
+}
+
+function clamp01(value) {
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * 枠内の割合。APは100%、FCは達成率98%→75%・101%→95%の線形補間、
+ * クリア（FCでない）は達成率95%→15%・101%→25%の線形補間。
+ * FCで大いに戦え、クリアは戦力にならない帯設計。
+ */
+export function bandRatio(rate, ap, fc) {
+  if (ap) return 1;
+  if (fc) return 0.75 + 0.20 * clamp01((rate - 98) / 3);
+  return 0.15 + 0.10 * clamp01((rate - 95) / 6);
+}
+
+/** 難易度1つ分の点数。枠（譜面レベル^1.5÷4）× 帯の割合。 */
+export function difficultyPoints(counts, totalNotes, level) {
   const rate = achievementRate(counts, totalNotes);
-  if (rate == null) return null;
+  const cap = difficultyCap(level);
+  if (rate == null || cap == null) return null;
   const ap = isAp(counts, totalNotes);
   const fc = isFc(counts);
   return {
     rate,
     ap,
     fc,
-    points: rate + (ap ? 2 : fc ? 1 : 0),
+    cap,
+    points: cap * bandRatio(rate, ap, fc),
   };
 }
 
-export function maxPoints(difficultyCount) {
-  return difficultyCount * 103;
+/** 曲の満点。各難易度の枠の合計（APPENDがあればその枠も加える）。 */
+export function maxPoints(ranking) {
+  return DIFFICULTIES.reduce((sum, d) => {
+    const info = ranking?.difficulties?.[d];
+    if (!info) return sum;
+    return sum + (difficultyCap(info.level) ?? 0);
+  }, 0);
 }
+
+/** 点数方式の説明文（投稿本文で共通に使う）。 */
+export const SCORING_TEXT = '点数は譜面レベルで決まる難易度ごとの枠に、'
+  + 'AP100%・FC75〜95%・クリア15〜25%を掛けた合計だよ。'
+  + '全難易度APは全員1位だよ。';
 
 // ---- エントリー判定と集計 ----
 
@@ -196,12 +233,18 @@ function resolveCountsAndDifficulty(player, ranking, rawDifficulty) {
   if (DIFFICULTIES.includes(difficulty)) {
     const diffInfo = ranking.difficulties?.[difficulty];
     if (!diffInfo || diffInfo.totalNotes !== total) return null;
-    return { counts, difficulty, totalNotes: diffInfo.totalNotes };
+    return {
+      counts, difficulty, totalNotes: diffInfo.totalNotes,
+      level: diffInfo.level,
+    };
   }
   const matched = DIFFICULTIES.filter(
     (d) => ranking.difficulties?.[d]?.totalNotes === total);
   if (matched.length !== 1) return null;
-  return { counts, difficulty: matched[0], totalNotes: total };
+  return {
+    counts, difficulty: matched[0], totalNotes: total,
+    level: ranking.difficulties[matched[0]].level,
+  };
 }
 
 function isExcluded(entry, record, exclusions) {
@@ -237,7 +280,7 @@ export function rankingCandidate(entry, ranking, exclusions = null) {
   if (!resolved) return null;
   const { counts, difficulty } = resolved;
 
-  const scored = difficultyPoints(counts, resolved.totalNotes);
+  const scored = difficultyPoints(counts, resolved.totalNotes, resolved.level);
   if (!scored) return null;
   return {
     key: entry.key ?? null,
@@ -336,8 +379,6 @@ function breakdownText(row, ranking) {
  * 上位20人まで表示し、残りは人数だけ示す。
  */
 export function formatRankingMessage(ranking, rows, phase = 'active') {
-  const difficultyCount = DIFFICULTIES
-    .filter((d) => ranking.difficulties?.[d]).length;
   const deadline = `${formatJst(ranking.endMs)} JST`;
   const lines = [];
   if (phase === 'final') {
@@ -353,8 +394,8 @@ export function formatRankingMessage(ranking, rows, phase = 'active') {
       : `${deadline} までに、このチャンネルへ「${ranking.songTitle}」のリザルトを投稿しよう！`,
   );
   lines.push(
-    `難易度ごとの自己ベスト達成率の合計＋AP×2点＋FC×1点（${maxPoints(difficultyCount)}点満点）。`
-    + 'ソロ・メドレー内のソロ・対戦リザルトが対象で、全難易度APは全員1位だよ。',
+    `${SCORING_TEXT}（${maxPoints(ranking).toFixed(1)}点満点）`
+    + 'ソロ・メドレー内のソロ・対戦リザルトが対象だよ。',
   );
   lines.push('');
   if (!rows.length) {
@@ -397,13 +438,18 @@ export function difficultySegments(row, ranking) {
   return DIFFICULTIES
     .filter((d) => ranking.difficulties?.[d])
     .map((difficulty) => {
+      const cap = difficultyCap(ranking.difficulties[difficulty].level) ?? 0;
       const best = row?.best?.[difficulty];
       if (!best) {
-        return { difficulty, points: 0, status: 'missing', rate: null };
+        return {
+          difficulty, points: 0, cap: Number(cap.toFixed(2)),
+          status: 'missing', rate: null,
+        };
       }
       return {
         difficulty,
         points: Number(best.points.toFixed(2)),
+        cap: Number(cap.toFixed(2)),
         status: best.ap ? 'ap' : best.fc ? 'fc' : 'posted',
         rate: Number(best.rate.toFixed(4)),
       };
@@ -458,7 +504,7 @@ function boardSongPayload(ranking, rows, displayNames, { phase, nowMs }) {
     phase,
     participants: rows.length,
     all_ap_count: allApCount(rows, ranking),
-    max_points: maxPoints(difficultyCountOf(ranking)),
+    max_points: Number(maxPoints(ranking).toFixed(2)),
     jacket: ranking.jacket ?? null,
     omitted_rows: omitted,
     rows: [
@@ -517,7 +563,7 @@ export function buildMyRankPayload(items, userId, displayName, options = {}) {
         phase: 'active',
         participants: rows.length,
         all_ap_count: allApCount(rows, ranking),
-        max_points: maxPoints(difficultyCountOf(ranking)),
+        max_points: Number(maxPoints(ranking).toFixed(2)),
         jacket: ranking.jacket ?? null,
         omitted_rows: 0,
         missing,
@@ -545,8 +591,7 @@ export function formatSongBoardContent(ranking, phase = 'active') {
   return `🎵 ${EVENT_NAME}「${ranking.songTitle}」\n`
     + `${formatJst(ranking.endMs)} JST までに、このチャンネルへ`
     + 'リザルトを投稿しよう！\n'
-    + '難易度ごとの自己ベスト達成率の合計＋AP×2点＋FC×1点で競うよ。'
-    + '全難易度APは全員1位だよ（ソロ・メドレー内のソロ・対戦リザルト対象）。';
+    + `${SCORING_TEXT}（ソロ・メドレー内のソロ・対戦リザルト対象）`;
 }
 
 /** ボード投稿本文（互換用。items の先頭曲の本文を返す）。 */
@@ -615,8 +660,7 @@ export function formatStartNotice(rankings, boardUrl = null) {
     + 'リザルトを投稿しよう！'
   ));
   lines.push(
-    '難易度ごとの自己ベスト達成率の合計＋AP×2点＋FC×1点で競うよ。'
-    + '全難易度APは全員1位だよ。',
+    SCORING_TEXT,
   );
   if (boardUrl) lines.push(`現在の順位はこちら: ${boardUrl}`);
   return lines.join('\n');
@@ -677,7 +721,7 @@ export function eventCandidateForPlayer(player, ranking, postedMs) {
     player, ranking, player.song_difficulty);
   if (!resolved) return null;
   const { counts, difficulty } = resolved;
-  const scored = difficultyPoints(counts, resolved.totalNotes);
+  const scored = difficultyPoints(counts, resolved.totalNotes, resolved.level);
   if (!scored) return null;
   return { difficulty, counts, ...scored, postedMs };
 }
@@ -751,7 +795,7 @@ export function buildEventSongDecoration(
     points: row ? Number(row.points.toFixed(2)) : 0,
     ap_count: row?.apCount ?? 0,
     fc_count: row?.fcCount ?? 0,
-    max_points: maxPoints(difficultyCountOf(ranking)),
+    max_points: Number(maxPoints(ranking).toFixed(2)),
     segments: difficultySegments(row, ranking),
     missing,
     improved,
