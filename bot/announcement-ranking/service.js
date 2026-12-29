@@ -1079,6 +1079,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       bad: player?.bad ?? null,
       miss: player?.miss ?? null,
       disconnected: Boolean(player?.disconnected),
+      chart_type: player?.chart_type ?? null,
+      custom_chart_confirmed: Boolean(player?.custom_chart_confirmed),
     }));
     return createHash('sha256')
       .update(JSON.stringify({ type: state.type, players }))
