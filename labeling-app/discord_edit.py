@@ -777,11 +777,29 @@ def _label_players(label, base_players, card_type):
     return players
 
 
-def _medley_siblings(message_id):
-    """同メッセージのメドレー画像（予測・ラベル）を画像名順に集める。
+def _attachment_index_of(image_name):
+    """保存画像の .ocr.json から元投稿内の添付順を読む。無ければ None。"""
+    if not image_name:
+        return None
+    try:
+        with open(os.path.join(
+                LABELING_IMAGES_DIR, image_name + ".ocr.json"),
+                encoding="utf-8") as fh:
+            prediction = json.load(fh)
+    except Exception:
+        return None
+    info = prediction.get("discord") or {} \
+        if isinstance(prediction, dict) else {}
+    index = info.get("attachment_index")
+    return index if isinstance(index, int) else None
 
-    card-state が無い medley-embed の全体組み立て用。保存画像名は
-    タイムスタンプ付きで、投稿順と概ね一致する。
+
+def _medley_siblings(message_id, formats=("medley-card", "medley-embed")):
+    """同メッセージの画像（予測・ラベル）を添付順に集める。
+
+    card-state が無い medley-embed / failed 全滅分の全体組み立て用。
+    attachment_index が無い過去分は保存画像名順（タイムスタンプ付きで
+    投稿順と概ね一致する）にフォールバックする。
     """
     siblings = []
     try:
@@ -802,7 +820,7 @@ def _medley_siblings(message_id):
             continue
         info = prediction.get("discord") or {}
         if str(info.get("message_id")) != str(message_id) \
-                or not str(info.get("format") or "").startswith("medley"):
+                or info.get("format") not in formats:
             continue
         label = None
         try:
@@ -818,23 +836,36 @@ def _medley_siblings(message_id):
             "prediction": prediction,
             "label": label,
         })
+    siblings.sort(key=lambda s: (
+        (s["prediction"].get("discord") or {}).get("attachment_index")
+        if isinstance(
+            (s["prediction"].get("discord") or {}).get("attachment_index"),
+            int) else 10 ** 9,
+        s["image_name"],
+    ))
     return siblings
 
 
 def _medley_players(discord_info, prediction, label, image_name):
-    """メドレー全体の payload 行を組み立てる。(players, エラー理由)。
+    """メドレー全体の payload 行を組み立てる。
 
+    戻り値: (players, エラー理由, image_names)。
     編集対象の曲だけ label（削除時は予測）で差し替え、他の曲は
     card-state の現在表示（他の曲のラベル修正を含む）を維持する。
-    card-state が無ければ同メッセージの他画像のラベル／予測から組む。
+    認識できず表示から除かれていた画像（medley_pending）が手入力
+    された場合は、元の添付順の位置へ挿入して全体に組み込む。
+    そのラベルを消した場合は全体から外す。
+    card-state が無ければ同メッセージの他画像のラベル／予測から組む
+    （未入力の pending 画像は含めない）。
     """
     message_id = discord_info.get("message_id")
     state = load_card_state(message_id) or {}
     state_players = _state_players(state) if state.get("players") else []
-    image_names = state.get("image_names") or []
+    image_names = list(state.get("image_names") or [])
     index = None
     if image_name and image_name in image_names:
         index = image_names.index(image_name)
+    pending = bool(discord_info.get("medley_pending"))
 
     def replacement(base):
         if label is not None:
@@ -850,45 +881,89 @@ def _medley_players(discord_info, prediction, label, image_name):
             return row
         return None
 
+    def insert_position(names):
+        target = discord_info.get("attachment_index")
+        if not isinstance(target, int):
+            return len(names)
+        for i, name in enumerate(names):
+            other = _attachment_index_of(name)
+            if isinstance(other, int) and other > target:
+                return i
+        return len(names)
+
     if state_players:
-        if index is None:
-            return None, (
-                "メドレーの対象曲を特定できません"
-                f"（image_name={image_name!r} が card-state の "
-                "image_names にありません）")
         players = list(state_players)
-        row = replacement(players[index])
-        if row is None:
-            return None, "差し替える曲データがありません"
-        players[index] = row
-        return players, None
+        if index is not None:
+            row = replacement(players[index])
+            if row is None:
+                if label is None and pending:
+                    # 手入力で組み込んだ曲のラベル削除 → 全体から外す
+                    del players[index]
+                    del image_names[index]
+                    return players, None, image_names
+                return None, "差し替える曲データがありません", image_names
+            players[index] = row
+            return players, None, image_names
+        if pending and image_name:
+            if label is None:
+                # まだ組み込まれていない pending 画像のラベル削除。
+                # 現在の全体表示はそのまま
+                return players, None, image_names
+            row = replacement({})
+            if row is None:
+                return None, "差し替える曲データがありません", image_names
+            pos = insert_position(image_names)
+            players.insert(pos, row)
+            image_names.insert(pos, image_name)
+            return players, None, image_names
+        return None, (
+            "メドレーの対象曲を特定できません"
+            f"（image_name={image_name!r} が card-state の "
+            "image_names にありません）"), image_names
 
     siblings = _medley_siblings(message_id)
     if not siblings:
         return None, (
             "メドレーの card-state も同メッセージの他画像も見つからず、"
-            "全体を組み立てられません")
+            "全体を組み立てられません"), image_names
     players = []
+    included_names = []
     replaced = False
     for sibling in siblings:
+        info = sibling["prediction"].get("discord") or {}
         if image_name and sibling["image_name"] == image_name:
             row = replacement({})
             replaced = row is not None
+            if row is None and label is None and pending:
+                continue
         elif sibling["label"] is not None:
             rows = _label_players(sibling["label"], [], "medley")
             row = rows[0] if rows else None
         else:
             rows = _prediction_players(sibling["prediction"])
             row = rows[0] if rows else None
+            if row is None and info.get("medley_pending"):
+                continue  # 未入力の pending 画像は含めない
         if row is None:
             return None, (
-                f"メドレーの曲データが読めません: {sibling['image_name']}")
+                f"メドレーの曲データが読めません: {sibling['image_name']}"
+            ), included_names
         players.append(row)
+        included_names.append(sibling["image_name"])
     if image_name and not replaced:
+        if label is not None and pending:
+            row = replacement({})
+            if row is not None:
+                pos = insert_position(included_names)
+                players.insert(pos, row)
+                included_names.insert(pos, image_name)
+                return players, None, included_names
+        if label is None and pending:
+            return players, None, included_names
         return None, (
             "メドレーの対象曲を特定できません"
-            f"（image_name={image_name!r}）")
-    return players, None
+            f"（image_name={image_name!r}）"), included_names
+    return players, None, included_names
 
 
 def _card_content(discord_info, card_type, player_count):
@@ -1209,6 +1284,33 @@ def _embed_content(discord_info, fmt, player_count):
     return RESULT_FORMULA_CONTENT
 
 
+def _failed_medley_players(discord_info, label, image_name):
+    """複数枚全滅（failed）分の手入力済み画像をメドレーとして組む。
+
+    同メッセージの failed 画像が複数あり、手入力済みが1枚以上ある
+    場合だけ (players, image_names) を返す。複数人ラベルが混ざる
+    場合はメドレーではないので None（通常の単独同期へ回す）。
+    手入力が1枚も無ければ ([], [])。
+    """
+    siblings = _medley_siblings(
+        discord_info.get("message_id"), formats=("failed",))
+    if len(siblings) <= 1:
+        return None
+    players = []
+    included_names = []
+    for sibling in siblings:
+        sibling_label = label if sibling["image_name"] == image_name \
+            else sibling["label"]
+        if sibling_label is None:
+            continue
+        rows = _label_players(sibling_label, [], "medley")
+        if len(rows) != 1:
+            return None
+        players.append(rows[0])
+        included_names.append(sibling["image_name"])
+    return players, included_names
+
+
 def sync_message(prediction, label, image_name=None):
     """label があればその内容で、無ければ元の予測の表示でメッセージを編集する。
 
@@ -1239,6 +1341,12 @@ def sync_message(prediction, label, image_name=None):
 
     tokens = _resolve_tokens(d)
     state = load_card_state(d.get("message_id")) or {}
+    # 手入力でメドレーへ組み込まれた後は、元の単独／failed 形式の
+    # 画像を修正しても全体（メドレー）として同期する
+    if state.get("type") == "medley" and image_name \
+            and image_name in (state.get("image_names") or []) \
+            and fmt in ("single", "single-embed", "single-card", "failed"):
+        fmt = "medley-card"
     state_players = _state_players(state) if state.get("players") else []
     prediction_players = _prediction_players(prediction)
     # 名前・切り抜き・切断フラグの引き継ぎ元は card-state を優先し、
@@ -1255,7 +1363,35 @@ def sync_message(prediction, label, image_name=None):
         base_players.append(merged)
 
     ok, status, used_token = False, "skipped", None
-    if fmt == "failed" and label is None:
+    failed_medley = _failed_medley_players(d, label, image_name) \
+        if fmt == "failed" else None
+    if failed_medley is not None:
+        players, included_names = failed_medley
+        if players:
+            # 複数枚全滅分は、手入力が揃った分からメドレーとして出す
+            ok, status, used_token = _sync_payload_card(
+                d, {
+                    "type": "medley" if len(players) > 1 else "single",
+                    "players": players,
+                    "image_names": included_names,
+                }, tokens=tokens)
+        else:
+            ok, status, used_token = _edit_message(
+                d.get("channel_id"),
+                d.get("message_id"),
+                d.get("original_content") or "OCR処理に失敗しました。",
+                embeds=[],
+                components=[],
+                attachments=[],
+                tokens=tokens,
+            )
+            if ok:
+                try:
+                    os.remove(os.path.join(
+                        CARD_STATE_DIR, f"{d.get('message_id')}.json"))
+                except OSError:
+                    pass
+    elif fmt == "failed" and label is None:
         # ラベルを消したら、失敗メッセージの元の文面に戻す
         # （カード化されていた場合も含め、添付・Embed・ボタンを外す）
         ok, status, used_token = _edit_message(
@@ -1268,12 +1404,29 @@ def sync_message(prediction, label, image_name=None):
             tokens=tokens,
         )
     elif fmt.startswith("medley"):
-        players, error = _medley_players(d, prediction, label, image_name)
+        players, error, included_names = _medley_players(
+            d, prediction, label, image_name)
         if players is None:
             return f"failed: {error}"
-        if fmt == "medley-card":
+        if not players:
+            # 組み込んだ曲を全て外した。失敗文面へ戻す
+            ok, status, used_token = _edit_message(
+                d.get("channel_id"), d.get("message_id"),
+                d.get("original_content") or "OCR処理に失敗しました。",
+                embeds=[], components=[], attachments=[], tokens=tokens)
+            if ok:
+                try:
+                    os.remove(os.path.join(
+                        CARD_STATE_DIR, f"{d.get('message_id')}.json"))
+                except OSError:
+                    pass
+        elif fmt == "medley-card":
             ok, status, used_token = _sync_payload_card(
-                d, {"type": "medley", "players": players}, tokens=tokens)
+                d, {
+                    "type": "medley" if len(players) > 1 else "single",
+                    "players": players,
+                    "image_names": included_names,
+                }, tokens=tokens)
         else:
             content = _embed_content(d, fmt, len(players))
             if not d.get("author_id"):
