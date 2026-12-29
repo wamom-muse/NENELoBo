@@ -44,6 +44,12 @@ const DEFAULT_CONFIG = {
       speaker: 5,
     },
   },
+  // ポモドーロ完遂EXP（集中滞在1分あたり）。既定0で無効。
+  // 本番の値は config/logic.json 側でだけ設定する
+  // （係数を公開リポジトリの既定値・exampleに入れない方針）。
+  pomodoroXp: {
+    xpPerFocusMinute: 0,
+  },
 };
 
 function isFiniteNumber(v) {
@@ -169,10 +175,28 @@ export function createLogic(configPath) {
     return perSecond(rates.alone);
   }
 
+  // ポモドーロ完遂EXPのレート（集中滞在1分あたり）。
+  // 未設定・0・負数は無効として扱う。
+  function pomodoroXpPerFocusMinute() {
+    const rate = config.pomodoroXp?.xpPerFocusMinute;
+    return isFiniteNumber(rate) && rate > 0 ? rate : 0;
+  }
+
+  // 集中滞在秒数 → 完遂EXP（端数切り捨て。レート0なら常に0）。
+  function calculatePomodoroXp(focusSeconds) {
+    const rate = pomodoroXpPerFocusMinute();
+    if (rate <= 0 || !isFiniteNumber(focusSeconds) || focusSeconds <= 0) {
+      return 0;
+    }
+    return Math.floor((focusSeconds / 60) * rate);
+  }
+
   return {
     calcLevelInfo,
     calculateTextXp,
     calculateVoiceXpRate,
+    pomodoroXpPerFocusMinute,
+    calculatePomodoroXp,
     reloadConfig,
   };
 }
