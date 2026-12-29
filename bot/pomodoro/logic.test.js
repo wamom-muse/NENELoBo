@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canOperate,
+  canUseExtendedSettings,
   catchUpSession,
   createSession,
   formatRemainingMs,
@@ -54,8 +55,39 @@ test('入力検証: 未指定は既定値（25/5/15×4・鳩時計・音量15%�
   assert.equal(validateStartOptions({ workMinutes: null, sound: null }).ok, true);
 });
 
-test('入力検証: 1分から許可、上限と範囲外・非整数・不正なsoundを弾く', () => {
-  assert.equal(validateStartOptions({ workMinutes: 1 }).ok, true);
+test('入力検証: 一般は集中5分・休憩3分以上、免除者は1分から許可', () => {
+  // 一般ユーザー（既定）: 下限未満は拒否、下限ちょうどは許可
+  assert.equal(validateStartOptions({ workMinutes: 4 }).ok, false);
+  assert.equal(validateStartOptions({ workMinutes: 5 }).ok, true);
+  assert.equal(validateStartOptions({ breakMinutes: 2 }).ok, false);
+  assert.equal(validateStartOptions({ breakMinutes: 3 }).ok, true);
+  assert.equal(validateStartOptions({ longBreakMinutes: 2 }).ok, false);
+  assert.equal(validateStartOptions({ longBreakMinutes: 3 }).ok, true);
+  const rejected = validateStartOptions({ workMinutes: 1, breakMinutes: 1 });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.errors.join('\n'), /一般ユーザーは5分以上/);
+  assert.match(rejected.errors.join('\n'), /一般ユーザーは3分以上/);
+  // 免除者（ManageGuild / オーナー）は従来通り1分から
+  assert.equal(
+    validateStartOptions({ workMinutes: 1 }, { allowExtendedSettings: true }).ok,
+    true,
+  );
+  // サイクル数: 一般は4まで、免除者は12まで
+  assert.equal(validateStartOptions({ cycles: 4 }).ok, true);
+  const rejectedCycles = validateStartOptions({ cycles: 5 });
+  assert.equal(rejectedCycles.ok, false);
+  assert.match(rejectedCycles.errors.join('\n'), /一般ユーザーは4まで/);
+  assert.equal(
+    validateStartOptions({ cycles: 12 }, { allowExtendedSettings: true }).ok,
+    true,
+  );
+  assert.equal(canUseExtendedSettings({ canManageGuild: true }), true);
+  assert.equal(canUseExtendedSettings({ isOwner: true }), true);
+  assert.equal(canUseExtendedSettings({}), false);
+  assert.equal(canUseExtendedSettings(null), false);
+});
+
+test('入力検証: 上限と範囲外・非整数・不正なsoundを弾く', () => {
   assert.equal(validateStartOptions({ workMinutes: 180 }).ok, true);
   assert.equal(validateStartOptions({ workMinutes: 0 }).ok, false);
   assert.equal(validateStartOptions({ workMinutes: 181 }).ok, false);

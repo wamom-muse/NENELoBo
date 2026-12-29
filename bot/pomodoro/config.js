@@ -40,6 +40,11 @@ export function resolvePomodoroConfig(env = process.env) {
     guildIds: parseIdList(env.POMODORO_GUILD_IDS),
     token: env.DISCORD_TOKEN || '',
     clientId: env.CLIENT_ID || '',
+    // オーナー判定は dashboard と同じ env パターン
+    // （LABELING_OWNER_ID、無ければ既存の TTS_OWNER_ID）。
+    // bot は env_file で .env 全体を読むのでどちらも届く。
+    // 短時間（デバッグ用1分等）・多サイクル設定の免除に使う。
+    ownerId: (env.LABELING_OWNER_ID || env.TTS_OWNER_ID || '').trim(),
     // TTS-Bot 内部API連携（鳩時計の再生依頼）。temp-voice 自動
     // 読み上げと同じ env・同じ設定解決を再利用する。
     ttsLink: resolveTtsLinkConfig(env),
