@@ -307,6 +307,18 @@ DASHBOARD_URL=https://nenelobo.wamom.f5.si
 # 最後の人が抜けてから個人部屋を消すまでの猶予（秒、既定5）
 # TEMP_CHANNELS_EMPTY_GRACE_SECONDS=5
 
+# --- ポモドーロ（pomodoro、VC単位の共有タイマー） ---
+# 既定で有効。/pomodoro start で開始し、状態は共有データボリューム内の
+# /app/data/pomodoro/state.json に保存される。フェーズ切替の鳩時計音は
+# TTS-Bot 内部API（下の TTS_INTERNAL_API_*）へ依頼するので追加設定は
+# 不要。TTS-Bot がそのVCに入っていないときはテキスト通知だけになる。
+# 無効化したいときだけ 0 にする
+# POMODORO_ENABLED=1
+# 対象ギルドを絞る場合のみ（カンマ区切り。未指定なら参加中の全ギルド）
+# POMODORO_GUILD_IDS=
+# 状態ファイルの置き場所（既定は共有データボリューム内）
+# POMODORO_DATA_DIR=
+
 
 # --- TTS-Bot 連携＋同居（temp-voice 自動読み上げ） ---
 # TTS-Bot 本体は compose の tts-bot サービスとして同居し、bot は

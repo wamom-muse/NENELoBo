@@ -23,3 +23,6 @@ bot/temp-channels/data/
 
 # お知らせ連動・ランキングのローカル実行時データ（本番はデータボリューム内）
 bot/announcement-ranking/data/
+
+# ポモドーロのローカル実行時データ（本番はデータボリューム内）
+bot/pomodoro/data/
