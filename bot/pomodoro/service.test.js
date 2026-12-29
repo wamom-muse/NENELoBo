@@ -29,6 +29,30 @@ class FakeMessage {
     this.payload = payload;
     return this;
   }
+
+  async delete() {
+    if (this.channel.deleteError) throw this.channel.deleteError;
+    this.deleted = true;
+    this.channel.messageMap.delete(this.id);
+    return this;
+  }
+}
+
+class FakeVoiceChannel {
+  constructor(id, memberIds = ['u1']) {
+    this.id = id;
+    this.members = new Map(
+      memberIds.map((memberId) => [
+        memberId,
+        { id: memberId, user: { id: memberId, bot: false } },
+      ]),
+    );
+    // Botは常に混ぜておく（メンションから除外されるはず）
+    this.members.set('bot1', {
+      id: 'bot1',
+      user: { id: 'bot1', bot: true },
+    });
+  }
 }
 
 class FakeTextChannel {
@@ -53,14 +77,48 @@ class FakeTextChannel {
   }
 
   posts() {
+    // 削除済み通知は残っていないものとして数える
+    return this.sent.filter(
+      (message) => message.payload.content && !message.deleted,
+    );
+  }
+
+  allPosts() {
     return this.sent.filter((message) => message.payload.content);
   }
 }
 
+const FULL_PERMISSIONS = (1n << 48n) | (1n << 4n); // SET_VOICE_CHANNEL_STATUS | MANAGE_CHANNELS
+
 class FakeClient extends EventEmitter {
   constructor() {
     super();
-    this.guilds = { cache: new Map([['g1', { id: 'g1' }]]) };
+    this.restCalls = [];
+    this.restError = null;
+    this.botPermissions = FULL_PERMISSIONS;
+    this.rest = {
+      put: async (route, options) => {
+        this.restCalls.push({ route, body: options.body });
+        if (this.restError) throw this.restError;
+        return {};
+      },
+    };
+    this.guilds = {
+      cache: new Map([
+        [
+          'g1',
+          {
+            id: 'g1',
+            members: {
+              me: {
+                id: 'bot1',
+                permissions: { bitfield: FULL_PERMISSIONS },
+              },
+            },
+          },
+        ],
+      ]),
+    };
     this.channelMap = new Map();
     this.channels = {
       cache: this.channelMap,
@@ -84,6 +142,7 @@ class FakeInteraction {
     userId = 'u1',
     voiceChannelId = 'v1',
     isAdmin = false,
+    manageGuild = false,
     button = null,
     channel = null,
   } = {}) {
@@ -94,7 +153,9 @@ class FakeInteraction {
     this.member = {
       voice: { channelId: voiceChannelId },
       permissions: {
-        has: (flag) => isAdmin && flag === PermissionFlagsBits.Administrator,
+        has: (flag) =>
+          (isAdmin && flag === PermissionFlagsBits.Administrator) ||
+          ((isAdmin || manageGuild) && flag === PermissionFlagsBits.ManageGuild),
       },
     };
     this.commandName = 'pomodoro';
@@ -103,6 +164,7 @@ class FakeInteraction {
       getSubcommand: () => subcommand,
       getInteger: (name) => options[name] ?? null,
       getString: (name) => options[name] ?? null,
+      getBoolean: (name) => options[name] ?? null,
     };
     this.isButton = () => Boolean(button);
     this.isChatInputCommand = () => !button;
@@ -151,12 +213,23 @@ async function flush() {
   }
 }
 
-function makeHarness({ ttsResult = { ok: true, status: 'queued' }, seedSessions = null, guildIds = [] } = {}) {
+function makeHarness({
+  ttsResult = { ok: true, status: 'queued' },
+  seedSessions = null,
+  seedSettings = null,
+  guildIds = [],
+  botPermissions = null,
+  restError = null,
+} = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pomodoro-service-'));
-  if (seedSessions) {
+  if (seedSessions || seedSettings) {
     fs.writeFileSync(
       path.join(dataDir, 'state.json'),
-      JSON.stringify({ version: 1, sessions: seedSessions }),
+      JSON.stringify({
+        version: 1,
+        sessions: seedSessions ?? {},
+        ...(seedSettings ? { settings: seedSettings } : {}),
+      }),
     );
   }
   let now = T0;
@@ -164,6 +237,14 @@ function makeHarness({ ttsResult = { ok: true, status: 'queued' }, seedSessions 
   const ttsCalls = [];
   const registeredGuilds = [];
   const client = new FakeClient();
+  const voiceChannel = new FakeVoiceChannel('v1');
+  client.channelMap.set('v1', voiceChannel);
+  if (botPermissions != null) {
+    client.guilds.cache.get('g1').members.me.permissions = {
+      bitfield: botPermissions,
+    };
+  }
+  if (restError) client.restError = restError;
   const channel = new FakeTextChannel('t1');
   client.channelMap.set('t1', channel);
 
@@ -206,6 +287,8 @@ function makeHarness({ ttsResult = { ok: true, status: 'queued' }, seedSessions 
     timers,
     ttsCalls,
     registeredGuilds,
+    restCalls: client.restCalls,
+    voiceChannel,
     dataDir,
     setNow(value) {
       now = value;
@@ -251,8 +334,19 @@ test('コマンド定義: サブコマンドと入力範囲', () => {
   const subs = Object.fromEntries(command.options.map((sub) => [sub.name, sub]));
   assert.deepEqual(
     Object.keys(subs).sort(),
-    ['pause', 'resume', 'skip', 'start', 'status', 'stop'],
+    ['config', 'pause', 'resume', 'skip', 'start', 'status', 'stop'],
   );
+  const configOpts = Object.fromEntries(
+    subs.config.options.map((opt) => [opt.name, opt]),
+  );
+  assert.deepEqual(Object.keys(configOpts).sort(), [
+    'break_text',
+    'channel_status',
+    'long_break_text',
+    'paused_text',
+    'work_text',
+  ]);
+  assert.equal(configOpts.work_text.max_length, 100);
   const startOpts = Object.fromEntries(
     subs.start.options.map((opt) => [opt.name, opt]),
   );
@@ -265,6 +359,7 @@ test('コマンド定義: サブコマンドと入力範囲', () => {
     startOpts.sound.choices.map((choice) => choice.value),
     ['cuckoo', 'none'],
   );
+  assert.ok(startOpts.status, 'startにstatusオプションがある');
 });
 
 test('設定解決: 既定有効・無効化・ギルド絞り込み・TTS env再利用', () => {
@@ -407,6 +502,7 @@ test('フェーズ切替: 通知投稿（開始者のみメンション）・Emb
   assert.equal(h.ttsCalls.at(-1).repeat, 2);
   let posts = h.channel.posts();
   assert.equal(posts.length, 1);
+  assert.deepEqual(session.notificationMessageIds, [posts[0].id]);
   assert.match(posts[0].payload.content, /<@u1>.*集中おわり。休憩開始/);
   assert.deepEqual(posts[0].payload.allowedMentions, { users: ['u1'] });
   assert.match(embedMessage.edits.at(-1).embeds[0].data.title, /休憩中/);
@@ -429,9 +525,14 @@ test('フェーズ切替: 通知投稿（開始者のみメンション）・Emb
   await h.fireTimer();
   assert.equal(h.ttsCalls.at(-1).repeat, 3);
   assert.deepEqual(h.service.state.sessions, {});
+  // メンション通知は全部消え、完了短文（メンションなし）だけ残る
   posts = h.channel.posts();
-  assert.equal(posts.length, 4);
-  assert.match(posts.at(-1).payload.content, /ポモドーロ完了/);
+  assert.equal(posts.length, 1);
+  assert.equal(h.channel.allPosts().length, 4);
+  assert.match(posts.at(-1).payload.content, /^🍅 ポモドーロ完了/);
+  assert.equal(posts.at(-1).payload.content.includes('<@'), false);
+  assert.equal(posts.at(-1).payload.content.includes(':R>'), false);
+  assert.deepEqual(posts.at(-1).payload.allowedMentions, { users: [] });
   const finalEdit = embedMessage.edits.at(-1);
   assert.match(finalEdit.embeds[0].data.title, /完了/);
   assert.deepEqual(finalEdit.components, []);
@@ -662,4 +763,379 @@ test('複数VCで同時に保持できる', async () => {
   );
   assert.deepEqual(Object.keys(h.service.state.sessions).sort(), ['g1:v1', 'g1:v2']);
   assert.equal(h.activeTimers().length, 2);
+});
+
+test('ステータス表示: 開始・切替・一時停止・再開・完了で設定とクリア', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      options: { work: 1, break: 1, long_break: 1, cycles: 1 },
+    }),
+  );
+  const session = h.service.state.sessions['g1:v1'];
+  assert.equal(session.channelStatus, true);
+  assert.equal(session.lastStatusText, '🍅 集中中 1/1');
+  assert.deepEqual(h.restCalls, [
+    { route: '/channels/v1/voice-status', body: { status: '🍅 集中中 1/1' } },
+  ]);
+
+  await h.service.handleInteraction(h.interaction({ subcommand: 'pause' }));
+  assert.equal(h.restCalls.at(-1).body.status, '⏸ 一時停止中');
+  await h.service.handleInteraction(h.interaction({ subcommand: 'resume' }));
+  assert.equal(h.restCalls.at(-1).body.status, '🍅 集中中 1/1');
+
+  // work → long_break
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  assert.equal(h.restCalls.at(-1).body.status, '🌙 長休憩中');
+
+  // long_break → 完了でクリア
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  assert.deepEqual(h.restCalls.at(-1), {
+    route: '/channels/v1/voice-status',
+    body: { status: null },
+  });
+  assert.deepEqual(h.service.state.sessions, {});
+});
+
+test('ステータス表示: start status:false とギルド無効、明示trueは優先', async () => {
+  const off = makeHarness();
+  await off.start();
+  await off.service.handleInteraction(
+    off.interaction({ subcommand: 'start', options: { status: false } }),
+  );
+  assert.equal(off.restCalls.length, 0);
+  assert.equal(off.service.state.sessions['g1:v1'].channelStatus, false);
+  // stopでもクリアを叩かない（設定していないため）
+  await off.service.handleInteraction(off.interaction({ subcommand: 'stop' }));
+  assert.equal(off.restCalls.length, 0);
+
+  const guildOff = makeHarness({
+    seedSettings: { g1: { channelStatus: false } },
+  });
+  await guildOff.start();
+  await guildOff.service.handleInteraction(
+    guildOff.interaction({ subcommand: 'start' }),
+  );
+  assert.equal(guildOff.restCalls.length, 0, 'ギルド無効が既定になる');
+
+  const explicit = makeHarness({
+    seedSettings: { g1: { channelStatus: false } },
+  });
+  await explicit.start();
+  await explicit.service.handleInteraction(
+    explicit.interaction({ subcommand: 'start', options: { status: true } }),
+  );
+  assert.equal(explicit.restCalls.length, 1, '明示trueはギルド無効より優先');
+});
+
+test('ステータス表示: 権限不足は開始時に警告しタイマーは継続、警告は1回だけ', async () => {
+  const h = makeHarness({ botPermissions: 0n, restError: new Error('Missing Permissions') });
+  await h.start();
+  const start = h.interaction({
+    subcommand: 'start',
+    options: { work: 1, break: 1, cycles: 2 },
+  });
+  await h.service.handleInteraction(start);
+  assert.match(start.editReplies[0].content, /SET_VOICE_CHANNEL_STATUS/);
+  assert.match(start.editReplies[0].content, /MANAGE_CHANNELS/);
+  const session = h.service.state.sessions['g1:v1'];
+  assert.ok(session, 'タイマーは動く');
+  assert.equal(session.statusWarned, true);
+
+  // フェーズ切替でも失敗するが、テキスト警告は連投しない
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  assert.equal(session.phase, 'break');
+  const warnings = h.channel
+    .allPosts()
+    .filter((post) => post.payload.content.includes('チャンネルステータス'));
+  assert.equal(warnings.length, 0, '開始応答で警告済みなので投稿警告なし');
+});
+
+test('ステータス表示: 切替時API失敗は1回だけテキスト警告', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'start', options: { work: 1, break: 1, cycles: 2 } }),
+  );
+  // 開始後は成功していたが、途中からAPIが落ちる想定
+  h.client.restError = new Error('boom');
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  const warnings = h.channel
+    .allPosts()
+    .filter((post) => post.payload.content.includes('表示できなかった'));
+  assert.equal(warnings.length, 1);
+  assert.equal(h.service.state.sessions['g1:v1'].phase, 'work', 'タイマー継続');
+});
+
+test('config: 表示は誰でも可、変更はManageGuildのみ、保存と即時反映', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'start', options: { work: 25, cycles: 4 } }),
+  );
+  assert.equal(h.restCalls.at(-1).body.status, '🍅 集中中 1/4');
+
+  const view = h.interaction({ subcommand: 'config', userId: 'u2' });
+  await h.service.handleInteraction(view);
+  assert.match(view.replies[0].content, /表示: 有効/);
+  assert.match(view.replies[0].content, /🍅 集中中 \{cycle\}\/\{cycles\}/);
+  assert.match(view.replies[0].content, /権限はそろってる/);
+
+  const denied = h.interaction({
+    subcommand: 'config',
+    userId: 'u2',
+    options: { work_text: '荒らし文面' },
+  });
+  await h.service.handleInteraction(denied);
+  assert.match(denied.replies[0].content, /ManageGuild/);
+  assert.deepEqual(h.service.state.settings, {});
+
+  const changed = h.interaction({
+    subcommand: 'config',
+    userId: 'u3',
+    manageGuild: true,
+    options: { work_text: '集中！{cycle}/{cycles} {minutes}分' },
+  });
+  await h.service.handleInteraction(changed);
+  assert.match(changed.editReplies[0].content, /集中！\{cycle\}/);
+  assert.match(changed.editReplies[0].content, /進行中の1件にも反映/);
+  // 進行中セッションへ即時反映
+  assert.equal(h.restCalls.at(-1).body.status, '集中！1/4 25分');
+  assert.equal(
+    h.service.state.settings.g1.texts.work,
+    '集中！{cycle}/{cycles} {minutes}分',
+  );
+
+  // 無効化したらクリアされる
+  const disabled = h.interaction({
+    subcommand: 'config',
+    userId: 'u3',
+    manageGuild: true,
+    options: { channel_status: false },
+  });
+  await h.service.handleInteraction(disabled);
+  assert.equal(h.restCalls.at(-1).body.status, null);
+  assert.equal(h.service.state.sessions['g1:v1'].channelStatus, false);
+
+  // 文面をdefaultで既定に戻す
+  const reset = h.interaction({
+    subcommand: 'config',
+    userId: 'u3',
+    manageGuild: true,
+    options: { work_text: 'default', channel_status: true },
+  });
+  await h.service.handleInteraction(reset);
+  assert.equal(h.service.state.settings.g1.texts.work, undefined);
+  assert.equal(h.restCalls.at(-1).body.status, '🍅 集中中 1/4');
+});
+
+test('config: startで明示したセッションはギルド無効化でも表示を維持', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'start', options: { status: true } }),
+  );
+  const before = h.restCalls.length;
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'config',
+      manageGuild: true,
+      options: { channel_status: false },
+    }),
+  );
+  const session = h.service.state.sessions['g1:v1'];
+  assert.equal(session.channelStatus, true, '明示指定が優先される');
+  assert.equal(
+    h.restCalls.slice(before).filter((call) => call.body.status === null).length,
+    0,
+  );
+});
+
+test('メンション: VCの人間全員（Bot除外）、空VCは開始者のみ、上限20人', async () => {
+  const h = makeHarness();
+  await h.start();
+  h.voiceChannel.members.set('u2', { id: 'u2', user: { id: 'u2', bot: false } });
+  h.voiceChannel.members.set('u3', { id: 'u3', user: { id: 'u3', bot: false } });
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'start', options: { work: 1, break: 1, cycles: 2 } }),
+  );
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  let post = h.channel.posts().at(-1);
+  assert.match(post.payload.content, /^<@u1> <@u2> <@u3> 🍅 集中おわり/);
+  assert.deepEqual(post.payload.allowedMentions, { users: ['u1', 'u2', 'u3'] });
+
+  // 全員抜けたら開始者のみ
+  h.voiceChannel.members.clear();
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  post = h.channel.posts().at(-1);
+  assert.match(post.payload.content, /^<@u1> 🍅/);
+  assert.deepEqual(post.payload.allowedMentions, { users: ['u1'] });
+
+  // 25人いたら20人まで＋ほか5人
+  for (let i = 1; i <= 25; i += 1) {
+    h.voiceChannel.members.set(`p${i}`, {
+      id: `p${i}`,
+      user: { id: `p${i}`, bot: false },
+    });
+  }
+  h.setNow(T0 + 3 * MIN);
+  await h.fireTimer();
+  post = h.channel.posts().at(-1);
+  assert.equal(post.payload.allowedMentions.users.length, 20);
+  assert.match(post.payload.content, /ほか5人/);
+});
+
+test('通知の置き換え: 新規投稿後に前回を削除、stopでも削除、削除失敗でも継続', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'start', options: { work: 1, break: 1, cycles: 4 } }),
+  );
+  const session = h.service.state.sessions['g1:v1'];
+
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  const [firstId] = session.notificationMessageIds;
+  assert.ok(firstId);
+
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  assert.deepEqual(session.notificationMessageIds.length, 1);
+  assert.notEqual(session.notificationMessageIds[0], firstId);
+  assert.equal(h.channel.posts().length, 1, '最新1件だけ残る');
+  assert.equal(
+    h.channel.allPosts().find((post) => post.id === firstId).deleted,
+    true,
+  );
+
+  // 削除が失敗してもタイマーは止まらず、失敗分は配列に残る
+  const beforeFailId = session.notificationMessageIds[0];
+  h.channel.deleteError = new Error('Unknown Message');
+  h.setNow(T0 + 3 * MIN);
+  await h.fireTimer();
+  assert.equal(session.phase, 'break');
+  assert.ok(
+    session.notificationMessageIds.includes(beforeFailId),
+    '削除失敗分が保持される',
+  );
+  assert.equal(session.notificationMessageIds.length, 2);
+  h.channel.deleteError = null;
+
+  // stopで通知ID全件（削除失敗分含む）が消える
+  const remainingIds = [...session.notificationMessageIds];
+  await h.service.handleInteraction(h.interaction({ subcommand: 'stop' }));
+  for (const id of remainingIds) {
+    assert.equal(
+      h.channel.allPosts().find((post) => post.id === id).deleted,
+      true,
+      `通知 ${id} が削除される`,
+    );
+  }
+  assert.equal(h.channel.posts().length, 0, 'メンション通知は全部消える');
+  assert.deepEqual(h.service.state.sessions, {});
+});
+
+test('復元: ステータス再適用と直近通知IDの引き継ぎ（旧state後方互換）', async () => {
+  // channelStatus / notificationMessageIds の無い旧セッション
+  const session = seedSession();
+  delete session.channelStatus;
+  delete session.notificationMessageIds;
+  const h = makeHarness({
+    seedSessions: { 'g1:v1': session },
+    seedSettings: { g1: { texts: { work: '復元集中 {cycle}/{cycles}' } } },
+  });
+  h.setNow(T0 + 10 * MIN);
+  await h.start();
+  assert.equal(h.restCalls.at(-1).body.status, '復元集中 1/4');
+  assert.equal(h.activeTimers().length, 1);
+
+  // 直近通知IDがある状態で復元したら、次通知で前回分が消える
+  const withNotice = seedSession({ lastNotificationMessageId: 'old-notice' });
+  const h2 = makeHarness({ seedSessions: { 'g1:v1': withNotice } });
+  const oldMessage = await h2.channel.send({ content: '前回の通知' });
+  // 保存済みIDと実メッセージIDを合わせる（復元はファイルから読むため）
+  h2.channel.messageMap.delete(oldMessage.id);
+  oldMessage.id = 'old-notice';
+  h2.channel.messageMap.set(oldMessage.id, oldMessage);
+  h2.setNow(T0 + 27 * MIN); // 集中超過→休憩
+  await h2.start();
+  assert.equal(oldMessage.deleted, true);
+  assert.equal(h2.channel.posts().length, 1);
+  assert.match(h2.channel.posts()[0].payload.content, /休憩開始/);
+});
+
+test('最終Embedに相対タイムスタンプが残らない（完了・停止・一時停止）', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'start', options: { work: 1, cycles: 1, long_break: 1 } }),
+  );
+  const session = h.service.state.sessions['g1:v1'];
+  const embedMessage = h.channel.messageMap.get(session.messageId);
+  const embedText = () => {
+    const embed = embedMessage.edits.at(-1).embeds[0].data;
+    return `${embed.title}\n${embed.description}`;
+  };
+
+  await h.service.handleInteraction(h.interaction({ subcommand: 'pause' }));
+  assert.equal(embedText().includes(':R>'), false, '一時停止Embed');
+  await h.service.handleInteraction(h.interaction({ subcommand: 'resume' }));
+  assert.match(embedText(), /<t:\d+:R>/, '進行中Embedは相対表示でよい');
+
+  // 完了まで進める
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  assert.match(embedText(), /完了/);
+  assert.equal(embedText().includes(':R>'), false, '完了Embed');
+
+  // 停止の場合も同様
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'start', options: { work: 25 } }),
+  );
+  const session2 = h.service.state.sessions['g1:v1'];
+  const embedMessage2 = h.channel.messageMap.get(session2.messageId);
+  await h.service.handleInteraction(h.interaction({ subcommand: 'stop' }));
+  const stopped = embedMessage2.edits.at(-1).embeds[0].data;
+  assert.match(stopped.title, /終了/);
+  assert.equal(`${stopped.title}\n${stopped.description}`.includes(':R>'), false);
+});
+
+test('完了時に通知ID全件削除（置き換え削除の失敗分含む）', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      options: { work: 1, break: 1, long_break: 1, cycles: 1 },
+    }),
+  );
+  const session = h.service.state.sessions['g1:v1'];
+  // work→long_break の通知置き換えで削除を失敗させる
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  const noticeId = session.notificationMessageIds[0];
+  h.channel.deleteError = new Error('Unknown Message');
+  // skipで完了へ（削除はまだ失敗するが壊れない）
+  await h.service.handleInteraction(h.interaction({ subcommand: 'skip' }));
+  assert.deepEqual(h.service.state.sessions, {});
+  const completion = h.channel.posts().at(-1);
+  assert.match(completion.payload.content, /^🍅 ポモドーロ完了/);
+  assert.equal(completion.payload.content.includes('<@'), false);
+  // 削除失敗した通知は残ってしまうが、完了処理自体は完了する
+  assert.equal(
+    h.channel.allPosts().find((post) => post.id === noticeId).deleted,
+    undefined,
+  );
 });
