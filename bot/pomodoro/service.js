@@ -32,6 +32,7 @@ import {
   START_SOUND_REPEAT,
   buildMentions,
   canOperate,
+  canUseExtendedSettings,
   catchUpSession,
   createSession,
   formatRemainingMs,
@@ -570,6 +571,13 @@ export function createPomodoroService(client, config, deps = {}) {
       voiceChannelId: interaction.member?.voice?.channelId ?? null,
       isAdmin,
       canManageGuild,
+      // オーナー（LABELING_OWNER_ID / TTS_OWNER_ID）本人か。
+      // 短時間・多サイクル設定の免除判定に使う。
+      isOwner: Boolean(
+        config.ownerId &&
+          interaction.user?.id != null &&
+          String(interaction.user.id) === String(config.ownerId),
+      ),
     };
   }
 
@@ -628,15 +636,19 @@ export function createPomodoroService(client, config, deps = {}) {
       );
     }
 
-    const { ok, options, errors } = validateStartOptions({
-      workMinutes: interaction.options.getInteger('work'),
-      breakMinutes: interaction.options.getInteger('break'),
-      longBreakMinutes: interaction.options.getInteger('long_break'),
-      cycles: interaction.options.getInteger('cycles'),
-      sound: interaction.options.getString('sound'),
-      volumePercent: interaction.options.getInteger('volume'),
-      channelStatus: interaction.options.getBoolean?.('status') ?? null,
-    });
+    const { ok, options, errors } = validateStartOptions(
+      {
+        workMinutes: interaction.options.getInteger('work'),
+        breakMinutes: interaction.options.getInteger('break'),
+        longBreakMinutes: interaction.options.getInteger('long_break'),
+        cycles: interaction.options.getInteger('cycles'),
+        sound: interaction.options.getString('sound'),
+        volumePercent: interaction.options.getInteger('volume'),
+        channelStatus: interaction.options.getBoolean?.('status') ?? null,
+      },
+      // デバッグ用短時間と多サイクルは ManageGuild 保持者とオーナーのみ
+      { allowExtendedSettings: canUseExtendedSettings(actor) },
+    );
     if (!ok) {
       return replyEphemeral(interaction, errors.join('\n'));
     }
