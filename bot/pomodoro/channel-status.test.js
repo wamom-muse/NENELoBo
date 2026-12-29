@@ -18,10 +18,12 @@ const silentLogger = { log() {}, warn() {}, error() {} };
 test('設定解決: 既定値・上書き・壊れた値は既定へ', () => {
   assert.deepEqual(resolveGuildSettings(null), {
     channelStatus: true,
+    autoDashboard: true,
     texts: { ...DEFAULT_STATUS_TEXTS },
   });
   assert.deepEqual(resolveGuildSettings({}), {
     channelStatus: true,
+    autoDashboard: true,
     texts: { ...DEFAULT_STATUS_TEXTS },
   });
 
@@ -37,10 +39,17 @@ test('設定解決: 既定値・上書き・壊れた値は既定へ', () => {
 
   const broken = resolveGuildSettings({
     channelStatus: 'yes',
+    autoDashboard: 'yes',
     texts: 'nope',
   });
   assert.equal(broken.channelStatus, true);
+  assert.equal(broken.autoDashboard, true, '壊れた値は既定ONへ');
   assert.deepEqual(broken.texts, { ...DEFAULT_STATUS_TEXTS });
+
+  assert.equal(
+    resolveGuildSettings({ autoDashboard: false }).autoDashboard,
+    false,
+  );
 });
 
 test('config入力検証: 変更なし・文面・既定に戻す・長すぎ', () => {
@@ -62,6 +71,12 @@ test('config入力検証: 変更なし・文面・既定に戻す・長すぎ', 
   assert.equal(changed.changes.texts.break, null, '空文字は既定に戻す');
   assert.equal(changed.changes.texts.long_break, null, 'defaultは既定に戻す');
   assert.equal(changed.changes.texts.paused, null, '空白のみは既定に戻す');
+
+  const autoOff = validateConfigInput({ autoDashboard: false });
+  assert.equal(autoOff.ok, true);
+  assert.equal(autoOff.hasChanges, true);
+  assert.equal(autoOff.changes.autoDashboard, false);
+  assert.equal(validateConfigInput({ autoDashboard: 'off' }).ok, false);
 
   const tooLong = validateConfigInput({ workText: 'あ'.repeat(101) });
   assert.equal(tooLong.ok, false);
