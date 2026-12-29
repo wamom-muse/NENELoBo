@@ -177,6 +177,9 @@ curl -H "X-API-Key: $OCR_API_KEY" -F "image=@result.png" \
 | `disconnected` | bool | 切断プレイヤー（判定全0）のときだけ `true` |
 | `counts_corrected` | bool | 総ノーツ数制約で判定カウントを補正したときだけ `true` |
 | `custom_chart_suspected` | bool | カスタム譜面の疑いがあるときだけ `true`（その曲に無い難易度表示、または判定合計が公式総ノーツ数と不一致）。難易度表示がマスターデータに無い場合は総ノーツ数補正を無効化し、表示通りの難易度と判定数を返す |
+| `chart_type` | string | `official` / `custom` / `unknown`。難易度ピル内左端の創作譜面ロゴ（主判定）と下部クリエイト譜面バー（副判定）の画像検知。ピルが見つかりロゴ無しなら `official`、どちらも判定できなければ `unknown`。各 player 行とレスポンス直下の両方に付く（通常・対戦・ぼけフォールバック・マルチ共通） |
+| `chart_type_reasons` | string[] | 判定根拠。`difficulty_logo`（ピル内ロゴ）/ `bottom_indicator`（下部バー）/ `difficulty_pill_no_logo`（ピル有り・ロゴ無し）/ `total_notes_mismatch`（総ノーツ数不一致の疑い。`custom_chart_suspected` の行のみ） |
+| `custom_chart_confirmed` | bool | 創作譜面マーカーで確定したときだけ `true`。総ノーツ数不一致の疑い（`custom_chart_suspected`）だけでは `false` のまま |
 | `error` | string | 認識失敗行のみ。`ocr_result`（生の OCR テキスト配列）も付く |
 
 レベル（楽曲Lv）は返さない。必要な場合は曲名×難易度から

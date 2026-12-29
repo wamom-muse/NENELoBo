@@ -103,6 +103,12 @@ from ocr_speedup import (
 )
 from versus_check import classify_versus_tokens, scaled_strip_size
 from nightly_wait import in_nightly_window, wait_message_if_needed
+from custom_chart_marker import (
+    UNKNOWN_MARKER,
+    apply_chart_type,
+    detect_chart_marker,
+    marker_trace,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1673,6 +1679,32 @@ def _trace_counts_candidates(candidates):
     return traced
 
 
+def _detect_chart_marker(img, collector):
+    """創作譜面マーカーを原画像で1回だけ判定し trace へ残す。
+
+    通常・versus・blur fallback・multi の全経路で同じ判定を
+    応答へ付けるため、経路分岐前に原画像（切り抜き・リサイズ前）
+    で判定する。失敗しても unknown として通常認識を続ける。
+    """
+    try:
+        if collector is not None:
+            with collector.stage("chart_marker"):
+                marker = detect_chart_marker(img)
+        else:
+            marker = detect_chart_marker(img)
+    except Exception as e:
+        logging.warning(f"創作譜面マーカー検知で例外: {e}")
+        if collector is not None:
+            collector.error("chart_marker", e)
+        marker = dict(UNKNOWN_MARKER)
+    if collector is not None:
+        try:
+            collector.set("chart_type", marker_trace(marker))
+        except Exception as e:
+            logging.warning(f"chart_type trace 記録に失敗: {e}")
+    return marker
+
+
 def _attach_trace(response, trace, results, *, screen_type=None,
                   arbitration=None, layout=None, player_count=None):
     """応答 dict へトレースを付ける。失敗しても最終結果は落とさない。"""
@@ -1904,6 +1936,10 @@ def _ocr_process(img, debug, trace=False, image_sha256=None,
 def _ocr_process_inner(img, debug, collector, trace_init_error):
     original_h, original_w = img.shape[:2]
     original_img = img
+    # 創作譜面マーカー（難易度ピル内ロゴ＋下部バー）。全応答経路で
+    # 同じ判定を使うため分岐前に原画像で判定する。検知失敗は
+    # unknown になるだけで曲名・難易度・判定数の経路は変えない。
+    chart_marker = _detect_chart_marker(original_img, collector)
     # 対戦リザルト画面（WIN/LOSE ヘッダー）は専用経路で処理する。
     # 標準経路に流すと相手側の数値を投稿者のものとして返してしまう。
     versus = False
@@ -1927,6 +1963,7 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
             versus_result = {"results": []}
         if versus_result is not None:
             versus_result["api_version"] = API_VERSION
+            apply_chart_type(versus_result, chart_marker)
             _attach_trace(
                 versus_result, collector,
                 versus_result.get("results") or [],
@@ -3077,6 +3114,7 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
             blur_result = None
         if blur_result is not None:
             blur_result["api_version"] = API_VERSION
+            apply_chart_type(blur_result, chart_marker)
             _attach_trace(
                 blur_result, collector,
                 blur_result.get("results") or [],
@@ -3199,6 +3237,9 @@ def _ocr_process_inner(img, debug, collector, trace_init_error):
                 is_multi=is_multi,
             ))
     response = {"results": all_player_scores, "api_version": API_VERSION}
+    # custom_chart_suspected 付与後に呼ぶことで、疑いのある行には
+    # 根拠 total_notes_mismatch も付く（確定とは区別したまま）。
+    apply_chart_type(response, chart_marker)
     _attach_trace(
         response, collector, all_player_scores,
         screen_type=(

@@ -54,6 +54,8 @@ RUN pip install --no-cache-dir numpy==2.5.5 && \
     pip install --no-cache-dir -r requirements.txt
 
 # 3. アプリケーションコードのコピー
+# 列挙ではなくディレクトリ全体をコピーする（custom_chart_marker.py 等の
+# 新規モジュールも自動で入る）。列挙式に変える場合は全モジュールを列挙すること。
 COPY . .
 
 # 環境変数とCMDは元の設定を維持
