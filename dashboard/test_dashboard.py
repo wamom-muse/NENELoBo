@@ -817,8 +817,11 @@ class DashboardFlowTest(unittest.TestCase):
         # 変わったものも含む。別チャンネルとマルチは含まない。
         self.write_image("rank1.png", {
             "recognized_at": iso(NOW),
-            "results": [new_player(title="誤認識曲", difficulty="MASTER",
-                                   counts=(1295, 0, 0, 0, 0))],
+            "results": [{**new_player(title="誤認識曲", difficulty="MASTER",
+                                   counts=(1295, 0, 0, 0, 0)),
+                         "chart_type": "custom",
+                         "chart_type_reasons": ["difficulty_logo"],
+                         "custom_chart_confirmed": True}],
             "discord": {"channel_id": "10", "message_id": "60",
                         "original_message_id": "59", "author_id": USER,
                         "guild_id": "555", "posted_at": iso(NOW),
@@ -835,6 +838,7 @@ class DashboardFlowTest(unittest.TestCase):
             "img:rank1.png", USER,
             corrected_json=json.dumps({
                 "song_title": "Calc.",
+                "chart_type": "official",
                 "players": [{"difficulty": "MASTER", "perfect": 1290,
                              "great": 5, "good": 0, "bad": 0, "miss": 0}],
             }))
@@ -867,6 +871,12 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertEqual(entries[0]["key"], "img:rank1.png")
         # 修正後の判定数が返る
         self.assertEqual(entries[0]["players"][0]["perfect"], 1290)
+        # 手動でofficialへ変えてもマーカー確定は残る（ランキング除外用）
+        self.assertEqual(entries[0]["chart_type"], "official")
+        self.assertEqual(entries[0]["chart_type_auto"], "custom")
+        self.assertTrue(entries[0]["custom_chart_confirmed"])
+        self.assertEqual(
+            entries[0]["chart_type_reasons"], ["difficulty_logo"])
         # 再投稿履歴も含めて投稿記録が返る
         self.assertEqual(len(entries[0]["records"]), 2)
         self.assertEqual(entries[0]["records"][0]["author_id"], USER)
