@@ -147,6 +147,7 @@ class FakeInteraction {
     isAdmin = false,
     manageGuild = false,
     button = null,
+    checkinCycle = null,
     panelAction = null,
     prefs = { sound: 'cuckoo', statusMode: 'guild' },
     modalKind = null,
@@ -204,9 +205,11 @@ class FakeInteraction {
       }
     }
 
-    this.customId = button
-      ? `pomodoro:${button}:v1`
-      : panelAction
+    this.customId = checkinCycle != null
+      ? `pomodoro-checkin:v1:${checkinCycle}`
+      : button
+        ? `pomodoro:${button}:v1`
+        : panelAction
         ? `pomodoro-panel:${panelAction}:${prefs.sound}:${prefs.statusMode}`
         : modalKind
           ? `pomodoro-panel-modal:${modalKind}:${prefs.sound}:${prefs.statusMode}`
@@ -221,7 +224,7 @@ class FakeInteraction {
       getString: (name) => options[name] ?? null,
       getBoolean: (name) => options[name] ?? null,
     };
-    this.isButton = () => Boolean(button || panelAction);
+    this.isButton = () => Boolean(button || panelAction || checkinCycle != null);
     this.isModalSubmit = () => Boolean(modalKind);
     this.isFromMessage = () => Boolean(modalKind);
     this.isChatInputCommand = () => !button && !panelAction && !modalKind;
@@ -289,6 +292,7 @@ function makeHarness({
   // 既定の操作者 u1 はオーナー（既存テストの1分開始はデバッグ運転）。
   // 一般ユーザーの下限テストは userId: 'u2' で行う。
   ownerId = 'u1',
+  levelService = null,
 } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pomodoro-service-'));
   if (seedSessions || seedSettings) {
@@ -347,6 +351,7 @@ function makeHarness({
       registerGuildCommands: async (guildId) => {
         registeredGuilds.push(guildId);
       },
+      levelService,
     },
   );
 
@@ -1581,4 +1586,219 @@ test('パネル: 操作権限判定（VC外からの偽装ボタンは効かな�
   assert.equal(session.paused, false);
   buttons = panelButtons(resume.editReplies[0]);
   assert.equal(buttons.pause.disabled, false);
+});
+
+function makeLevelServiceMock({ enabled = true } = {}) {
+  const grantCalls = [];
+  return {
+    grantCalls,
+    isPomodoroXpEnabled: () => enabled,
+    grantPomodoroXp: async (args) => {
+      grantCalls.push(args);
+      return {
+        enabled,
+        grants: enabled
+          ? args.entries.map((entry) => ({
+              userId: entry.userId,
+              displayName: `${entry.userId}さん`,
+              xp: 10,
+            }))
+          : [],
+      };
+    },
+  };
+}
+
+function checkinButtonOf(post) {
+  const rows = post?.payload.components ?? [];
+  for (const row of rows) {
+    for (const component of row.components ?? []) {
+      if (String(component.data.custom_id).startsWith('pomodoro-checkin:')) {
+        return component.data;
+      }
+    }
+  }
+  return null;
+}
+
+test('完遂EXP: 休憩チェックイン→集中へ引き継ぎ→完了で付与と列挙', async () => {
+  const levelService = makeLevelServiceMock();
+  const h = makeHarness({ levelService });
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      options: { work: 1, break: 1, long_break: 1, cycles: 2 },
+    }),
+  );
+  const session = h.service.state.sessions['g1:v1'];
+  assert.deepEqual(session.presentMemberIds, ['u1']);
+
+  // 集中1終了 → 休憩通知にチェックインボタン、機会1
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  assert.equal(session.phase, 'break');
+  assert.equal(session.participants.u1.focusSeconds, 60);
+  assert.equal(session.checkinOpportunities, 1);
+  let post = h.channel.posts().at(-1);
+  assert.equal(checkinButtonOf(post)?.custom_id, 'pomodoro-checkin:v1:1');
+  assert.match(post.payload.content, /いるよ/);
+
+  // VC外は拒否、VC内は受付、二重押下は済み表示
+  const outsider = h.interaction({ checkinCycle: 1, userId: 'u2', voiceChannelId: null });
+  await h.service.handleInteraction(outsider);
+  assert.match(outsider.replies[0].content, /VCにいる人だけ/);
+  const checkin = h.interaction({ checkinCycle: 1 });
+  await h.service.handleInteraction(checkin);
+  assert.match(checkin.replies[0].content, /受け付けた/);
+  const again = h.interaction({ checkinCycle: 1 });
+  await h.service.handleInteraction(again);
+  assert.match(again.replies[0].content, /チェックイン済み/);
+  assert.deepEqual(session.participants.u1.checkins, [1]);
+
+  // 休憩終了 → 集中2開始通知にも同じボタンが引き継がれ、機会は増えない
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  assert.equal(session.phase, 'work');
+  assert.equal(session.checkinOpportunities, 1);
+  post = h.channel.posts().at(-1);
+  assert.equal(checkinButtonOf(post)?.custom_id, 'pomodoro-checkin:v1:1');
+
+  // 集中2終了 → 長休憩で新しい機会、チェックインして完了
+  h.setNow(T0 + 3 * MIN);
+  await h.fireTimer();
+  assert.equal(session.phase, 'long_break');
+  assert.equal(session.participants.u1.focusSeconds, 120);
+  assert.equal(session.checkinOpportunities, 2);
+  post = h.channel.posts().at(-1);
+  assert.equal(checkinButtonOf(post)?.custom_id, 'pomodoro-checkin:v1:2');
+  await h.service.handleInteraction(h.interaction({ checkinCycle: 2 }));
+
+  h.setNow(T0 + 4 * MIN);
+  await h.fireTimer();
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.equal(levelService.grantCalls.length, 1);
+  assert.equal(levelService.grantCalls[0].guildId, 'g1');
+  assert.deepEqual(
+    levelService.grantCalls[0].entries.map((entry) => [
+      entry.userId,
+      entry.focusSeconds,
+    ]),
+    [['u1', 120]],
+  );
+  const donePost = h.channel.posts().at(-1);
+  assert.match(donePost.payload.content, /ポモドーロ完了/);
+  assert.match(donePost.payload.content, /完遂EXP: u1さん \+10 XP/);
+  assert.deepEqual(donePost.payload.allowedMentions, { users: [] });
+  assert.equal(checkinButtonOf(donePost), null);
+});
+
+test('完遂EXP: 無効時はチェックインボタンを出さず付与もしない', async () => {
+  const levelService = makeLevelServiceMock({ enabled: false });
+  const h = makeHarness({ levelService });
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      options: { work: 1, break: 1, long_break: 1, cycles: 1 },
+    }),
+  );
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  const session = h.service.state.sessions['g1:v1'];
+  assert.equal(session.phase, 'long_break');
+  assert.equal(session.checkinOpportunities, 0);
+  assert.equal(checkinButtonOf(h.channel.posts().at(-1)), null);
+  h.setNow(T0 + 2 * MIN);
+  await h.fireTimer();
+  assert.equal(levelService.grantCalls.length, 0);
+  assert.doesNotMatch(h.channel.posts().at(-1).payload.content, /完遂EXP/);
+});
+
+test('完遂EXP: 途中stopでは付与しない', async () => {
+  const levelService = makeLevelServiceMock();
+  const h = makeHarness({ levelService });
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      options: { work: 1, break: 1, long_break: 1, cycles: 2 },
+    }),
+  );
+  h.setNow(T0 + MIN);
+  await h.fireTimer();
+  await h.service.handleInteraction(h.interaction({ checkinCycle: 1 }));
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'stop' }),
+  );
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.equal(levelService.grantCalls.length, 0);
+});
+
+test('完遂EXP: チェックイン不足だと資格なしで付与されない', async () => {
+  const levelService = makeLevelServiceMock();
+  const h = makeHarness({ levelService });
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      options: { work: 1, break: 1, long_break: 1, cycles: 2 },
+    }),
+  );
+  // 休憩・長休憩ともチェックインしない（機会2、必要1）
+  for (let i = 1; i <= 4; i += 1) {
+    h.setNow(T0 + i * MIN);
+    await h.fireTimer();
+  }
+  assert.deepEqual(h.service.state.sessions, {});
+  // 資格者ゼロなら level への依頼自体をしない
+  assert.equal(levelService.grantCalls.length, 0);
+  assert.doesNotMatch(h.channel.posts().at(-1).payload.content, /完遂EXP/);
+});
+
+test('滞在計測: voiceStateUpdateの入退室で区間を精算する', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      options: { work: 25, break: 5, long_break: 15, cycles: 1 },
+    }),
+  );
+  const session = h.service.state.sessions['g1:v1'];
+  const voiceState = (userId, channelId, bot = false) => ({
+    id: userId,
+    channelId,
+    guild: { id: 'g1' },
+    member: { user: { id: userId, bot } },
+  });
+
+  h.setNow(T0 + 2 * MIN);
+  h.client.emit('voiceStateUpdate', voiceState('u2', null), voiceState('u2', 'v1'));
+  h.setNow(T0 + 5 * MIN);
+  h.client.emit('voiceStateUpdate', voiceState('u2', 'v1'), voiceState('u2', null));
+  // Botの入室は数えない
+  h.client.emit('voiceStateUpdate', voiceState('bot9', null, true), voiceState('bot9', 'v1', true));
+
+  assert.equal(session.participants.u1.focusSeconds, 300);
+  assert.equal(session.participants.u2.focusSeconds, 180);
+  assert.equal(session.participants.bot9, undefined);
+  assert.deepEqual(session.presentMemberIds, ['u1']);
+});
+
+test('復元: 停止中の空白は滞在に数えず基準点を取り直す', async () => {
+  const seeded = seedSession({
+    participants: { u1: { focusSeconds: 60, checkins: [] } },
+    presentMemberIds: ['u1'],
+    attendanceSettledAt: T0,
+    checkinOpportunities: 0,
+    checkinWindow: null,
+    expGranted: false,
+  });
+  const h = makeHarness({ seedSessions: { 'g1:v1': seeded } });
+  h.setNow(T0 + 10 * MIN);
+  await h.start();
+  const session = h.service.state.sessions['g1:v1'];
+  assert.equal(session.participants.u1.focusSeconds, 60);
+  assert.equal(session.attendanceSettledAt, T0 + 10 * MIN);
 });
