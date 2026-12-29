@@ -17,6 +17,9 @@
 //   TTS_BOT_USER_IDS は任意のフォールバックで、自動取得と和集合に
 //   なる（通常は未設定でよい）。取得失敗時はキャッシュ済み一覧で
 //   継続し、本体を壊さない。
+// - announce はポモドーロ用の鳩時計再生依頼（POST /internal/tts/announce）。
+//   セッションがあるVCでのみ鳴らし、無ければ 409 no_session が返る
+//   （自動入室はしない）。音の二重再生を避けるためリトライしない。
 
 export function resolveTtsLinkConfig(env = process.env) {
   const url = (env.TTS_INTERNAL_API_URL || '').trim().replace(/\/+$/, '');
@@ -51,9 +54,9 @@ export function createTtsLink(config, deps = {}) {
   const active = new Set();
   const keyOf = (guildId, voiceChannelId) => `${guildId}:${voiceChannelId}`;
 
-  async function post(path, payload) {
+  async function post(path, payload, { attempts = 2, quietStatuses = [] } = {}) {
     let lastError = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (attempt > 0 && retryDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
       }
@@ -76,16 +79,18 @@ export function createTtsLink(config, deps = {}) {
         if (response.ok) return { ok: true, status: body?.status ?? 'ok' };
         // conflict（手動セッションあり）や no_free_child は再送しても
         // 変わらないので、リトライせず結果として返す。
-        log.warn?.(
-          `[temp-channels] TTS連携 ${path} が ${response.status} (${body?.status ?? 'unknown'}) を返しました`,
-        );
+        if (!quietStatuses.includes(body?.status)) {
+          log.warn?.(
+            `[tts-link] TTS連携 ${path} が ${response.status} (${body?.status ?? 'unknown'}) を返しました`,
+          );
+        }
         return { ok: false, status: body?.status ?? `http_${response.status}` };
       } catch (err) {
         lastError = err;
       }
     }
     log.error?.(
-      `[temp-channels] TTS連携 ${path} への通知に失敗（読み上げは開始されません）:`,
+      `[tts-link] TTS連携 ${path} への通知に失敗:`,
       lastError?.message ?? lastError,
     );
     return { ok: false, status: 'unreachable' };
@@ -180,6 +185,34 @@ export function createTtsLink(config, deps = {}) {
         guild_id: String(guildId),
         voice_channel_id: String(voiceChannelId),
       });
+    },
+
+    // 鳩時計音の再生を依頼する（ポモドーロ用）。TTS-Bot がそのVCに
+    // 入っている（セッションがある）ときだけ鳴り、無ければ
+    // { ok:false, status:'no_session' }。自動入室はしない。
+    // repeat は 1..4、volume は 0.05..0.30 に丸めて送る。
+    // 応答が失われた場合の二重再生を避けるためリトライしない。
+    async announce(guildId, voiceChannelId, { repeat = 1, volume = 0.15 } = {}) {
+      if (!enabled || !guildId || !voiceChannelId) {
+        return { ok: false, status: 'disabled' };
+      }
+      const clampedRepeat = Math.min(4, Math.max(1, Math.round(repeat) || 1));
+      const clampedVolume = Math.min(
+        0.3,
+        Math.max(0.05, Number.isFinite(volume) ? volume : 0.15),
+      );
+      return post(
+        '/internal/tts/announce',
+        {
+          guild_id: String(guildId),
+          voice_channel_id: String(voiceChannelId),
+          sound: 'cuckoo',
+          repeat: clampedRepeat,
+          volume: clampedVolume,
+        },
+        // no_session は「TTSがVCにいない」通常状態なので警告ログにしない
+        { attempts: 1, quietStatuses: ['no_session'] },
+      );
     },
   };
 }
