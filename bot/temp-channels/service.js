@@ -971,6 +971,35 @@ export function createTempChannelsService(client, config, deps = {}) {
     );
   }
 
+  // 他機能（ポモドーロの入室時ダッシュボード等）向けの照会口。
+  // 生成部屋（個人部屋・増設部屋）だけを返し、入口VC自体は含めない。
+  // 内部レコードの参照は渡さず、必要な項目だけをコピーして返す。
+  function tempVoiceRoomView(voiceChannelId, record) {
+    return {
+      guildId: record.guildId,
+      voiceChannelId,
+      textChannelId: record.textChannelId ?? null,
+      mode: record.mode,
+      ownerId: record.ownerId ?? null,
+    };
+  }
+
+  function getTempVoiceRoom(guildId, voiceChannelId) {
+    if (!guildId || !voiceChannelId) return null;
+    const record = state().tempVoices[String(voiceChannelId)];
+    if (!record || String(record.guildId) !== String(guildId)) return null;
+    return tempVoiceRoomView(String(voiceChannelId), record);
+  }
+
+  function listTempVoiceRooms(guildId) {
+    if (!guildId) return [];
+    return Object.entries(state().tempVoices)
+      .filter(([, record]) => String(record.guildId) === String(guildId))
+      .map(([voiceChannelId, record]) =>
+        tempVoiceRoomView(voiceChannelId, record),
+      );
+  }
+
   // 聞き専テキストの権限上書き。textVisibility everyone は「VCに入れる人
   // 全員」という意味で、access に合わせて対象を決める（VCは認証済みだけ
   // なのに聞き専だけ全員に見える、というズレを防ぐ）。
@@ -2089,6 +2118,9 @@ export function createTempChannelsService(client, config, deps = {}) {
   return {
     start,
     stop,
+    // 他機能向け照会口（生成部屋の有無・聞き専テキストID）
+    getTempVoiceRoom,
+    listTempVoiceRooms,
     // テスト・確認用
     handleInteraction,
     handleVoiceStateUpdate,
