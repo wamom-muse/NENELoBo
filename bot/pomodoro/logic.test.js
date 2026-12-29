@@ -134,7 +134,9 @@ test('状態遷移: endsAtは予定時刻基準で進む（発火遅れでずれ
   const session = makeSession();
   // 集中終了の10秒後にタイマーが起きても、休憩の終了は予定通り
   const { transitions } = catchUpSession(session, T0 + 25 * MIN + 10 * 1000);
-  assert.deepEqual(transitions, [{ from: 'work', to: 'break', cycle: 1 }]);
+  assert.deepEqual(transitions, [
+    { from: 'work', to: 'break', cycle: 1, at: T0 + 25 * MIN },
+  ]);
   assert.equal(session.endsAt, T0 + 30 * MIN);
 });
 
