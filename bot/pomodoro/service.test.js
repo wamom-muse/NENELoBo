@@ -220,6 +220,9 @@ function makeHarness({
   guildIds = [],
   botPermissions = null,
   restError = null,
+  // 既定の操作者 u1 はオーナー（既存テストの1分開始はデバッグ運転）。
+  // 一般ユーザーの下限テストは userId: 'u2' で行う。
+  ownerId = 'u1',
 } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pomodoro-service-'));
   if (seedSessions || seedSettings) {
@@ -255,6 +258,7 @@ function makeHarness({
       guildIds,
       token: 'token',
       clientId: 'client',
+      ownerId,
       ttsLink: {},
     },
     {
@@ -313,7 +317,10 @@ function makeHarness({
 }
 
 function seedSession(overrides = {}, optionOverrides = {}) {
-  const { options } = validateStartOptions(optionOverrides);
+  // 復元対象の既存セッションは短時間でも作れる（下限は開始時のみ）
+  const { options } = validateStartOptions(optionOverrides, {
+    allowExtendedSettings: true,
+  });
   return {
     ...createSession({
       guildId: 'g1',
@@ -352,6 +359,10 @@ test('コマンド定義: サブコマンドと入力範囲', () => {
   );
   assert.equal(startOpts.work.min_value, 1);
   assert.equal(startOpts.work.max_value, 180);
+  assert.match(startOpts.work.description, /一般は5分以上/);
+  assert.match(startOpts.break.description, /一般は3分以上/);
+  assert.match(startOpts.long_break.description, /一般は3分以上/);
+  assert.match(startOpts.cycles.description, /一般は4まで/);
   assert.equal(startOpts.volume.min_value, 5);
   assert.equal(startOpts.volume.max_value, 30);
   assert.equal(startOpts.cycles.max_value, 12);
@@ -385,6 +396,24 @@ test('設定解決: 既定有効・無効化・ギルド絞り込み・TTS env�
     ['g1', 'g2'],
   );
   assert.equal(resolvePomodoroConfig({}).enabled, false);
+  // オーナー判定は dashboard と同じ env パターン
+  assert.equal(
+    resolvePomodoroConfig({ ...base, LABELING_OWNER_ID: 'owner1' }).config
+      .ownerId,
+    'owner1',
+  );
+  assert.equal(
+    resolvePomodoroConfig({ ...base, TTS_OWNER_ID: 'owner2' }).config.ownerId,
+    'owner2',
+  );
+  assert.equal(
+    resolvePomodoroConfig({
+      ...base,
+      LABELING_OWNER_ID: 'owner1',
+      TTS_OWNER_ID: 'owner2',
+    }).config.ownerId,
+    'owner1',
+  );
 });
 
 test('start: セッション作成・Embed投稿・鳩1回・タイマー・保存', async () => {
@@ -1138,4 +1167,97 @@ test('完了時に通知ID全件削除（置き換え削除の失敗分含む）
     h.channel.allPosts().find((post) => post.id === noticeId).deleted,
     undefined,
   );
+});
+
+test('下限: 一般ユーザーは集中4分・休憩2分を拒否され、下限ちょうどは開始できる', async () => {
+  const h = makeHarness();
+  await h.start();
+
+  const rejectedWork = h.interaction({
+    subcommand: 'start',
+    userId: 'u2',
+    options: { work: 4 },
+  });
+  await h.service.handleInteraction(rejectedWork);
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.match(rejectedWork.replies[0].content, /一般ユーザーは5分以上/);
+  assert.ok(rejectedWork.replies[0].flags, 'ephemeralで案内する');
+
+  const rejectedBreak = h.interaction({
+    subcommand: 'start',
+    userId: 'u2',
+    options: { work: 25, break: 2, long_break: 2 },
+  });
+  await h.service.handleInteraction(rejectedBreak);
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.match(rejectedBreak.replies[0].content, /一般ユーザーは3分以上/);
+
+  const rejectedCycles = h.interaction({
+    subcommand: 'start',
+    userId: 'u2',
+    options: { work: 25, cycles: 5 },
+  });
+  await h.service.handleInteraction(rejectedCycles);
+  assert.deepEqual(h.service.state.sessions, {});
+  assert.match(rejectedCycles.replies[0].content, /一般ユーザーは4まで/);
+  assert.ok(rejectedCycles.replies[0].flags, 'ephemeralで案内する');
+
+  const allowed = h.interaction({
+    subcommand: 'start',
+    userId: 'u2',
+    options: { work: 5, break: 3, long_break: 3, cycles: 4 },
+  });
+  await h.service.handleInteraction(allowed);
+  const session = h.service.state.sessions['g1:v1'];
+  assert.ok(session);
+  assert.equal(session.workMinutes, 5);
+  assert.equal(session.breakMinutes, 3);
+  assert.equal(session.longBreakMinutes, 3);
+  assert.equal(session.cycles, 4);
+});
+
+test('下限: ManageGuild保持者とオーナーは1分から開始できる', async () => {
+  const h = makeHarness();
+  await h.start();
+
+  // ManageGuild 保持者（オーナーではない u2）
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      userId: 'u2',
+      manageGuild: true,
+      options: { work: 1, break: 1, long_break: 1, cycles: 12 },
+    }),
+  );
+  assert.equal(h.service.state.sessions['g1:v1'].workMinutes, 1);
+  assert.equal(h.service.state.sessions['g1:v1'].cycles, 12);
+  await h.service.handleInteraction(
+    h.interaction({ subcommand: 'stop', userId: 'u2', manageGuild: true }),
+  );
+  assert.deepEqual(h.service.state.sessions, {});
+
+  // オーナー本人（harness既定 ownerId=u1、ManageGuildなし）
+  await h.service.handleInteraction(
+    h.interaction({
+      subcommand: 'start',
+      userId: 'u1',
+      options: { work: 1, break: 1, long_break: 1, cycles: 1 },
+    }),
+  );
+  assert.equal(h.service.state.sessions['g1:v1'].workMinutes, 1);
+});
+
+test('下限: 進行中の短時間セッションは復元で落とされない', async () => {
+  const session = seedSession(
+    { startedBy: 'u2' },
+    { workMinutes: 1, breakMinutes: 1, longBreakMinutes: 1, cycles: 12 },
+  );
+  const h = makeHarness({ seedSessions: { 'g1:v1': session } });
+  await h.start();
+  const restored = h.service.state.sessions['g1:v1'];
+  assert.ok(restored, '1分セッションが復元される');
+  assert.equal(restored.workMinutes, 1);
+  assert.equal(restored.cycles, 12);
+  assert.equal(h.activeTimers().length, 1);
+  assert.equal(h.activeTimers()[0].ms, MIN);
 });
