@@ -46,7 +46,10 @@ test('入力検証: 未指定は既定値（25/5/15×4・鳩時計・音量15%�
     cycles: 4,
     sound: 'cuckoo',
     volumePercent: 15,
+    channelStatus: null, // null = ギルド設定に従う
   });
+  assert.equal(validateStartOptions({ channelStatus: false }).options.channelStatus, false);
+  assert.equal(validateStartOptions({ channelStatus: 'yes' }).ok, false);
   // null（未指定オプション）も既定値
   assert.equal(validateStartOptions({ workMinutes: null, sound: null }).ok, true);
 });
