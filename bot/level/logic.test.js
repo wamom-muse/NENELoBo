@@ -230,3 +230,41 @@ test('buildRankingEmbed: 部門ごとのフィールドと該当者なし表示'
   assert.match(embed.fields[0].value, /<@a> : \*\*\+40 XP\*\*/);
   assert.equal(embed.fields[1].value, '［該当者なし］');
 });
+
+test('calculatePomodoroXp: 既定レート0で無効、設定時は滞在分×レート切り捨て', () => {
+  // デフォルト（logic.jsonなし）は無効
+  assert.equal(logic.pomodoroXpPerFocusMinute(), 0);
+  assert.equal(logic.calculatePomodoroXp(3600), 0);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'level-logic-'));
+  const configPath = path.join(dir, 'logic.json');
+  // ダミーのレートで計算だけを検証する（本番係数ではない）
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ pomodoroXp: { xpPerFocusMinute: 2 } }),
+  );
+  try {
+    const custom = createLogic(configPath);
+    assert.equal(custom.pomodoroXpPerFocusMinute(), 2);
+    assert.equal(custom.calculatePomodoroXp(90), 3);
+    assert.equal(custom.calculatePomodoroXp(29), 0);
+    assert.equal(custom.calculatePomodoroXp(0), 0);
+    assert.equal(custom.calculatePomodoroXp(-100), 0);
+    // reloadで無効化に戻せる
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ pomodoroXp: { xpPerFocusMinute: 0 } }),
+    );
+    custom.reloadConfig();
+    assert.equal(custom.calculatePomodoroXp(3600), 0);
+    // 負数は無効扱い
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ pomodoroXp: { xpPerFocusMinute: -5 } }),
+    );
+    custom.reloadConfig();
+    assert.equal(custom.pomodoroXpPerFocusMinute(), 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

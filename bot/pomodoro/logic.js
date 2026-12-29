@@ -174,6 +174,15 @@ export function createSession({
     // 新しい通知を投稿したら前回分を削除し、置き換え削除に失敗した分も
     // ここに残して終了時（完了・stop）に全件削除を試みる。
     notificationMessageIds: [],
+    // 完遂EXPの資格判定用（exp.js）。参加者ごとの集中滞在秒と
+    // チェックイン済みサイクル、現在の在室者、滞在精算の基準点、
+    // 提示したチェックイン機会数と現在の受付窓。
+    participants: {},
+    presentMemberIds: [],
+    attendanceSettledAt: now,
+    checkinOpportunities: 0,
+    checkinWindow: null,
+    expGranted: false,
     paused: false,
     endsAt: now + options.workMinutes * 60 * 1000,
     remainingMs: null,
@@ -250,7 +259,8 @@ export function skipSession(session, now) {
  * タイマー発火と再起動復元の両方で使う。endsAt は元の予定時刻に
  * 次フェーズの長さを足して進めるので、停止が長くても「今あるべき
  * フェーズ」に着地する。通知・音は呼び出し側が1回だけ出す。
- * 戻り値 { done, transitions: [{from,to,cycle}] }
+ * 戻り値 { done, transitions: [{from,to,cycle,at}] }
+ * at は遷移境界の予定時刻（滞在精算の区切り用）。
  * done のとき session は完了直前フェーズのまま（呼び出し側が削除）。
  */
 export function catchUpSession(session, now) {
@@ -262,12 +272,13 @@ export function catchUpSession(session, now) {
   // 壊れた状態ファイル対策に上限を置く。
   for (let guard = 0; guard < 100 && session.endsAt <= now; guard += 1) {
     const from = session.phase;
+    const at = session.endsAt;
     const next = nextPhaseOf(session);
     if (!next) {
-      transitions.push({ from, to: null, cycle: session.cycle });
+      transitions.push({ from, to: null, cycle: session.cycle, at });
       return { done: true, transitions };
     }
-    transitions.push({ from, to: next.phase, cycle: next.cycle });
+    transitions.push({ from, to: next.phase, cycle: next.cycle, at });
     session.phase = next.phase;
     session.cycle = next.cycle;
     session.endsAt += phaseDurationMs(session, next.phase);

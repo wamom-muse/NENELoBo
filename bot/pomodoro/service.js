@@ -11,6 +11,9 @@
 // - 状態は store.js のJSONに保存し、再起動後は endsAt から残りを
 //   再計算して復元する。停止中に期限を過ぎていたら、連投せず
 //   1回だけ通知して現在あるべきフェーズへ進める。
+// - 全サイクル完遂時は、集中滞在と休憩中チェックインの資格を満たした
+//   人へボイスEXPを付与する（exp.js）。レートは level 側 logic.json
+//   管理で既定0（無効）。無効時はチェックインボタンも出さない。
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -62,6 +65,7 @@ import {
   humanMemberIds,
   isValidSession,
   pauseSession,
+  phaseDurationMs,
   resumeSession,
   sessionKey,
   skipSession,
@@ -69,6 +73,23 @@ import {
   validateStartOptions,
   volumePercentToGain,
 } from './logic.js';
+import {
+  CHECKIN_GRACE_MS,
+  advanceAttendance,
+  closeCheckinWindow,
+  eligibleExpEntries,
+  ensureExpState,
+  extendCheckinWindowIntoWork,
+  isCheckinWindowOpen,
+  markCheckinOpportunityPresented,
+  openCheckinWindow,
+  pauseCheckinWindow,
+  recordCheckin,
+  resetAttendanceBaseline,
+  resumeCheckinWindow,
+  settleAttendance,
+  updatePresence,
+} from './exp.js';
 import { PomodoroStore } from './store.js';
 
 const PHASE_COLORS = {
@@ -95,6 +116,9 @@ export function createPomodoroService(client, config, deps = {}) {
   const setTimeoutFn = deps.setTimeoutFn ?? ((cb, ms) => setTimeout(cb, ms));
   const clearTimeoutFn = deps.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
   const store = deps.store ?? new PomodoroStore(config.dataDir);
+  // レベル機能のサービス（完遂EXPの付与口）。無効・未配線なら null で、
+  // EXPまわりは静かに無効化される（タイマーは通常通り）。
+  const levelService = deps.levelService ?? null;
   const ttsLink = deps.ttsLink ?? createTtsLink(config.ttsLink ?? {});
   const channelStatus =
     deps.channelStatus ?? createChannelStatusClient(client, { logger });
@@ -124,6 +148,24 @@ export function createPomodoroService(client, config, deps = {}) {
 
   function allowedGuild(guildId) {
     return !config.guildIds?.length || config.guildIds.includes(String(guildId));
+  }
+
+  // 完遂EXPがこのギルドで有効か（レベル有効＋対象ギルド＋レート>0）。
+  // 判定に失敗したら無効扱い（チェックインボタンを出さない）。
+  function expEnabledFor(guildId) {
+    try {
+      return Boolean(levelService?.isPomodoroXpEnabled?.(guildId));
+    } catch {
+      return false;
+    }
+  }
+
+  // 完了メッセージへ名前を載せるときの無害化（メンション化・装飾崩れ防止）
+  function sanitizeDisplayName(name) {
+    return String(name ?? '')
+      .replaceAll('@', '@\u200b')
+      .replace(/([\\`*_~|>])/g, '\\$1')
+      .slice(0, 40);
   }
 
   // ---- 表示 ----
@@ -157,10 +199,18 @@ export function createPomodoroService(client, config, deps = {}) {
       session.sound === 'none'
         ? 'なし（テキスト通知だけ）'
         : `鳩時計（音量${session.volumePercent}%）`;
-    return new EmbedBuilder()
+    const embed = new EmbedBuilder()
       .setTitle(title)
       .setColor(color)
-      .setDescription(statusLine)
+      .setDescription(statusLine);
+    if (!finished && expEnabledFor(session.guildId)) {
+      embed.addFields({
+        name: '完遂EXP',
+        value: 'あり（休憩中の🙋チェックインと集中滞在で判定）',
+        inline: true,
+      });
+    }
+    return embed
       .addFields(
         {
           name: '設定',
@@ -463,6 +513,94 @@ export function createPomodoroService(client, config, deps = {}) {
     }
   }
 
+  // VC在室者のスナップショット。チャンネルが取れなければ null
+  // （空配列＝誰もいない、と区別する）。
+  async function voiceMemberSnapshot(session) {
+    try {
+      const cached = client.channels?.cache?.get?.(session.voiceChannelId);
+      const channel =
+        cached ??
+        (await client.channels?.fetch?.(session.voiceChannelId).catch(() => null));
+      if (!channel) return null;
+      return humanMemberIds(channel.members);
+    } catch {
+      return null;
+    }
+  }
+
+  // チェックイン受付窓の準備。休憩・長休憩開始で開き、次の集中開始で
+  // 猶予分だけ引き継ぐ。Bot停止中に休憩が過ぎていた等で窓が無いまま
+  // 集中に入り、まだ猶予内なら、その場で開いて提示する。
+  function prepareCheckinWindow(session, last, now) {
+    if (last.to == null || !expEnabledFor(session.guildId)) {
+      if (last.to == null) closeCheckinWindow(session);
+      return null;
+    }
+    if (last.to === 'break' || last.to === 'long_break') {
+      return openCheckinWindow(session, {
+        cycle: last.cycle,
+        phase: last.to,
+        endsAt: session.endsAt,
+      });
+    }
+    // last.to === 'work'
+    const workStartedAt =
+      last.at ?? session.endsAt - phaseDurationMs(session, 'work');
+    ensureExpState(session);
+    if (session.checkinWindow) {
+      const window = extendCheckinWindowIntoWork(
+        session,
+        workStartedAt,
+        session.endsAt,
+      );
+      if (window && window.endsAt > now) return window;
+      closeCheckinWindow(session);
+      return null;
+    }
+    const endsAt = Math.min(session.endsAt, workStartedAt + CHECKIN_GRACE_MS);
+    if (endsAt <= now || session.cycle < 2) return null;
+    return openCheckinWindow(session, {
+      cycle: session.cycle - 1,
+      phase: 'work',
+      endsAt,
+    });
+  }
+
+  function checkinButtonRow(session) {
+    const window = session.checkinWindow;
+    return [
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(
+            `pomodoro-checkin:${session.voiceChannelId}:${window.cycle}`,
+          )
+          .setLabel('🙋 いるよ')
+          .setStyle(ButtonStyle.Success),
+      ),
+    ];
+  }
+
+  // 完遂EXPの付与。資格判定は exp.js、量と付与経路は level 側。
+  // 二重付与防止に expGranted を先に立てる（失敗しても再試行しない）。
+  async function grantCompletionExp(session) {
+    ensureExpState(session);
+    if (session.expGranted || !expEnabledFor(session.guildId)) return [];
+    session.expGranted = true;
+    const entries = eligibleExpEntries(session);
+    if (entries.length === 0) return [];
+    try {
+      const result = await levelService.grantPomodoroXp({
+        guildId: session.guildId,
+        entries,
+        originChannel: await fetchTextChannel(session.textChannelId),
+      });
+      return result?.grants ?? [];
+    } catch (err) {
+      logger.error('[pomodoro] 完遂EXPの付与に失敗:', err?.message ?? err);
+      return [];
+    }
+  }
+
   // フェーズ切替・完了の通知（新規投稿1回 + Embed編集 + 鳩時計）。
   // transitions が複数でも通知は最後の遷移について1回だけ。
   // メンションは通知時点でVCにいる人間全員（上限20人、超過は「ほかN人」。
@@ -482,9 +620,25 @@ export function createPomodoroService(client, config, deps = {}) {
     const mentions = done
       ? { text: '', userIds: [] }
       : buildMentions(await voiceMemberIds(session), session.startedBy);
+    const now = nowFn();
+    const checkinWindow = prepareCheckinWindow(session, last, now);
+    const showCheckinButton = Boolean(
+      checkinWindow && isCheckinWindowOpen(session, now),
+    );
     let text;
     if (done) {
       text = `🍅 ポモドーロ完了！全${session.cycles}サイクルおつかれさま。`;
+      const grants = await grantCompletionExp(session);
+      if (grants.length > 0) {
+        text +=
+          '\n🎁 完遂EXP: ' +
+          grants
+            .map(
+              (grant) =>
+                `${sanitizeDisplayName(grant.displayName)} +${grant.xp} XP`,
+            )
+            .join('、');
+      }
     } else {
       const endsSec = Math.floor(session.endsAt / 1000);
       const label = PHASE_LABELS[last.to];
@@ -493,6 +647,9 @@ export function createPomodoroService(client, config, deps = {}) {
       text =
         `${mentions.text} 🍅 ${PHASE_LABELS[last.from]}おわり。` +
         `${label}${cycleNote}開始、残り <t:${endsSec}:R>。`;
+    }
+    if (showCheckinButton) {
+      text += ' 🙋ボタンで「いるよ」確認してね（完遂EXPの判定用）。';
     }
     if (restored && transitions.length > 1) {
       text += '（Bot停止中に時間が進んでいたので、今のフェーズに合わせたよ）';
@@ -508,6 +665,9 @@ export function createPomodoroService(client, config, deps = {}) {
         message = await channel.send({
           content: text,
           allowedMentions: { users: mentions.userIds },
+          ...(showCheckinButton
+            ? { components: checkinButtonRow(session) }
+            : {}),
         });
       } catch (err) {
         // 投稿できなかったら前回通知は残す（空白を作らない）
@@ -519,6 +679,8 @@ export function createPomodoroService(client, config, deps = {}) {
         await deleteAllNotifications(session);
         return;
       }
+      // ボタン付き通知が実際に届いた時点でチェックイン機会を数える
+      if (showCheckinButton) markCheckinOpportunityPresented(session);
       const previousIds = [...notificationIds(session)];
       if (message?.id) session.notificationMessageIds.push(message.id);
       save();
@@ -557,10 +719,26 @@ export function createPomodoroService(client, config, deps = {}) {
       scheduleTimer(session);
       return;
     }
-    const { done, transitions } = catchUpSession(session, nowFn());
+    const now = nowFn();
+    const { done, transitions } = catchUpSession(session, now);
     if (transitions.length === 0) {
       scheduleTimer(session);
       return;
+    }
+    // 遷移境界ごとに集中滞在を精算し、在室者は現在値で取り直す
+    // （voiceStateUpdate の取りこぼし対策）。
+    advanceAttendance(session, transitions, now);
+    if (!done) {
+      const snapshot = await voiceMemberSnapshot(session);
+      if (snapshot) {
+        ensureExpState(session);
+        session.presentMemberIds = snapshot;
+        for (const userId of snapshot) {
+          if (!session.participants[userId]) {
+            session.participants[userId] = { focusSeconds: 0, checkins: [] };
+          }
+        }
+      }
     }
     if (done) {
       removeSession(session);
@@ -685,6 +863,13 @@ export function createPomodoroService(client, config, deps = {}) {
       },
       now: nowFn(),
     });
+    // 滞在計測の開始点。在室者は現在のVCメンバー（開始者を含むはず）。
+    const snapshot = await voiceMemberSnapshot(session);
+    resetAttendanceBaseline(
+      session,
+      snapshot ?? [actor.userId],
+      nowFn(),
+    );
     sessions()[key] = session;
     save();
     scheduleTimer(session);
@@ -751,9 +936,12 @@ export function createPomodoroService(client, config, deps = {}) {
       case 'status':
         return { ok: true, session, message: null };
       case 'pause': {
-        if (!pauseSession(session, now)) {
+        if (session.paused) {
           return { ok: false, session, message: 'もう一時停止中だよ。' };
         }
+        settleAttendance(session, now);
+        pauseCheckinWindow(session, now);
+        pauseSession(session, now);
         clearTimer(sessionKey(session.guildId, session.voiceChannelId));
         save();
         await Promise.all([
@@ -763,9 +951,18 @@ export function createPomodoroService(client, config, deps = {}) {
         return { ok: true, session, message: '一時停止したよ。' };
       }
       case 'resume': {
-        if (!resumeSession(session, now)) {
+        if (!session.paused) {
           return { ok: false, session, message: '一時停止中じゃないよ。' };
         }
+        // 一時停止中の空白は滞在に数えず、在室者は現在値で取り直す
+        const snapshot = await voiceMemberSnapshot(session);
+        resetAttendanceBaseline(
+          session,
+          snapshot ?? session.presentMemberIds,
+          now,
+        );
+        resumeSession(session, now);
+        resumeCheckinWindow(session, now, session.endsAt);
         save();
         scheduleTimer(session);
         await Promise.all([
@@ -775,9 +972,10 @@ export function createPomodoroService(client, config, deps = {}) {
         return { ok: true, session, message: '再開したよ。' };
       }
       case 'skip': {
+        settleAttendance(session, now);
         const result = skipSession(session, now);
         const transitions = [
-          { from: result.from, to: result.to, cycle: result.cycle },
+          { from: result.from, to: result.to, cycle: result.cycle, at: now },
         ];
         if (result.done) {
           removeSession(session);
@@ -796,6 +994,9 @@ export function createPomodoroService(client, config, deps = {}) {
         };
       }
       case 'stop': {
+        // 途中終了ではEXPは付与しない（滞在記録もここで捨てる）
+        settleAttendance(session, now);
+        closeCheckinWindow(session);
         removeSession(session);
         await Promise.all([
           refreshEmbedMessage(session, { finished: 'stopped' }),
@@ -1240,11 +1441,92 @@ export function createPomodoroService(client, config, deps = {}) {
     return undefined;
   }
 
+  // 休憩通知の「🙋 いるよ」ボタン。押せるのはそのVCにいる人間だけ。
+  async function handleCheckinButton(interaction, voiceChannelId, cycle) {
+    const actor = actorOf(interaction);
+    const session =
+      sessions()[sessionKey(interaction.guildId, voiceChannelId)] ?? null;
+    if (!session) {
+      return replyEphemeral(
+        interaction,
+        'このポモドーロはもう終わってるよ。',
+      );
+    }
+    if (!expEnabledFor(session.guildId)) {
+      return replyEphemeral(
+        interaction,
+        '今は完遂EXPが無効になってるよ（チェックインは不要）。',
+      );
+    }
+    const result = recordCheckin(session, actor.userId, nowFn(), {
+      cycle: Number(cycle),
+      inVoiceChannel:
+        actor.voiceChannelId != null &&
+        String(actor.voiceChannelId) === String(session.voiceChannelId),
+    });
+    if (result.ok) {
+      save();
+      return replyEphemeral(
+        interaction,
+        '🙋 チェックイン受け付けたよ。完遂EXPの判定に入るね。',
+      );
+    }
+    const messages = {
+      'no-window': '今はチェックインの受付時間じゃないよ。',
+      expired: 'チェックインの受付はもう終わってるよ。',
+      'wrong-cycle': 'そのボタンは前の休憩のものだよ。最新の通知から押してね。',
+      'not-in-voice': 'チェックインできるのはこのVCにいる人だけだよ。',
+      already: 'もうチェックイン済みだよ。',
+    };
+    return replyEphemeral(
+      interaction,
+      messages[result.reason] ?? 'チェックインできなかったよ。',
+    );
+  }
+
+  // 入退室で滞在計測の在室者を更新する。区間精算を先に行い、
+  // 移動前後の両セッション（別VCで並行稼働）へ反映する。
+  function onVoiceStateUpdate(oldState, newState) {
+    const guildId = newState?.guild?.id ?? oldState?.guild?.id;
+    const userId = newState?.id ?? oldState?.id;
+    if (!guildId || !userId) return;
+    if (newState?.member?.user?.bot ?? oldState?.member?.user?.bot) return;
+    const oldChannelId = oldState?.channelId ?? null;
+    const newChannelId = newState?.channelId ?? null;
+    if (String(oldChannelId) === String(newChannelId)) return;
+    const now = nowFn();
+    let changed = false;
+    for (const session of Object.values(sessions())) {
+      if (String(session.guildId) !== String(guildId)) continue;
+      const leaves =
+        oldChannelId != null &&
+        String(oldChannelId) === String(session.voiceChannelId);
+      const joins =
+        newChannelId != null &&
+        String(newChannelId) === String(session.voiceChannelId);
+      if (!leaves && !joins) continue;
+      settleAttendance(session, now);
+      if (leaves) updatePresence(session, userId, false);
+      if (joins) updatePresence(session, userId, true);
+      changed = true;
+    }
+    if (changed) save();
+  }
+
   async function handleInteraction(interaction) {
     if (!interaction.guildId || !allowedGuild(interaction.guildId)) {
       return undefined;
     }
     if (interaction.isButton?.()) {
+      // チェックインボタン（pomodoro-checkin:<vcId>:<cycle>）
+      const checkinParts = String(interaction.customId).split(':');
+      if (checkinParts[0] === 'pomodoro-checkin') {
+        return handleCheckinButton(
+          interaction,
+          checkinParts[1],
+          checkinParts[2],
+        );
+      }
       // パネル用ボタン（pomodoro-panel:...）とセッションEmbedの
       // ボタン（pomodoro:<action>:<vcId>）は名前空間で分ける。
       const panel = decodePanelCustomId(interaction.customId);
@@ -1275,8 +1557,29 @@ export function createPomodoroService(client, config, deps = {}) {
         delete sessions()[key];
         continue;
       }
+      ensureExpState(session);
+      // Bot停止中の空白は滞在に数えない。基準点は現在時刻にし、
+      // 在室者は現在のVCメンバーで置き換える。
+      const snapshot = await voiceMemberSnapshot(session);
+      resetAttendanceBaseline(
+        session,
+        snapshot ?? session.presentMemberIds,
+        now,
+      );
       if (session.paused) {
         // 一時停止中はそのまま復元（タイマーは張らない）。
+        // チェックイン受付窓も凍結したままにする（残りは概算で復元）。
+        if (
+          session.checkinWindow &&
+          session.checkinWindow.pausedRemainingMs == null
+        ) {
+          session.checkinWindow.pausedRemainingMs = Math.min(
+            session.remainingMs ?? 0,
+            session.phase === 'work'
+              ? CHECKIN_GRACE_MS
+              : (session.remainingMs ?? 0),
+          );
+        }
         // ステータス文面は再適用する（停止中に消されていた場合に備える）。
         await Promise.all([
           refreshEmbedMessage(session),
@@ -1340,6 +1643,7 @@ export function createPomodoroService(client, config, deps = {}) {
     store.load();
     client.on('interactionCreate', onInteractionCreate);
     client.on('guildCreate', onGuildCreate);
+    client.on('voiceStateUpdate', onVoiceStateUpdate);
     if (typeof client.isReady === 'function' && client.isReady()) {
       onReady().catch((err) =>
         logger.error('[pomodoro] 起動処理で予期しないエラー:', err),
@@ -1358,6 +1662,7 @@ export function createPomodoroService(client, config, deps = {}) {
     timers.clear();
     client.off?.('interactionCreate', onInteractionCreate);
     client.off?.('guildCreate', onGuildCreate);
+    client.off?.('voiceStateUpdate', onVoiceStateUpdate);
     started = false;
   }
 
@@ -1370,6 +1675,7 @@ export function createPomodoroService(client, config, deps = {}) {
     buildPanelPayload,
     restoreSessions,
     onPhaseEnd,
+    onVoiceStateUpdate,
     get state() {
       return store.state;
     },

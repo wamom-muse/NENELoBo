@@ -20,5 +20,8 @@
       "listener": 2,
       "speaker": 5
     }
+  },
+  "pomodoroXp": {
+    "xpPerFocusMinute": 0
   }
 }

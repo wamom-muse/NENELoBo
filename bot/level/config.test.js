@@ -207,3 +207,95 @@ test('shutdown: 精算後に正常終了フラグを書いて exit(0) する', a
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('grantPomodoroXp: レート設定時はボイスXPへ、対象外ギルド・レート0では無効', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'level-test-'));
+  fs.mkdirSync(path.join(dataDir, 'config'), { recursive: true });
+  // ダミーのレートで付与経路だけを検証する（本番係数ではない）
+  fs.writeFileSync(
+    path.join(dataDir, 'config', 'logic.json'),
+    JSON.stringify({ pomodoroXp: { xpPerFocusMinute: 2 } }),
+  );
+  const client = mockClient();
+  const member = {
+    id: '999',
+    displayName: 'tester',
+    user: { tag: 'tester#0001', username: 'tester', bot: false },
+    roles: { cache: new Map() },
+  };
+  client.guilds.cache.set('222', {
+    id: '222',
+    members: {
+      cache: new Map([['999', member]]),
+      fetch: async () => member,
+    },
+  });
+  const result = await initLevel(
+    client,
+    {
+      LEVEL_GUILD_ID: '222',
+      DISCORD_TOKEN: 'dummy',
+      CLIENT_ID: '111',
+      LEVEL_DATA_DIR: dataDir,
+    },
+    { registerCommands: async () => {} },
+  );
+
+  try {
+    assert.equal(result.enabled, true);
+    assert.equal(result.service.isPomodoroXpEnabled('222'), true);
+    assert.equal(result.service.isPomodoroXpEnabled('other-guild'), false);
+
+    // 対象外ギルドでは付与しない
+    const rejected = await result.service.grantPomodoroXp({
+      guildId: 'other-guild',
+      entries: [{ userId: '999', focusSeconds: 3600 }],
+    });
+    assert.deepEqual(rejected, { enabled: false, grants: [] });
+
+    // 60分滞在 × ダミーレート2 = 120 XP が v_xp へ入る
+    const granted = await result.service.grantPomodoroXp({
+      guildId: '222',
+      entries: [
+        { userId: '999', focusSeconds: 3600 },
+        { userId: '888', focusSeconds: 10 },
+      ],
+    });
+    assert.equal(granted.enabled, true);
+    assert.deepEqual(granted.grants, [
+      { userId: '999', displayName: 'tester', xp: 120 },
+    ]);
+    result.service.flushDbQueue();
+    const user = result.service.db.getUser('999');
+    assert.equal(user.v_xp, 120);
+    assert.equal(user.t_xp, 0);
+  } finally {
+    result.service?.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+
+  // レート未設定（既定0）では無効
+  const dataDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'level-test-'));
+  const client2 = mockClient();
+  const result2 = await initLevel(
+    client2,
+    {
+      LEVEL_GUILD_ID: '222',
+      DISCORD_TOKEN: 'dummy',
+      CLIENT_ID: '111',
+      LEVEL_DATA_DIR: dataDir2,
+    },
+    { registerCommands: async () => {} },
+  );
+  try {
+    assert.equal(result2.service.isPomodoroXpEnabled('222'), false);
+    const rejected = await result2.service.grantPomodoroXp({
+      guildId: '222',
+      entries: [{ userId: '999', focusSeconds: 3600 }],
+    });
+    assert.deepEqual(rejected, { enabled: false, grants: [] });
+  } finally {
+    result2.service?.stop();
+    fs.rmSync(dataDir2, { recursive: true, force: true });
+  }
+});
