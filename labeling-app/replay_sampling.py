@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import evaluation
+import label_format
 
 DEFAULT_SEED = 20261223
 
@@ -40,7 +41,10 @@ _IMPORTANT_CATEGORIES = (
     ("no_result", lambda m: "no_result" in m["failure_tags"]),
     ("title_null", lambda m: "title_null" in m["failure_tags"]),
     ("portrait", lambda m: m["aspect"] == "portrait"),
-    ("multi", lambda m: m["screen_type"] == "multi"),
+    ("multi", lambda m: label_format.normalize_screen_type(
+        m["screen_type"]) == "multi"),
+    ("versus", lambda m: label_format.normalize_screen_type(
+        m["screen_type"]) == "versus"),
     ("era_2023_or_earlier",
      lambda m: m["era"].isdigit() and int(m["era"]) <= 2023),
     ("quality_B", lambda m: m["label_quality"] == "B"),
@@ -191,22 +195,41 @@ def _posted_year(pair, path):
 
 
 def _screen_type(pair):
-    for container in (pair.get("prediction"), pair.get("label")):
-        if not isinstance(container, dict):
-            continue
+    """画面種別 single/multi/versus/unknown。
+
+    medley は投稿形式なので single。ランクマは投稿形式では single に
+    埋もれるため、保存予測・ラベル側の versus 判定を先に見る。
+    """
+    containers = [
+        container for container in (pair.get("prediction"),
+                                    pair.get("label"))
+        if isinstance(container, dict)
+    ]
+    if any(label_format.has_versus_signal(c) for c in containers):
+        return "versus"
+    for container in containers:
+        explicit = label_format.normalize_screen_type(
+            container.get("screen_type"))
+        if explicit != "unknown":
+            return explicit
+    for container in containers:
         discord = container.get("discord")
         fmt = str(discord.get("format") or "") \
             if isinstance(discord, dict) else ""
-        if fmt.startswith("medley"):
-            return "medley"
-        if fmt.startswith("team"):
-            return "multi"
-        if fmt.startswith("single"):
-            return "single"
+        screen_type = label_format.normalize_screen_type(fmt)
+        if screen_type != "unknown":
+            return screen_type
     players = (pair.get("label") or {}).get("players")
     if isinstance(players, list) and players:
         return "multi" if len(players) > 1 else "single"
     return "unknown"
+
+
+def _dimension_value(pair, dimension):
+    value = pair["_sampling"][dimension]
+    if dimension == "screen_type":
+        return label_format.normalize_screen_type(value)
+    return value
 
 
 def load_manifest_representatives(path):
@@ -347,8 +370,12 @@ def annotate_pairs(images_dir, pairs, manifest_path=None,
                 "split": str(record.get("split") or "unknown"),
                 "era": str(record.get("era_bucket") or "unknown"),
                 "aspect": str(record.get("aspect_bucket") or "unknown"),
-                "screen_type": str(
-                    record.get("screen_type") or "unknown"),
+                # 旧 manifest の medley は single へ寄せ、pair 側の
+                # versus 判定があれば manifest の single より優先する。
+                "screen_type": (
+                    "versus" if _screen_type(pair) == "versus"
+                    else label_format.normalize_screen_type(
+                        record.get("screen_type"))),
                 "source_kind": str(
                     record.get("source_kind") or "unknown"),
                 "group_id": record.get("group_id"),
@@ -542,19 +569,19 @@ def select_pairs(candidates, limit=None, stratified=False,
     }
     dimension_totals = {
         dimension: Counter(
-            pair["_sampling"][dimension] for pair in ordered)
+            _dimension_value(pair, dimension) for pair in ordered)
         for dimension in selected_counts
     }
 
     def add(pair):
         selected[pair["image"]] = pair
         for dimension, counter in selected_counts.items():
-            counter[pair["_sampling"][dimension]] += 1
+            counter[_dimension_value(pair, dimension)] += 1
 
     def rarity_score(pair):
         score = 0.0
         for dimension in selected_counts:
-            value = pair["_sampling"][dimension]
+            value = _dimension_value(pair, dimension)
             total = dimension_totals[dimension][value]
             score += -math.log(total / len(ordered)) if total else 0.0
         return score
@@ -624,7 +651,7 @@ def select_pairs(candidates, limit=None, stratified=False,
         def fill_key(pair):
             novelty = 0.0
             for dimension, counter in selected_counts.items():
-                value = pair["_sampling"][dimension]
+                value = _dimension_value(pair, dimension)
                 novelty += 1.0 / (1 + counter[value])
             stratum = _stratum(pair)
             deficit_ratio = (
@@ -648,7 +675,8 @@ def _hard_priority_key(seed, pair):
     """例外・難ケース優先の並び替えキー。小さいほど優先。"""
     metadata = pair["_sampling"]
     aspect = metadata["aspect"]
-    screen_type = metadata["screen_type"]
+    screen_type = label_format.normalize_screen_type(
+        metadata["screen_type"])
     failure = metadata["primary_failure"]
     failure_rank = (
         _FAILURE_PRIORITY.index(failure)
@@ -658,7 +686,8 @@ def _hard_priority_key(seed, pair):
         metadata["label_quality"], 3)
     era = metadata["era"]
     era_rank = int(era) if era.isdigit() else 9999
-    if aspect == "portrait" or screen_type in ("multi", "medley"):
+    # medley は投稿形式なので例外扱いしない（single と同じ）。
+    if aspect == "portrait" or screen_type in ("multi", "versus"):
         tier = 0
     elif failure != "success":
         tier = 1
@@ -720,7 +749,7 @@ def breakdown(pairs):
             "label_quality", "split", "primary_failure", "era",
             "aspect", "screen_type", "source_kind"):
         result[dimension] = dict(sorted(Counter(
-            pair["_sampling"][dimension] for pair in pairs).items()))
+            _dimension_value(pair, dimension) for pair in pairs).items()))
     tags = Counter()
     for pair in pairs:
         tags.update(pair["_sampling"]["failure_tags"])
