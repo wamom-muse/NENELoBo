@@ -763,15 +763,18 @@ def _load_jacket(bundle, size):
     return out
 
 
-def _paste_jacket(img, draw, bundle, x, y, size):
+def _paste_jacket(img, bundle, x, y, size):
+    """ジャケットを貼れたら True。資産が無ければ何も描かず False。
+
+    プレースホルダ枠は出さない（資産同期が遅れた新曲で豆腐や
+    空枠を見せないため）。呼び出し側は False のときタイトル等を
+    左端へ寄せる。
+    """
     jacket = _load_jacket(bundle, size)
     if jacket is None:
-        draw.rounded_rectangle(
-            [x, y, x + size, y + size], max(8, size // 10), fill=TRACK)
-        _draw_text(draw, (x + size // 2, y + size // 2), "♪",
-                   max(24, size // 2), MUTED, bold=True, anchor="mm")
-        return
+        return False
     img.paste(jacket, (x, y), jacket)
+    return True
 
 
 def _blend(color, base, ratio):
@@ -905,10 +908,12 @@ def _draw_board_block(img, song, mode, y):
         width=4 if active else 3)
     inner_x = x + 24
     inner_w = width - 48
-    _paste_jacket(img, draw, song["jacket"], inner_x, y + 20, 92)
+    has_jacket = _paste_jacket(img, song["jacket"], inner_x, y + 20, 92)
     draw = ImageDraw.Draw(img)
     badge_w = _board_badge(draw, x + width - 24, y + 20, song["phase"])
-    text_x = inner_x + 116
+    # ジャケットが表示できないときは枠を出さず、タイトル・メタ情報を
+    # 左端から配置する
+    text_x = inner_x + 116 if has_jacket else inner_x
     _draw_text(draw, (text_x, y + 22), song["title"], 34, TEXT, bold=True,
                max_width=x + width - 24 - badge_w - 16 - text_x)
     meta = []

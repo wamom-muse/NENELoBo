@@ -863,8 +863,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   /**
    * ジャケット資産ファイルの状態。マスターデータに曲が載った直後は
    * ジャケット画像の同期が遅れることがあり、その間に描いたボードは
-   * プレースホルダになる。資産が届いたら内容が同じでも再描画できる
-   * よう、存在・サイズ・更新時刻をボードの差分判定へ含める。
+   * ジャケット枠なしになる。資産が届いたら内容が同じでも再描画
+   * できるよう、存在・サイズ・更新時刻をボードの差分判定へ含める。
    * bot と python-result-calc は同じ assets ボリュームを見る。
    */
   function jacketAssetStamp(ranking) {
@@ -910,7 +910,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         .catch(() => null);
       if (!message) board.messageId = null; // 削除されていたら再投稿する
     }
-    if (message && board.lastHash === hash && board.hasImage) {
+    if (message && board.lastHash === hash && board.hasImage
+        && !board.jacketRecheckPending) {
       return message; // 差分なし。編集スパムを避ける
     }
 
@@ -934,6 +935,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     }
     board.lastHash = hash;
     board.hasImage = Boolean(image);
+    // 画像で描き直せたらジャケット再確認は済んだものとする。
+    // 資産がまだ無ければ次の対象リザルト投稿でまた予約される。
+    if (image) board.jacketRecheckPending = false;
     board.phase = phase;
     board.updatedAt = new Date(nowFn()).toISOString();
     if (phase === 'active' && !ranking.startNoticePostedAt) {
@@ -1291,6 +1295,18 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         .map((player) => eventCandidateForPlayer(player, ranking, posted))
         .filter(Boolean);
       if (!candidates.length) continue;
+      // 対象曲のリザルト投稿がボード更新のきっかけになる。
+      // ジャケット資産がまだ確認できていない間は、順位内容が
+      // 変わらなくても次の更新で描き直して資産の到着を拾う
+      // （描画側が資産を読めた時点でジャケット付きに切り替わる）。
+      const stamp = jacketAssetStamp(ranking);
+      if (stamp === null || stamp === 'missing') {
+        const board = boardForRanking(ranking);
+        if (!board.jacketRecheckPending) {
+          board.jacketRecheckPending = true;
+          store.save();
+        }
+      }
       let rows = null;
       let provisional = false;
       try {
