@@ -266,8 +266,20 @@ function isExcluded(entry, record, exclusions) {
  * 対象外なら null。対象形式はソロ / メドレー内のソロのみで、
  * 対戦リザルトも1人結果として solo / medley に現れる。
  */
+/**
+ * 創作譜面か。マーカー確定（custom_chart_confirmed）は手動で
+ * officialへ付け替えても除外が解けない。手動customも除外する。
+ * 総ノーツ不一致だけの suspected はここでは除外しない
+ * （判定合計一致の要件で別途弾かれる）。
+ */
+export function isCustomChart(...holders) {
+  return holders.some((h) => h && (
+    h.custom_chart_confirmed === true || h.chart_type === 'custom'));
+}
+
 export function rankingCandidate(entry, ranking, exclusions = null) {
   if (!entry || !['solo', 'medley'].includes(entry.kind)) return null;
+  if (isCustomChart(entry, entry.players?.[0])) return null;
   if (!Array.isArray(entry.players) || entry.players.length !== 1) return null;
   if (entry.song_title !== ranking.songTitle) return null;
   const record = effectiveRecord(entry, ranking);
@@ -717,6 +729,7 @@ export function formatMyRank(items, userId) {
  */
 export function eventCandidateForPlayer(player, ranking, postedMs) {
   if (!player || player.song_title !== ranking.songTitle) return null;
+  if (isCustomChart(player)) return null;
   const resolved = resolveCountsAndDifficulty(
     player, ranking, player.song_difficulty);
   if (!resolved) return null;
