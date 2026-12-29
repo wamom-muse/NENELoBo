@@ -646,6 +646,120 @@ class DiscordEditTest(unittest.TestCase):
         self.assertTrue(result.startswith("failed:"), result)
         self.assertIn("対象曲を特定できません", result)
 
+    def test_medley_pending_images_inserted_in_attachment_order(self):
+        # 5枚中3枚だけ反応したメドレーへ、手入力した残り2枚が
+        # 元の添付順で組み込まれて5曲になる
+        import tempfile as _tempfile
+        images = _tempfile.mkdtemp(prefix="medley-pending-")
+        p = mock.patch.object(discord_edit, "LABELING_IMAGES_DIR", images)
+        p.start()
+        self.addCleanup(p.stop)
+        for name, index in (("a.png", 0), ("c.png", 2), ("e.png", 4)):
+            pred = self.medley_prediction()
+            pred["discord"]["attachment_index"] = index
+            with open(os.path.join(images, name + ".ocr.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(pred, fh, ensure_ascii=False)
+        discord_edit.save_card_state("msg1", {
+            "type": "medley", "rate_mode": "100",
+            "players": [
+                {"song_title": title, "song_difficulty": "MASTER",
+                 "perfect": 1000, "great": 0, "good": 0, "bad": 0,
+                 "miss": 0}
+                for title in ("曲A", "曲C", "曲E")
+            ],
+            "author_id": "555",
+            "image_names": ["a.png", "c.png", "e.png"],
+        }, channel_id="ch1")
+
+        def pending_prediction(index):
+            pred = self.medley_prediction()
+            pred["results"] = []
+            pred["discord"]["attachment_index"] = index
+            pred["discord"]["medley_pending"] = True
+            return pred
+
+        def label_for(title):
+            return {"song_title": title, "players": [
+                {"difficulty": "MASTER", "perfect": 950, "great": 2,
+                 "good": 0, "bad": 0, "miss": 0}]}
+
+        result = discord_edit.sync_message(
+            pending_prediction(1), label_for("曲B"), image_name="b.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(
+            [pl["song_title"] for pl in payload["players"]],
+            ["曲A", "曲B", "曲C", "曲E"])
+        state = discord_edit.load_card_state("msg1")
+        self.assertEqual(
+            state["image_names"], ["a.png", "b.png", "c.png", "e.png"])
+
+        result = discord_edit.sync_message(
+            pending_prediction(3), label_for("曲D"), image_name="d.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["type"], "medley")
+        self.assertEqual(
+            [pl["song_title"] for pl in payload["players"]],
+            ["曲A", "曲B", "曲C", "曲D", "曲E"])
+        body = json.loads(
+            self.patch_raws[-1].split(b"\r\n\r\n", 1)[1]
+            .split(b"\r\n--", 1)[0])
+        self.assertEqual(body["content"], "<@555> の 5曲メドレースコア")
+
+        # 組み込んだ曲のラベルを消すと全体から外れる
+        result = discord_edit.sync_message(
+            pending_prediction(1), None, image_name="b.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(
+            [pl["song_title"] for pl in payload["players"]],
+            ["曲A", "曲C", "曲D", "曲E"])
+
+    def test_failed_multiple_images_become_medley_when_labeled(self):
+        # 複数枚全滅分も、手入力が揃った分からメドレーとして組み立てる
+        import tempfile as _tempfile
+        images = _tempfile.mkdtemp(prefix="failed-medley-")
+        p = mock.patch.object(discord_edit, "LABELING_IMAGES_DIR", images)
+        p.start()
+        self.addCleanup(p.stop)
+
+        def write_failed(name, index, title=None):
+            pred = {
+                "results": [],
+                "discord": {
+                    "channel_id": "ch1", "message_id": "msg1",
+                    "original_message_id": "orig1", "author_id": "555",
+                    "format": "failed", "attachment_index": index,
+                    "original_content": "OCR処理に失敗しました。",
+                },
+            }
+            with open(os.path.join(images, name + ".ocr.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(pred, fh, ensure_ascii=False)
+            if title:
+                label = {"song_title": title, "players": [
+                    {"difficulty": "MASTER", "perfect": 900, "great": 0,
+                     "good": 0, "bad": 0, "miss": 0}]}
+                with open(os.path.join(images, name + ".json"), "w",
+                          encoding="utf-8") as fh:
+                    json.dump(label, fh, ensure_ascii=False)
+                return pred, label
+            return pred, None
+
+        write_failed("a.png", 0, "曲A")
+        pred_b, label_b = write_failed("b.png", 1, "曲B")
+        result = discord_edit.sync_message(pred_b, label_b, image_name="b.png")
+        self.assertEqual(result, "ok")
+        payload = self.render_payloads[-1]
+        self.assertEqual(payload["type"], "medley")
+        self.assertEqual(
+            [pl["song_title"] for pl in payload["players"]],
+            ["曲A", "曲B"])
+        state = discord_edit.load_card_state("msg1")
+        self.assertEqual(state["image_names"], ["a.png", "b.png"])
+
     def test_medley_embed_built_from_sibling_images(self):
         # card-state が無い medley-embed は同メッセージの他画像から組む
         import tempfile as _tempfile
