@@ -7,6 +7,7 @@ import { registerMentionOCRHandler, registerOCRAlwaysHandler, registerRateToggle
 import { initVerify } from './verify/index.js';
 import { initLevel } from './level/index.js';
 import { initTempChannels } from './temp-channels/index.js';
+import { initPomodoro } from './pomodoro/index.js';
 import { initAutomod } from './automod/index.js';
 
 // クライアントの作成
@@ -65,6 +66,13 @@ initLevel(client).catch((e) => {
 // 初期化失敗でも本体は落とさない（initTempChannels 内で握る）。
 initTempChannels(client).catch((e) => {
   console.error('[temp-channels] 初期化で予期しないエラー:', e);
+});
+
+// ポモドーロ機能。VC単位の共有タイマーで、音はTTS-Bot内部APIへ
+// 鳩時計の再生を依頼する。既定で有効、POMODORO_ENABLED=0 で無効化。
+// 初期化失敗でも本体は落とさない（initPomodoro 内で握る）。
+initPomodoro(client).catch((e) => {
+  console.error('[pomodoro] 初期化で予期しないエラー:', e);
 });
 
 // お知らせ連動・新曲チャレンジ機能。連動アクションはサーバーごとに
