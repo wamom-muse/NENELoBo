@@ -257,9 +257,11 @@ def _fit_font(draw, text, size, max_width, bold=False, min_size=18):
     return font, stroke, (text + "…" if text else "…")
 
 
-def _draw_text(draw, xy, text, size, fill, bold=False, anchor=None, max_width=None):
+def _draw_text(draw, xy, text, size, fill, bold=False, anchor=None,
+               max_width=None, min_size=18):
     if max_width is not None:
-        font, stroke, text = _fit_font(draw, text, size, max_width, bold)
+        font, stroke, text = _fit_font(
+            draw, text, size, max_width, bold, min_size=min_size)
     else:
         font, stroke = _font(size, bold)
     draw.text(xy, text, font=font, fill=fill, anchor=anchor, stroke_width=stroke)
@@ -653,8 +655,13 @@ def _validate_segments(raw):
         if difficulty not in DIFFICULTY_COLORS:
             raise ValueError("segment difficulty is invalid")
         points = float(_board_number(seg.get("points", 0), "segment points"))
-        if points > 103:
-            raise ValueError("segment points must not exceed 103")
+        # cap は難易度ごとの枠（譜面レベル^1.5÷4）。旧 payload には
+        # 無いため、その場合は旧方式の枠103として描く
+        cap = float(_board_number(seg.get("cap", 103), "segment cap"))
+        if cap <= 0 or cap > 200:
+            raise ValueError("segment cap must be in (0, 200]")
+        if points > cap + 0.01:
+            raise ValueError("segment points must not exceed cap")
         status = seg.get("status", "posted")
         if status not in SEGMENT_STATUSES:
             raise ValueError("segment status is invalid")
@@ -664,6 +671,7 @@ def _validate_segments(raw):
         segments.append({
             "difficulty": difficulty,
             "points": points,
+            "cap": cap,
             "status": status,
             "rate": rate,
         })
@@ -796,8 +804,9 @@ def _segment_label(seg):
 def _draw_stacked_bar(img, x, y, width, height, segments, max_points):
     """難易度別カラーの積み上げ横棒グラフ。
 
-    各難易度の枠は満点103点分で、獲得点数の割合だけ色が満ちる。
-    全難易度AP（各103点）でバー全体がちょうど満タンになる。
+    セグメント幅は難易度ごとの枠（cap、譜面レベル^1.5÷4）に比例し、
+    セグメント内の埋まり具合が帯の割合（AP100%・FC75〜95%・
+    クリア15〜25%）を表す。全難易度APでバー全体が満タンになる。
     未投稿の枠は薄い色で空きとして残す。
     """
     if not segments or not max_points:
@@ -805,17 +814,24 @@ def _draw_stacked_bar(img, x, y, width, height, segments, max_points):
         draw.rounded_rectangle([x, y, x + width, y + height],
                                height // 2, fill=TRACK)
         return
+    total_cap = sum(seg["cap"] for seg in segments) or max_points
+    bounds = []
+    acc = 0.0
+    for index, seg in enumerate(segments):
+        sx = int(round(width * acc / total_cap))
+        acc += seg["cap"]
+        ex = width if index == len(segments) - 1 \
+            else int(round(width * acc / total_cap))
+        bounds.append((sx, ex))
     bar = Image.new("RGB", (width, height), TRACK)
     bd = ImageDraw.Draw(bar)
-    slot_w = width * 103 / max_points
     for index, seg in enumerate(segments):
         color = DIFFICULTY_COLORS[seg["difficulty"]]
-        sx = int(round(index * slot_w))
-        ex = int(round((index + 1) * slot_w)) if index < len(segments) - 1 \
-            else width
+        sx, ex = bounds[index]
         # 枠全体を薄く塗り、獲得分だけ濃く満ちる
         bd.rectangle([sx, 0, ex, height], fill=_blend(color, TRACK, 0.28))
-        filled = int(round((ex - sx) * min(seg["points"], 103) / 103))
+        filled = int(round((ex - sx) * min(seg["points"], seg["cap"])
+                           / seg["cap"]))
         if filled > 0:
             bd.rectangle([sx, 0, sx + filled, height], fill=color)
         if index > 0:
@@ -826,17 +842,18 @@ def _draw_stacked_bar(img, x, y, width, height, segments, max_points):
     img.paste(bar, (x, y), mask)
     draw = ImageDraw.Draw(img)
     for index, seg in enumerate(segments):
-        sx = x + int(round(index * slot_w))
-        ex = x + (int(round((index + 1) * slot_w))
-                  if index < len(segments) - 1 else width)
+        sx = x + bounds[index][0]
+        ex = x + bounds[index][1]
+        if ex - sx < 40:
+            continue  # 枠が狭すぎる難易度（EASY等）はラベルを出さない
         label = _segment_label(seg)
-        filled_ratio = min(seg["points"], 103) / 103
+        filled_ratio = min(seg["points"], seg["cap"]) / seg["cap"]
         color = BAR_TEXT_DARK if filled_ratio > 0.55 else TEXT
         if seg["status"] == "missing":
             color = MUTED
         _draw_text(draw, ((sx + ex) // 2, y + height // 2), label, 19,
                    color, bold=True, anchor="mm",
-                   max_width=max(ex - sx - 8, 24))
+                   max_width=max(ex - sx - 8, 24), min_size=13)
 
 
 def _board_badge(draw, right, y, phase):
@@ -924,7 +941,7 @@ def _draw_board_block(img, song, mode, y):
     meta.append(f"参加者 {song['participants']}人")
     meta.append(f"全AP {song['all_ap_count']}人")
     if song["max_points"]:
-        meta.append(f"{song['max_points']:.0f}点満点")
+        meta.append(f"{song['max_points']:.1f}点満点")
     _draw_text(draw, (text_x, y + 70), "　".join(meta), 24, MUTED,
                max_width=x + width - 24 - text_x)
     row_y = y + 132

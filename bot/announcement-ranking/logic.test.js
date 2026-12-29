@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   aggregateRanking,
+  bandRatio,
+  difficultyCap,
   difficultyPoints,
+  maxPoints,
   formatRankingMessage,
   parseSongAnnouncementTitle,
   rankingPeriod,
@@ -27,16 +30,33 @@ test('期間は公開日から数えて7日目の23:59 JSTまで', () => {
   assert.equal(period.endMs, Date.UTC(2027, 0, 2, 14, 59, 59, 999));
 });
 
-test('点数は達成率＋AP2点・FC1点', () => {
+test('点数は枠（レベル^1.5÷4）×帯の割合', () => {
+  const cap30 = difficultyCap(30);
+  assert.ok(Math.abs(cap30 - 41.0792) < 1e-3);
   const ap = difficultyPoints(
-    { perfect: 100, great: 0, good: 0, bad: 0, miss: 0 }, 100);
+    { perfect: 100, great: 0, good: 0, bad: 0, miss: 0 }, 100, 30);
   assert.equal(ap.rate, 101);
-  assert.equal(ap.points, 103);
+  assert.equal(ap.points, cap30);
   const fc = difficultyPoints(
-    { perfect: 99, great: 1, good: 0, bad: 0, miss: 0 }, 100);
+    { perfect: 99, great: 1, good: 0, bad: 0, miss: 0 }, 100, 30);
   assert.equal(fc.ap, false);
   assert.equal(fc.fc, true);
-  assert.ok(Math.abs(fc.points - (100.7475 + 1)) < 1e-9);
+  // 達成率100.7475 → FC帯 75% + 20%×(2.7475/3)
+  assert.ok(Math.abs(fc.points - cap30 * (0.75 + 0.20 * 2.7475 / 3)) < 1e-9);
+  const clear = difficultyPoints(
+    { perfect: 99, great: 0, good: 0, bad: 0, miss: 1 }, 100, 30);
+  assert.equal(clear.fc, false);
+  // 達成率99.99 → クリア帯 15% + 10%×(4.99/6)
+  assert.ok(Math.abs(clear.points - cap30 * (0.15 + 0.10 * 4.99 / 6)) < 1e-6);
+  // 帯の端はクランプされる
+  assert.equal(bandRatio(101, true, true), 1);
+  assert.equal(bandRatio(90, false, true), 0.75);
+  assert.equal(bandRatio(101, false, true), 0.95);
+  assert.equal(bandRatio(80, false, false), 0.15);
+  assert.equal(bandRatio(101, false, false), 0.25);
+  // レベル不明では点数を出さない
+  assert.equal(difficultyPoints(
+    { perfect: 100, great: 0, good: 0, bad: 0, miss: 0 }, 100, null), null);
 });
 
 function makeRanking() {
@@ -88,7 +108,7 @@ test('全難易度APは全員1位で達成順に並ぶ', () => {
     rows.map((r) => [r.rank, r.userId]),
     [[1, 'user-b'], [1, 'user-a'], [2, 'user-c']],
   );
-  assert.equal(rows[0].points, 618);
+  assert.ok(Math.abs(rows[0].points - 6 * difficultyCap(30)) < 1e-9);
 });
 
 test('自己ベストだけが残り、同点は同順位になる', () => {
@@ -155,7 +175,7 @@ test('ランキング表示は2000文字以内で内訳を含む', () => {
   const rows = aggregateRanking(entries, ranking);
   const text = formatRankingMessage(ranking, rows);
   assert.ok(text.length <= 2000);
-  assert.match(text, /618点満点/);
+  assert.match(text, /246\.5点満点/);
   assert.match(text, /M:AP/);
   assert.match(text, /ほか10人/);
 });
@@ -176,7 +196,7 @@ import {
 test('ボードpayloadは1〜3位が大きい行、4〜5位が小さい行でセグメント付き', () => {
   const ranking = makeRanking();
   const entries = [];
-  // user-0: 全AP（618点）、user-1..11: MASTER APのみ（103点、同順位）
+  // user-0: 全AP、user-1..11: MASTER APのみ（同順位）
   ALL.forEach((d, i) => entries.push(entry('user-0', d, AP, 2000 + i)));
   for (let i = 1; i < 12; i += 1) {
     entries.push(entry(`user-${i}`, 'MASTER', AP, 3000 + i));
@@ -190,18 +210,20 @@ test('ボードpayloadは1〜3位が大きい行、4〜5位が小さい行でセ
   assert.equal(song.phase, 'active');
   assert.equal(song.participants, 12);
   assert.equal(song.all_ap_count, 1);
-  assert.equal(song.max_points, 618);
+  assert.equal(song.max_points, 246.48);
   // 1位1人＋2位（同順位）の大きい行は最大6行、残りは要約へ
   assert.equal(song.rows.filter((r) => r.size === 'large').length, 6);
   assert.equal(song.omitted_rows, 4);
   const top = song.rows[0];
-  assert.equal(top.points, 618);
+  assert.equal(top.points, 246.48);
   assert.equal(top.segments.length, 6);
   assert.ok(top.segments.every(
-    (seg) => seg.status === 'ap' && seg.points === 103));
+    (seg) => seg.status === 'ap' && seg.points === 41.08
+      && seg.cap === 41.08));
   // セグメント合計が満点と一致する（バー100%）
-  assert.equal(
-    top.segments.reduce((sum, seg) => sum + seg.points, 0), 618);
+  assert.ok(Math.abs(
+    top.segments.reduce((sum, seg) => sum + seg.points, 0)
+    - song.max_points) < 0.01);
   const second = song.rows[1];
   const master = second.segments.find((seg) => seg.difficulty === 'MASTER');
   assert.equal(master.status, 'ap');
@@ -224,7 +246,7 @@ test('boardDisplayRowsは同順位を大きい行へ最大6行まで入れる', 
   assert.equal(omitted, 3); // 4位・5位・6位
 });
 
-test('APPEND無し曲は515点満点でセグメントが5つ', () => {
+test('APPEND無し曲は5難易度分の枠が満点でセグメントが5つ', () => {
   const ranking = makeRanking();
   delete ranking.difficulties.APPEND;
   const entries = ALL.slice(0, 5)
@@ -232,9 +254,9 @@ test('APPEND無し曲は515点満点でセグメントが5つ', () => {
   const rows = aggregateRanking(entries, ranking);
   const segments = difficultySegments(rows[0], ranking);
   assert.equal(segments.length, 5);
-  assert.equal(segments.reduce((sum, seg) => sum + seg.points, 0), 515);
+  assert.ok(Math.abs(segments.reduce((sum, seg) => sum + seg.points, 0) - 205.4) < 0.01);
   const payload = buildBoardPayload([{ ranking, rows }], new Map());
-  assert.equal(payload.songs[0].max_points, 515);
+  assert.equal(payload.songs[0].max_points, 205.4);
 });
 
 test('残り表示と最終結果payloadのphase', () => {
@@ -275,7 +297,7 @@ test('ボードのテキストフォールバックとalt textに順位要約が
   const rows = aggregateRanking(
     [entry('user-1', 'MASTER', AP, 2000)], ranking);
   const items = [{ ranking, rows }];
-  assert.match(formatBoardFallback(items), /1位 <@user-1> 103\.00点/);
+  assert.match(formatBoardFallback(items), /1位 <@user-1> 41\.08点/);
   assert.match(boardDescription(items), /参加者1人/);
   assert.match(boardDescription([]), /開催中のランキングはありません/);
 });
@@ -304,7 +326,7 @@ test('自分の順位は未投稿難易度と未参加曲が分かる', () => {
   const other = { ...ranking, songTitle: '別の曲' };
   const text = formatMyRank(
     [{ ranking, rows }, { ranking: other, rows: [] }], 'user-1');
-  assert.match(text, /「テスト曲」: 1位 103\.00点/);
+  assert.match(text, /「テスト曲」: 1位 41\.08点/);
   assert.match(text, /未投稿: EASY, NORMAL, HARD, EXPERT, APPEND/);
   assert.match(text, /「別の曲」: 未参加/);
 });
@@ -350,7 +372,7 @@ test('イベント候補は対象曲・難易度・判定数一致のときだ�
   };
   const candidate = eventCandidateForPlayer(player, ranking, 5000);
   assert.equal(candidate.difficulty, 'MASTER');
-  assert.equal(candidate.points, 103);
+  assert.ok(Math.abs(candidate.points - difficultyCap(30)) < 1e-9);
   assert.equal(eventCandidateForPlayer(
     { ...player, song_title: '別の曲' }, ranking, 5000), null);
   assert.equal(eventCandidateForPlayer(
@@ -371,9 +393,9 @@ test('投稿直後の候補を仮反映して順位と自己ベスト更新が�
   const applied = applyEventCandidates(rows, 'u1', [candidate]);
   assert.deepEqual(applied.improved, ['MASTER']);
   assert.equal(applied.row.rank, 1);
-  assert.equal(applied.row.points, 206);
+  assert.ok(Math.abs(applied.row.points - 2 * difficultyCap(30)) < 1e-9);
   // 元のrowsは書き換えない（正式集計キャッシュを汚さない）
-  assert.equal(rows.find((r) => r.userId === 'u1').points, 103);
+  assert.ok(Math.abs(rows.find((r) => r.userId === 'u1').points - difficultyCap(30)) < 1e-9);
 
   const decoration = buildEventSongDecoration(ranking, applied.row, {
     improved: applied.improved, provisional: true, nowMs: 5000,
@@ -383,7 +405,7 @@ test('投稿直後の候補を仮反映して順位と自己ベスト更新が�
   assert.deepEqual(decoration.improved, ['MASTER']);
   assert.deepEqual(
     decoration.missing, ['NORMAL', 'HARD', 'EXPERT', 'APPEND']);
-  assert.equal(decoration.max_points, 618);
+  assert.equal(decoration.max_points, 246.48);
 });
 
 test('難易度不明でも判定合計が一意なら手入力修正として入る', () => {
@@ -396,7 +418,7 @@ test('難易度不明でも判定合計が一意なら手入力修正として�
   const rows = aggregateRanking(
     [entry('u1', null, counts, 2000)], ranking);
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].best.MASTER.points, 103);
+  assert.ok(Math.abs(rows[0].best.MASTER.points - difficultyCap(31)) < 1e-9);
   // 難易度が入っていて合計が合わない場合は救済しない
   const wrong = aggregateRanking(
     [entry('u1', 'EASY', counts, 2000)], ranking);
@@ -406,4 +428,108 @@ test('難易度不明でも判定合計が一意なら手入力修正として�
   const ambiguous = aggregateRanking(
     [entry('u1', null, counts, 2000)], ranking);
   assert.equal(ambiguous.length, 0);
+});
+
+// ---- 新方式の順序と再計算 ----
+
+function makeRealisticRanking(masterLevel = 30, withAppend = false) {
+  const levels = {
+    EASY: 5, NORMAL: 12, HARD: 18, EXPERT: 26, MASTER: masterLevel,
+  };
+  if (withAppend) levels.APPEND = 32;
+  const difficulties = {};
+  for (const [d, level] of Object.entries(levels)) {
+    difficulties[d] = { level, totalNotes: 1000 };
+  }
+  return {
+    guildId: 'g1', channelId: 'c1', songTitle: 'テスト曲',
+    startMs: 1000, endMs: 100000, difficulties,
+  };
+}
+
+const AP1000 = { perfect: 1000, great: 0, good: 0, bad: 0, miss: 0 };
+const FC1G = { perfect: 999, great: 1, good: 0, bad: 0, miss: 0 };
+const FC100G = { perfect: 900, great: 100, good: 0, bad: 0, miss: 0 };
+const CLEAR = { perfect: 900, great: 0, good: 0, bad: 0, miss: 100 };
+const FIVE = ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'MASTER'];
+
+test('順序は全AP＞全FC＞MASTER APのみ＞全クリア', () => {
+  const ranking = makeRealisticRanking();
+  const entries = [];
+  FIVE.forEach((d, i) => entries.push(entry('all-ap', d, AP1000, 2000 + i)));
+  FIVE.forEach((d, i) => entries.push(entry('all-fc', d, FC1G, 3000 + i)));
+  entries.push(entry('master-ap', 'MASTER', AP1000, 4000));
+  FIVE.forEach((d, i) => entries.push(entry('all-clear', d, CLEAR, 5000 + i)));
+  const rows = aggregateRanking(entries, ranking);
+  assert.deepEqual(rows.map((r) => r.userId),
+    ['all-ap', 'all-fc', 'master-ap', 'all-clear']);
+  // 全APは満点、全FCは満点の95%弱、MASTER APは枠そのもの
+  assert.ok(Math.abs(rows[0].points - maxPoints(ranking)) < 1e-9);
+  assert.ok(rows[1].points > maxPoints(ranking) * 0.94);
+  assert.ok(Math.abs(rows[2].points - difficultyCap(30)) < 1e-9);
+  assert.ok(rows[3].points < maxPoints(ranking) * 0.25);
+});
+
+test('1グレFCはAPと僅差、100グレFCははっきり下', () => {
+  const ranking = makeRealisticRanking();
+  const rows = aggregateRanking([
+    entry('ap', 'MASTER', AP1000, 2000),
+    entry('fc1', 'MASTER', FC1G, 3000),
+    entry('fc100', 'MASTER', FC100G, 4000),
+  ], ranking);
+  const byId = Object.fromEntries(rows.map((r) => [r.userId, r.points]));
+  const cap = difficultyCap(30);
+  assert.ok(byId.ap - byId.fc1 < cap * 0.06);
+  assert.ok(byId.fc1 - byId.fc100 > cap * 0.15);
+});
+
+test('自己ベストは点数判定で低達成率FCが高達成率クリアに勝つ', () => {
+  const ranking = makeRealisticRanking();
+  const highClear = { perfect: 999, great: 0, good: 0, bad: 0, miss: 1 };
+  const lowFc = { perfect: 800, great: 200, good: 0, bad: 0, miss: 0 };
+  const rows = aggregateRanking([
+    entry('u1', 'MASTER', highClear, 2000),
+    entry('u1', 'MASTER', lowFc, 3000),
+    // 逆順でもFCが残る
+    entry('u2', 'MASTER', lowFc, 2000),
+    entry('u2', 'MASTER', highClear, 3000),
+  ], ranking);
+  for (const row of rows) {
+    assert.equal(row.best.MASTER.fc, true);
+    assert.ok(Math.abs(row.points - difficultyCap(30) * 0.75) < 1e-9);
+  }
+});
+
+test('レベルが高い曲ほど満点が高く、APPENDの枠も加わる', () => {
+  const m30 = makeRealisticRanking(30);
+  const m37 = makeRealisticRanking(37);
+  assert.ok(maxPoints(m37) > maxPoints(m30));
+  assert.ok(Math.abs(
+    (maxPoints(m37) - maxPoints(m30))
+    - (difficultyCap(37) - difficultyCap(30))) < 1e-9);
+  const withAppend = makeRealisticRanking(30, true);
+  assert.ok(Math.abs(
+    (maxPoints(withAppend) - maxPoints(m30)) - difficultyCap(32)) < 1e-9);
+  const segments = difficultySegments(null, withAppend);
+  assert.equal(segments.length, 6);
+  assert.ok(segments.every((seg) => seg.status === 'missing' && seg.cap > 0));
+  // セグメント幅の元になる枠は高難易度ほど大きい
+  const caps = segments.map((seg) => seg.cap);
+  assert.deepEqual(caps, [...caps].sort((a, b) => a - b));
+});
+
+test('既存エントリーは保存済みデータから新方式で再計算される', () => {
+  // 旧方式で開催中だった曲のエントリー（判定数だけ保存されている形）
+  const ranking = makeRealisticRanking();
+  const stored = [
+    entry('u1', 'MASTER', AP1000, 2000),
+    entry('u1', 'EXPERT', FC1G, 3000),
+    entry('u2', 'MASTER', CLEAR, 2500),
+  ];
+  const rows = aggregateRanking(stored, ranking);
+  assert.equal(rows[0].userId, 'u1');
+  const expected = difficultyCap(30)
+    + difficultyCap(26) * bandRatio(100.97475, false, true);
+  assert.ok(Math.abs(rows[0].points - expected) < 1e-6);
+  assert.ok(rows[0].points < maxPoints(ranking));
 });
