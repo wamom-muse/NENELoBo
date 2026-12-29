@@ -218,6 +218,64 @@ class TraceAnalyzeTest(unittest.TestCase):
         self.assertEqual(counts["rows"]["selected_correct"], 2)
         self.assertEqual(counts["rows"]["candidate_contains_truth"], 2)
 
+    def test_screen_taxonomy_medley_single_and_versus_priority(self):
+        # medley は投稿形式なので single。ランクマは manifest が
+        # single でも trace 側の判定（screen_type / layout /
+        # versus_check 陽性）で versus になる。
+        records = [
+            {"trace": make_trace("a"), "label": make_label(),
+             "line": 1},
+            {"trace": make_trace("b", screen_type="versus"),
+             "label": make_label(), "line": 2},
+            {"trace": make_trace(
+                "c", performance={"layout": "versus"}),
+             "label": make_label(), "line": 3},
+            {"trace": make_trace("d", performance={
+                "layout": "normal",
+                "versus_check": {"path": "fallback_positive"}}),
+             "label": make_label(), "line": 4},
+            {"trace": make_trace("e", screen_type="multi"),
+             "label": make_label(), "line": 5},
+        ]
+        manifest = [
+            manifest_record("a", "dev", screen_type="medley"),
+            manifest_record("b", "dev", screen_type="single"),
+            manifest_record("c", "dev", screen_type="single"),
+            manifest_record("d", "dev", screen_type="single"),
+            manifest_record("e", "dev", screen_type="unknown"),
+        ]
+        result = self.analyze(records, manifest)
+        screen = result["dimensions"]["screen_type"]
+        self.assertNotIn("medley", screen)
+        self.assertEqual(screen["single"]["records"], 1)
+        self.assertEqual(screen["versus"]["records"], 3)
+        self.assertEqual(screen["multi"]["records"], 1)
+
+    def test_chart_type_breakdown_forward_compatible(self):
+        # trace → label → manifest の順。記録が無ければ unknown。
+        records = [
+            {"trace": make_trace("a", chart_type="custom"),
+             "label": make_label(chart_type="official"), "line": 1},
+            {"trace": make_trace("b"),
+             "label": make_label(chart_type="official"), "line": 2},
+            {"trace": make_trace("c"), "label": make_label(),
+             "line": 3},
+            {"trace": make_trace("d"), "label": make_label(),
+             "line": 4},
+        ]
+        manifest = [
+            manifest_record("a", "dev"),
+            manifest_record("b", "dev"),
+            manifest_record("c", "dev", chart_type="custom"),
+            manifest_record("d", "dev"),
+        ]
+        result = self.analyze(records, manifest)
+        chart = result["dimensions"]["chart_type"]
+        self.assertEqual(chart["custom"]["records"], 2)
+        self.assertEqual(chart["official"]["records"], 1)
+        self.assertEqual(chart["unknown"]["records"], 1)
+        self.assertIn("譜面種別", trace_analyze.render_text(result))
+
     def test_no_result_and_candidate_missing_truth(self):
         trace = make_trace(
             "c",
@@ -253,8 +311,7 @@ class TraceAnalyzeTest(unittest.TestCase):
         counts = result["counts"]["overall"]
         self.assertEqual(counts["rows"]["candidate_missing_truth"], 1)
         self.assertEqual(
-            counts["no_result_screen_type"]
-            ["unknown_no_label_regions"], 1)
+            counts["no_result_screen_type"]["unknown"], 1)
         self.assertEqual(
             counts["no_result_label_detection_failure_reason"]
             ["no_label_regions"], 1)
