@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { buildPomodoroCommands } from './commands.js';
 import {
   DEFAULT_PANEL_PREFS,
+  decodeDashboardCustomId,
   decodePanelCustomId,
+  encodeDashboardCustomId,
+  encodeDashboardModalCustomId,
   encodePanelCustomId,
   encodePanelModalCustomId,
   normalizePanelPrefs,
@@ -154,4 +157,26 @@ test('カスタム開始モーダルのパース: 数値・空欄・非整数', 
   const negative = parseCustomStartInput({ work: '-5' });
   assert.equal(negative.ok, true);
   assert.equal(negative.input.workMinutes, -5);
+});
+
+test('ダッシュボードcustomIdのエンコード/デコード', () => {
+  const prefs = { sound: 'none', statusMode: 'on' };
+  assert.deepEqual(
+    decodeDashboardCustomId(encodeDashboardCustomId('dismiss', 'v9', prefs)),
+    { action: 'dismiss', voiceChannelId: 'v9', prefs },
+  );
+  assert.deepEqual(
+    decodeDashboardCustomId(encodeDashboardModalCustomId('v9', prefs)),
+    { action: 'custom', voiceChannelId: 'v9', prefs },
+  );
+  // パネル・セッションEmbedとは名前空間が違う
+  assert.equal(decodeDashboardCustomId('pomodoro-panel:start:cuckoo:guild'), null);
+  assert.equal(decodeDashboardCustomId('pomodoro:pause:v9'), null);
+  assert.equal(decodeDashboardCustomId('pomodoro-dash:pause:v9:cuckoo:guild'), null);
+  assert.equal(decodeDashboardCustomId(null), null);
+  // 壊れたトグル値は既定へ落とす
+  assert.deepEqual(
+    decodeDashboardCustomId('pomodoro-dash:start:v9:xxx:yyy').prefs,
+    { ...DEFAULT_PANEL_PREFS },
+  );
 });
