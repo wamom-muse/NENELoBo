@@ -1,5 +1,7 @@
 // ポモドーロ機能の本体。
 //
+// - コマンドは単一の /pomodoro で、実行すると ephemeral パネル
+//   （ボタン選択）が出る。開始・一時停止・設定はパネルから操作する。
 // - VC単位の共有タイマー。同じVCでは1つだけ動く。
 // - 表示は Embed 1枚を編集し続け、フェーズ切替時だけテキスト
 //   チャンネルへ新規投稿する（メンションは開始者のみ）。
@@ -15,12 +17,16 @@ import {
   ButtonStyle,
   EmbedBuilder,
   MessageFlags,
+  ModalBuilder,
   PermissionFlagsBits,
+  TextInputBuilder,
+  TextInputStyle,
 } from 'discord.js';
 import { registerGuildCommandProvider } from '../guild-commands.js';
 import { createTtsLink } from '../temp-channels/tts-link.js';
 import { buildPomodoroCommands } from './commands.js';
 import {
+  STATUS_TEXT_MAX_LENGTH,
   createChannelStatusClient,
   missingStatusPermissions,
   resolveGuildSettings,
@@ -28,6 +34,23 @@ import {
   validateConfigInput,
 } from './channel-status.js';
 import {
+  CONFIG_TEXT_FIELDS,
+  CUSTOM_START_FIELDS,
+  DEFAULT_PANEL_PREFS,
+  STATUS_MODE_LABELS,
+  decodePanelCustomId,
+  encodePanelCustomId,
+  encodePanelModalCustomId,
+  normalizePanelPrefs,
+  panelButtonStates,
+  panelStateOf,
+  parseCustomStartInput,
+  prefsToStartInput,
+  toggleSoundPref,
+  toggleStatusPref,
+} from './panel.js';
+import {
+  DEFAULT_OPTIONS,
   PHASE_LABELS,
   START_SOUND_REPEAT,
   buildMentions,
@@ -617,56 +640,47 @@ export function createPomodoroService(client, config, deps = {}) {
     return interaction.reply({ content, flags: [MessageFlags.Ephemeral] });
   }
 
-  async function handleStart(interaction) {
-    const actor = actorOf(interaction);
+  // パネルからの開始（既定開始・カスタム開始共通）。
+  // input は validateStartOptions へ渡す形。結果はパネル表示用の
+  // { ok, session, warnings, message } で返し、応答組み立ては呼び出し側。
+  async function startSession(actor, guildId, textChannelId, input) {
     if (!actor.voiceChannelId) {
-      return replyEphemeral(
-        interaction,
-        'ポモドーロはVCに入ってから開始してね（VC単位の共有タイマーだよ）。',
-      );
+      return {
+        ok: false,
+        message:
+          'ポモドーロはVCに入ってから開始してね（VC単位の共有タイマーだよ）。',
+      };
     }
-    const key = sessionKey(interaction.guildId, actor.voiceChannelId);
+    const key = sessionKey(guildId, actor.voiceChannelId);
     const existing = sessions()[key];
     if (existing) {
-      return replyEphemeral(
-        interaction,
-        `このVCではもうポモドーロが動いてるよ（${PHASE_LABELS[existing.phase]} ` +
+      return {
+        ok: false,
+        session: existing,
+        message:
+          `このVCではもうポモドーロが動いてるよ（${PHASE_LABELS[existing.phase]} ` +
           `${existing.cycle}/${existing.cycles}サイクル目${existing.paused ? '・一時停止中' : ''}）。` +
-          '終わらせたいときは /pomodoro stop。',
-      );
+          '終わらせたいときはパネルの「終了」から。',
+      };
     }
 
-    const { ok, options, errors } = validateStartOptions(
-      {
-        workMinutes: interaction.options.getInteger('work'),
-        breakMinutes: interaction.options.getInteger('break'),
-        longBreakMinutes: interaction.options.getInteger('long_break'),
-        cycles: interaction.options.getInteger('cycles'),
-        sound: interaction.options.getString('sound'),
-        volumePercent: interaction.options.getInteger('volume'),
-        channelStatus: interaction.options.getBoolean?.('status') ?? null,
-      },
+    const { ok, options, errors } = validateStartOptions(input, {
       // デバッグ用短時間と多サイクルは ManageGuild 保持者とオーナーのみ
-      { allowExtendedSettings: canUseExtendedSettings(actor) },
-    );
-    if (!ok) {
-      return replyEphemeral(interaction, errors.join('\n'));
-    }
+      allowExtendedSettings: canUseExtendedSettings(actor),
+    });
+    if (!ok) return { ok: false, message: errors.join('\n') };
 
-    // announce の応答待ちで初期応答期限（3秒）を超えないよう先に ack する
-    await interaction.deferReply();
-    // status 省略時はギルド設定（既定ON）に従う
+    // channelStatus 未指定（null）はギルド設定（既定ON）に従う
     const statusExplicit = options.channelStatus != null;
     const session = createSession({
-      guildId: interaction.guildId,
+      guildId,
       voiceChannelId: actor.voiceChannelId,
-      textChannelId: interaction.channelId,
+      textChannelId,
       startedBy: actor.userId,
       options: {
         ...options,
         channelStatus:
-          options.channelStatus ??
-          guildSettings(interaction.guildId).channelStatus,
+          options.channelStatus ?? guildSettings(guildId).channelStatus,
         channelStatusExplicit: statusExplicit,
       },
       now: nowFn(),
@@ -676,7 +690,7 @@ export function createPomodoroService(client, config, deps = {}) {
     scheduleTimer(session);
 
     const warnings = [];
-    // ステータス表示: 権限を事前判定し、不足なら開始応答で警告する。
+    // ステータス表示: 権限を事前判定し、不足なら開始時に警告する。
     // 実際に設定も試みる（判定不能・上書き差異はAPI結果が正）。
     if (session.channelStatus) {
       const missing = missingPermissionNames(
@@ -700,21 +714,13 @@ export function createPomodoroService(client, config, deps = {}) {
       }
     }
 
-    const soundResult = await playSound(session, START_SOUND_REPEAT);
+    const [soundResult] = await Promise.all([
+      playSound(session, START_SOUND_REPEAT),
+      refreshEmbedMessage(session),
+    ]);
     const warning = soundWarning(soundResult);
     if (warning) warnings.push(warning);
-    await interaction.editReply({
-      content: warnings.length > 0 ? warnings.join('\n') : undefined,
-      ...embedPayload(session),
-    });
-    try {
-      const message = await interaction.fetchReply();
-      session.messageId = message.id;
-      save();
-    } catch {
-      /* messageId が取れなくても次回切替時に投稿し直す */
-    }
-    return undefined;
+    return { ok: true, session, warnings };
   }
 
   // pause / resume / skip / stop / status の共通処理。
@@ -725,7 +731,7 @@ export function createPomodoroService(client, config, deps = {}) {
       return {
         ok: false,
         message: actor.voiceChannelId
-          ? 'このVCではポモドーロは動いてないよ。/pomodoro start で開始できる。'
+          ? 'このVCではポモドーロは動いてないよ。/pomodoro のパネルから開始できる。'
           : 'VCに入ってから操作してね（停止だけは開始者・管理者がVC外からでもできる）。',
       };
     }
@@ -808,20 +814,6 @@ export function createPomodoroService(client, config, deps = {}) {
     }
   }
 
-  async function handleActionCommand(interaction, action) {
-    const actor = actorOf(interaction);
-    // skip の音再生依頼待ち等で初期応答期限（3秒）を超えないよう先に ack
-    await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
-    const result = await performAction(action, interaction.guildId, actor);
-    if (action === 'status' && result.ok) {
-      return interaction.editReply({
-        ...embedPayload(result.session),
-        components: [],
-      });
-    }
-    return interaction.editReply({ content: result.message });
-  }
-
   async function handleButton(interaction, action, voiceChannelId) {
     const actor = actorOf(interaction);
     // 先に ack し、Embed の編集は performAction 側に任せる
@@ -839,53 +831,211 @@ export function createPomodoroService(client, config, deps = {}) {
     });
   }
 
-  // /pomodoro config: 引数なしで表示（誰でも可）、変更は ManageGuild のみ。
-  async function handleConfig(interaction) {
-    const actor = actorOf(interaction);
-    const guildId = String(interaction.guildId);
-    const input = {
-      channelStatus: interaction.options.getBoolean?.('channel_status') ?? null,
-      workText: interaction.options.getString('work_text'),
-      breakText: interaction.options.getString('break_text'),
-      longBreakText: interaction.options.getString('long_break_text'),
-      pausedText: interaction.options.getString('paused_text'),
-    };
-    const { ok, errors, changes, hasChanges } = validateConfigInput(input);
-    if (!ok) return replyEphemeral(interaction, errors.join('\n'));
+  // ---- パネル（/pomodoro 単一コマンド） ----
 
-    if (!hasChanges) {
-      const settings = guildSettings(guildId);
-      const missing = missingPermissionNames(guildId, actor.voiceChannelId);
-      const permissionLine =
-        missing == null
-          ? 'Botの権限: 確認できなかった（VCの個別権限上書きで変わる場合もあるよ）'
-          : missing.length === 0
-            ? 'Botの権限: ステータス表示に必要な権限はそろってるよ'
-            : `Botの権限: 「${missing.join('」「')}」が不足してるよ（このままだと表示できない）`;
-      const lines = [
-        '🍅 ポモドーロのステータス表示設定',
-        `・表示: ${settings.channelStatus ? '有効' : '無効'}`,
-        `・集中中: ${settings.texts.work}`,
-        `・休憩中: ${settings.texts.break}`,
-        `・長休憩中: ${settings.texts.long_break}`,
-        `・一時停止中: ${settings.texts.paused}`,
-        `・${permissionLine}`,
-        '文面では {cycle} {cycles} {minutes} が使えるよ。' +
-          '変更はサーバー管理権限（ManageGuild）を持つ人だけ、' +
-          '文面を空欄（スペースのみ）か default にすると既定に戻るよ。',
-      ];
-      return replyEphemeral(interaction, lines.join('\n'));
+  // パネルが対象にするセッションは実行者のVCのもの。
+  // VC外なら対象なし（開始系は無効、設定の閲覧だけできる）。
+  function panelSession(guildId, actor) {
+    if (!actor.voiceChannelId) return null;
+    return sessions()[sessionKey(guildId, actor.voiceChannelId)] ?? null;
+  }
+
+  function panelButton(action, label, style, prefs, disabled) {
+    return new ButtonBuilder()
+      .setCustomId(encodePanelCustomId(action, prefs))
+      .setLabel(label)
+      .setStyle(style)
+      .setDisabled(Boolean(disabled));
+  }
+
+  function buildMainPanelPayload({ guildId, actor, prefs, notice = null }) {
+    const normalized = normalizePanelPrefs(prefs);
+    const session = panelSession(guildId, actor);
+    const state = panelStateOf(session, actor.voiceChannelId);
+    const enabled = panelButtonStates(state);
+
+    let description;
+    if (state === 'no-voice') {
+      description =
+        'VCに入ってから開始してね（VC単位の共有タイマーだよ）。' +
+        '設定の閲覧はこのままできるよ。';
+    } else if (!session) {
+      description =
+        `<#${actor.voiceChannelId}> ではポモドーロは動いてないよ。` +
+        '既定は集中25分 / 休憩5分 / 長休憩15分 × 4サイクル。';
+    } else if (session.paused) {
+      description =
+        `<#${session.voiceChannelId}> で${PHASE_LABELS[session.phase]} ` +
+        `${session.cycle}/${session.cycles}サイクル目、一時停止中` +
+        `（残り ${formatRemainingMs(session.remainingMs ?? 0)}）。`;
+    } else {
+      const endsSec = Math.floor(session.endsAt / 1000);
+      description =
+        `<#${session.voiceChannelId}> で${PHASE_LABELS[session.phase]}中 ` +
+        `${session.cycle}/${session.cycles}サイクル目、残り <t:${endsSec}:R>。`;
     }
 
-    if (!actor.canManageGuild) {
-      return replyEphemeral(
-        interaction,
-        '設定を変更できるのはサーバー管理権限（ManageGuild）を持つ人だけだよ。' +
-          '表示だけなら引数なしで見られるよ。',
+    const guildStatus = guildSettings(guildId).channelStatus;
+    const statusLine =
+      normalized.statusMode === 'guild'
+        ? `${STATUS_MODE_LABELS.guild}（今は${guildStatus ? '表示する' : '表示しない'}）`
+        : STATUS_MODE_LABELS[normalized.statusMode];
+    const embed = new EmbedBuilder()
+      .setTitle('🍅 ポモドーロ')
+      .setColor(session ? PHASE_COLORS[session.paused ? 'paused' : session.phase] : PHASE_COLORS.done)
+      .setDescription(description)
+      .addFields(
+        {
+          name: '開始時の音',
+          value: normalized.sound === 'none' ? 'なし（テキスト通知だけ）' : '鳩時計',
+          inline: true,
+        },
+        { name: '開始時のステータス表示', value: statusLine, inline: true },
+      )
+      .setFooter({
+        text: '操作は同じVCのメンバーだけ（終了は開始者・管理者も可）',
+      });
+
+    const rows = [
+      new ActionRowBuilder().addComponents(
+        panelButton('start', '開始（既定）', ButtonStyle.Primary, normalized, !enabled.start),
+        panelButton('custom', 'カスタム開始', ButtonStyle.Secondary, normalized, !enabled.custom),
+        panelButton('refresh', '状態を更新', ButtonStyle.Secondary, normalized, !enabled.refresh),
+      ),
+      new ActionRowBuilder().addComponents(
+        panelButton('pause', '一時停止', ButtonStyle.Secondary, normalized, !enabled.pause),
+        panelButton('resume', '再開', ButtonStyle.Primary, normalized, !enabled.resume),
+        panelButton('skip', 'スキップ', ButtonStyle.Secondary, normalized, !enabled.skip),
+        panelButton('stop', '終了', ButtonStyle.Danger, normalized, !enabled.stop),
+      ),
+      new ActionRowBuilder().addComponents(
+        panelButton(
+          'toggle-sound',
+          `音: ${normalized.sound === 'none' ? 'なし' : '鳩時計'}`,
+          ButtonStyle.Secondary,
+          normalized,
+          !enabled['toggle-sound'],
+        ),
+        panelButton(
+          'toggle-status',
+          `表示: ${STATUS_MODE_LABELS[normalized.statusMode]}`,
+          ButtonStyle.Secondary,
+          normalized,
+          !enabled['toggle-status'],
+        ),
+        panelButton('config', '設定', ButtonStyle.Secondary, normalized, !enabled.config),
+      ),
+    ];
+    return {
+      content: notice ?? '',
+      embeds: [embed],
+      components: rows,
+      allowedMentions: { parse: [] },
+    };
+  }
+
+  function buildConfigPanelPayload({ guildId, actor, prefs, notice = null }) {
+    const normalized = normalizePanelPrefs(prefs);
+    const settings = guildSettings(guildId);
+    const missing = missingPermissionNames(guildId, actor.voiceChannelId);
+    const permissionLine =
+      missing == null
+        ? '確認できなかった（VCの個別権限上書きで変わる場合もあるよ）'
+        : missing.length === 0
+          ? 'ステータス表示に必要な権限はそろってるよ'
+          : `「${missing.join('」「')}」が不足してるよ（このままだと表示できない）`;
+    const canEdit = actor.canManageGuild;
+    const embed = new EmbedBuilder()
+      .setTitle('🍅 ポモドーロ設定（ステータス表示）')
+      .setColor(PHASE_COLORS.done)
+      .setDescription(
+        canEdit
+          ? 'ギルド全体の設定だよ。変更は進行中のセッションにもすぐ反映されるよ。'
+          : '閲覧のみだよ。変更できるのはサーバー管理権限（ManageGuild）を持つ人だけ。',
+      )
+      .addFields(
+        { name: '表示', value: settings.channelStatus ? '有効' : '無効', inline: true },
+        { name: 'Botの権限', value: permissionLine, inline: true },
+        { name: '集中中', value: settings.texts.work },
+        { name: '休憩中', value: settings.texts.break },
+        { name: '長休憩中', value: settings.texts.long_break },
+        { name: '一時停止中', value: settings.texts.paused },
+      )
+      .setFooter({
+        text: '文面では {cycle} {cycles} {minutes} が使えるよ。空欄/defaultで既定に戻るよ',
+      });
+    const rows = [
+      new ActionRowBuilder().addComponents(
+        panelButton(
+          'config-toggle',
+          `表示: ${settings.channelStatus ? '有効' : '無効'}`,
+          ButtonStyle.Secondary,
+          normalized,
+          !canEdit,
+        ),
+        panelButton('config-edit', '文面を編集', ButtonStyle.Primary, normalized, !canEdit),
+        panelButton('config-reset', '既定に戻す', ButtonStyle.Danger, normalized, !canEdit),
+        panelButton('back', '戻る', ButtonStyle.Secondary, normalized, false),
+      ),
+    ];
+    return {
+      content: notice ?? '',
+      embeds: [embed],
+      components: rows,
+      allowedMentions: { parse: [] },
+    };
+  }
+
+  function buildPanelPayload({ guildId, actor, prefs, view = 'main', notice = null }) {
+    return view === 'config'
+      ? buildConfigPanelPayload({ guildId, actor, prefs, notice })
+      : buildMainPanelPayload({ guildId, actor, prefs, notice });
+  }
+
+  function buildCustomStartModal(prefs) {
+    const modal = new ModalBuilder()
+      .setCustomId(encodePanelModalCustomId('custom', prefs))
+      .setTitle('ポモドーロをカスタム開始');
+    for (const { id, key, label } of CUSTOM_START_FIELDS) {
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId(id)
+            .setLabel(label)
+            .setStyle(TextInputStyle.Short)
+            .setRequired(false)
+            .setMaxLength(4)
+            .setValue(String(DEFAULT_OPTIONS[key])),
+        ),
       );
     }
+    return modal;
+  }
 
-    await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+  function buildConfigModal(guildId, prefs) {
+    const settings = guildSettings(guildId);
+    const modal = new ModalBuilder()
+      .setCustomId(encodePanelModalCustomId('config', prefs))
+      .setTitle('ステータス表示の文面を編集');
+    for (const { id, label, settingsKey } of CONFIG_TEXT_FIELDS) {
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId(id)
+            .setLabel(`${label}（空欄/defaultで既定）`)
+            .setStyle(TextInputStyle.Short)
+            .setRequired(false)
+            .setMaxLength(STATUS_TEXT_MAX_LENGTH)
+            .setValue(settings.texts[settingsKey]),
+        ),
+      );
+    }
+    return modal;
+  }
+
+  // 設定変更の保存と進行中セッションへの即時反映（パネル設定共通）。
+  // start で明示指定したセッションの ON/OFF は変えず、文面だけ追随する。
+  async function applyConfigChanges(guildId, changes) {
     if (!store.state.settings || typeof store.state.settings !== 'object') {
       store.state.settings = {};
     }
@@ -894,18 +1044,16 @@ export function createPomodoroService(client, config, deps = {}) {
       raw.channelStatus = changes.channelStatus;
     }
     raw.texts = { ...(raw.texts ?? {}) };
-    for (const [key, value] of Object.entries(changes.texts)) {
+    for (const [key, value] of Object.entries(changes.texts ?? {})) {
       if (value == null) delete raw.texts[key]; // 既定に戻す
       else raw.texts[key] = value;
     }
     store.state.settings[guildId] = raw;
     save();
 
-    // 進行中セッションへ即時反映。start で明示指定したセッションの
-    // ON/OFFは変えず、文面だけ追随する。
     const settings = guildSettings(guildId);
     const running = Object.values(sessions()).filter(
-      (session) => String(session.guildId) === guildId,
+      (session) => String(session.guildId) === String(guildId),
     );
     for (const session of running) {
       if (!session.channelStatusExplicit) {
@@ -918,18 +1066,178 @@ export function createPomodoroService(client, config, deps = {}) {
       }
     }
     save();
+    return { settings, runningCount: running.length };
+  }
 
-    const summary = [
-      `ステータス表示を${settings.channelStatus ? '有効' : '無効'}にしたよ。`,
-      `・集中中: ${settings.texts.work}`,
-      `・休憩中: ${settings.texts.break}`,
-      `・長休憩中: ${settings.texts.long_break}`,
-      `・一時停止中: ${settings.texts.paused}`,
-    ];
-    if (running.length > 0) {
-      summary.push(`進行中の${running.length}件にも反映したよ。`);
+  const CONFIG_PERMISSION_MESSAGE =
+    '設定を変更できるのはサーバー管理権限（ManageGuild）を持つ人だけだよ。';
+
+  async function handlePanelCommand(interaction) {
+    const actor = actorOf(interaction);
+    return interaction.reply({
+      ...buildPanelPayload({
+        guildId: interaction.guildId,
+        actor,
+        prefs: DEFAULT_PANEL_PREFS,
+      }),
+      flags: [MessageFlags.Ephemeral],
+    });
+  }
+
+  async function handlePanelButton(interaction, action, prefs) {
+    const actor = actorOf(interaction);
+    const guildId = interaction.guildId;
+    const main = (notice = null, nextPrefs = prefs) =>
+      buildPanelPayload({ guildId, actor, prefs: nextPrefs, notice });
+    const config = (notice = null) =>
+      buildPanelPayload({ guildId, actor, prefs, view: 'config', notice });
+
+    switch (action) {
+      case 'toggle-sound':
+        return interaction.update(main(null, toggleSoundPref(prefs)));
+      case 'toggle-status':
+        return interaction.update(main(null, toggleStatusPref(prefs)));
+      case 'refresh':
+      case 'back':
+        return interaction.update(main());
+      case 'config':
+        return interaction.update(config());
+      case 'custom':
+        // モーダル表示は defer 前でないとできない
+        return interaction.showModal(buildCustomStartModal(prefs));
+      case 'config-edit': {
+        if (!actor.canManageGuild) {
+          return replyEphemeral(interaction, CONFIG_PERMISSION_MESSAGE);
+        }
+        return interaction.showModal(buildConfigModal(guildId, prefs));
+      }
+      case 'config-toggle':
+      case 'config-reset': {
+        if (!actor.canManageGuild) {
+          return replyEphemeral(interaction, CONFIG_PERMISSION_MESSAGE);
+        }
+        await interaction.deferUpdate();
+        const changes =
+          action === 'config-toggle'
+            ? { channelStatus: !guildSettings(guildId).channelStatus, texts: {} }
+            : {
+                channelStatus: true,
+                texts: { work: null, break: null, long_break: null, paused: null },
+              };
+        const { settings, runningCount } = await applyConfigChanges(
+          guildId,
+          changes,
+        );
+        const notice =
+          action === 'config-toggle'
+            ? `ステータス表示を${settings.channelStatus ? '有効' : '無効'}にしたよ。`
+            : '設定を既定に戻したよ。';
+        return interaction.editReply(
+          config(
+            runningCount > 0
+              ? `${notice}進行中の${runningCount}件にも反映したよ。`
+              : notice,
+          ),
+        );
+      }
+      case 'start': {
+        // 鳩時計の応答待ちで初期応答期限（3秒）を超えないよう先に ack
+        await interaction.deferUpdate();
+        const result = await startSession(
+          actor,
+          guildId,
+          interaction.channelId,
+          prefsToStartInput(prefs),
+        );
+        const notice = result.ok
+          ? ['開始したよ。', ...(result.warnings ?? [])].join('\n')
+          : result.message;
+        return interaction.editReply(main(notice));
+      }
+      case 'pause':
+      case 'resume':
+      case 'skip':
+      case 'stop': {
+        await interaction.deferUpdate();
+        const result = await performAction(action, guildId, actor);
+        return interaction.editReply(main(result.message));
+      }
+      default:
+        return undefined;
     }
-    return interaction.editReply({ content: summary.join('\n') });
+  }
+
+  async function handlePanelModal(interaction, kind, prefs) {
+    const actor = actorOf(interaction);
+    const guildId = interaction.guildId;
+    const fieldValue = (id) => {
+      try {
+        return interaction.fields?.getTextInputValue?.(id) ?? null;
+      } catch {
+        return null;
+      }
+    };
+    // モーダルがパネル（コンポーネント）から開かれていればパネルを
+    // その場で更新し、そうでなければ ephemeral 応答としてパネルを出す。
+    const ackPanel = async () => {
+      if (interaction.isFromMessage?.()) {
+        await interaction.deferUpdate();
+      } else {
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+      }
+    };
+
+    if (kind === 'custom') {
+      const values = Object.fromEntries(
+        CUSTOM_START_FIELDS.map(({ id }) => [id, fieldValue(id)]),
+      );
+      const parsed = parseCustomStartInput(values);
+      if (!parsed.ok) {
+        return replyEphemeral(interaction, parsed.errors.join('\n'));
+      }
+      await ackPanel();
+      const result = await startSession(actor, guildId, interaction.channelId, {
+        ...parsed.input,
+        ...prefsToStartInput(prefs),
+      });
+      const notice = result.ok
+        ? ['開始したよ。', ...(result.warnings ?? [])].join('\n')
+        : result.message;
+      return interaction.editReply(
+        buildPanelPayload({ guildId, actor, prefs, notice }),
+      );
+    }
+
+    if (kind === 'config') {
+      if (!actor.canManageGuild) {
+        return replyEphemeral(interaction, CONFIG_PERMISSION_MESSAGE);
+      }
+      const current = guildSettings(guildId);
+      const input = {};
+      for (const { id, key, settingsKey } of CONFIG_TEXT_FIELDS) {
+        const value = fieldValue(id);
+        // 現在値と同じ欄は変更なしとして扱う（既定文面を明示保存しない）
+        if (value != null && value.trim() === current.texts[settingsKey]) {
+          continue;
+        }
+        input[key] = value;
+      }
+      const { ok, errors, changes, hasChanges } = validateConfigInput(input);
+      if (!ok) return replyEphemeral(interaction, errors.join('\n'));
+      await ackPanel();
+      let notice = '変更はなかったよ。';
+      if (hasChanges) {
+        const { runningCount } = await applyConfigChanges(guildId, changes);
+        notice =
+          runningCount > 0
+            ? `設定を保存したよ。進行中の${runningCount}件にも反映したよ。`
+            : '設定を保存したよ。';
+      }
+      return interaction.editReply(
+        buildPanelPayload({ guildId, actor, prefs, view: 'config', notice }),
+      );
+    }
+    return undefined;
   }
 
   async function handleInteraction(interaction) {
@@ -937,21 +1245,24 @@ export function createPomodoroService(client, config, deps = {}) {
       return undefined;
     }
     if (interaction.isButton?.()) {
+      // パネル用ボタン（pomodoro-panel:...）とセッションEmbedの
+      // ボタン（pomodoro:<action>:<vcId>）は名前空間で分ける。
+      const panel = decodePanelCustomId(interaction.customId);
+      if (panel) return handlePanelButton(interaction, panel.action, panel.prefs);
       const [kind, action, voiceChannelId] = String(interaction.customId).split(':');
       if (kind !== 'pomodoro' || !BUTTON_ACTIONS.includes(action)) {
         return undefined;
       }
       return handleButton(interaction, action, voiceChannelId);
     }
+    if (interaction.isModalSubmit?.()) {
+      const panel = decodePanelCustomId(interaction.customId);
+      if (!panel) return undefined;
+      return handlePanelModal(interaction, panel.action, panel.prefs);
+    }
     if (!interaction.isChatInputCommand?.()) return undefined;
     if (interaction.commandName !== 'pomodoro') return undefined;
-    const subcommand = interaction.options.getSubcommand();
-    if (subcommand === 'start') return handleStart(interaction);
-    if (subcommand === 'config') return handleConfig(interaction);
-    if ([...BUTTON_ACTIONS, 'status'].includes(subcommand)) {
-      return handleActionCommand(interaction, subcommand);
-    }
-    return undefined;
+    return handlePanelCommand(interaction);
   }
 
   // ---- 起動・復元 ----
@@ -1056,6 +1367,7 @@ export function createPomodoroService(client, config, deps = {}) {
     // テスト・確認用
     handleInteraction,
     performAction,
+    buildPanelPayload,
     restoreSessions,
     onPhaseEnd,
     get state() {
