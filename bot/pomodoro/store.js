@@ -11,6 +11,10 @@ export function emptyState() {
     version: 1,
     // `${guildId}:${voiceChannelId}` -> セッション（logic.js の形）
     sessions: {},
+    // guildId -> ギルド設定の上書き分
+    // { channelStatus?: boolean, texts?: { work?: string, ... } }
+    // 既定値は channel-status.js の resolveGuildSettings が埋める。
+    settings: {},
   };
 }
 
@@ -32,6 +36,10 @@ export class PomodoroStore {
       this.state = { ...emptyState(), ...parsed };
       if (!this.state.sessions || typeof this.state.sessions !== 'object') {
         this.state.sessions = {};
+      }
+      // settings は後付け項目。無い旧stateでも空から始める（後方互換）。
+      if (!this.state.settings || typeof this.state.settings !== 'object') {
+        this.state.settings = {};
       }
     } catch (err) {
       // 壊れた状態ファイルで本体を落とさない。退避して空から始める。

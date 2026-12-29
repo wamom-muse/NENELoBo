@@ -3,6 +3,7 @@
 // 入力範囲はここ（min/max）と logic.js の検証で二重に守る。
 import { SlashCommandBuilder } from 'discord.js';
 import { OPTION_LIMITS } from './logic.js';
+import { STATUS_TEXT_MAX_LENGTH } from './channel-status.js';
 
 function integerOption(sub, name, description, limitKey) {
   const { min, max } = OPTION_LIMITS[limitKey];
@@ -34,6 +35,11 @@ export function buildPomodoroCommands() {
           ),
       );
       integerOption(sub, 'volume', '音量%（既定: 15、5〜30）', 'volumePercent');
+      sub.addBooleanOption((opt) =>
+        opt
+          .setName('status')
+          .setDescription('VCのチャンネルステータスに集中中/休憩中を表示するか（省略時はギルド設定）'),
+      );
       return sub;
     })
     .addSubcommand((sub) =>
@@ -50,7 +56,29 @@ export function buildPomodoroCommands() {
     )
     .addSubcommand((sub) =>
       sub.setName('status').setDescription('今いるVCのポモドーロの状態を見ます'),
-    );
+    )
+    .addSubcommand((sub) => {
+      sub
+        .setName('config')
+        .setDescription('ステータス表示のギルド設定（引数なしで表示、変更はサーバー管理権限のみ）');
+      sub.addBooleanOption((opt) =>
+        opt
+          .setName('channel_status')
+          .setDescription('VCチャンネルステータス表示の有効/無効（既定: 有効）'),
+      );
+      const textOption = (name, description) =>
+        sub.addStringOption((opt) =>
+          opt
+            .setName(name)
+            .setDescription(description)
+            .setMaxLength(STATUS_TEXT_MAX_LENGTH),
+        );
+      textOption('work_text', '集中中の文面（{cycle} {cycles} {minutes}可、空欄/defaultで既定に戻す）');
+      textOption('break_text', '休憩中の文面（{cycle} {cycles} {minutes}可、空欄/defaultで既定に戻す）');
+      textOption('long_break_text', '長休憩中の文面（{cycle} {cycles} {minutes}可、空欄/defaultで既定に戻す）');
+      textOption('paused_text', '一時停止中の文面（{cycle} {cycles} {minutes}可、空欄/defaultで既定に戻す）');
+      return sub;
+    });
 
   return [pomodoro.toJSON()];
 }

@@ -54,3 +54,40 @@ test('store: sessionsが壊れた形でも空に直す', () => {
   store.load();
   assert.deepEqual(store.state.sessions, {});
 });
+
+test('store: settings保存・旧state（settings無し）後方互換・壊れたsettings', () => {
+  const dir = tempDir();
+  const store = new PomodoroStore(dir);
+  store.load();
+  store.state.settings.g1 = {
+    channelStatus: false,
+    texts: { work: '集中！' },
+  };
+  store.save();
+  const reloaded = new PomodoroStore(dir);
+  reloaded.load();
+  assert.deepEqual(reloaded.state.settings.g1, {
+    channelStatus: false,
+    texts: { work: '集中！' },
+  });
+
+  // settings の無い旧state
+  const oldDir = tempDir();
+  fs.writeFileSync(
+    path.join(oldDir, 'state.json'),
+    JSON.stringify({ version: 1, sessions: {} }),
+  );
+  const old = new PomodoroStore(oldDir);
+  old.load();
+  assert.deepEqual(old.state.settings, {});
+
+  // settings が壊れた形
+  const brokenDir = tempDir();
+  fs.writeFileSync(
+    path.join(brokenDir, 'state.json'),
+    JSON.stringify({ version: 1, sessions: {}, settings: 'nope' }),
+  );
+  const broken = new PomodoroStore(brokenDir);
+  broken.load();
+  assert.deepEqual(broken.state.settings, {});
+});
