@@ -79,7 +79,7 @@ export function resolveGuildSettings(raw) {
 }
 
 /**
- * /pomodoro config の入力を検証する。
+ * パネル設定の入力を検証する。
  * input: { channelStatus, workText, breakText, longBreakText, pausedText }
  * 未指定（null/undefined）は変更なし。文面の空文字・空白のみ・"default"
  * は「既定に戻す」として texts[key] = null にする。
@@ -91,17 +91,17 @@ export function validateConfigInput(input = {}) {
 
   if (input.channelStatus != null) {
     if (typeof input.channelStatus !== 'boolean') {
-      errors.push('channel_status は true / false で指定してね');
+      errors.push('ステータス表示は true / false で指定してね');
     } else {
       changes.channelStatus = input.channelStatus;
     }
   }
 
   const fields = [
-    ['workText', 'work', 'work_text（集中中の文面）'],
-    ['breakText', 'break', 'break_text（休憩中の文面）'],
-    ['longBreakText', 'long_break', 'long_break_text（長休憩中の文面）'],
-    ['pausedText', 'paused', 'paused_text（一時停止中の文面）'],
+    ['workText', 'work', '集中中の文面'],
+    ['breakText', 'break', '休憩中の文面'],
+    ['longBreakText', 'long_break', '長休憩中の文面'],
+    ['pausedText', 'paused', '一時停止中の文面'],
   ];
   for (const [inputKey, textKey, label] of fields) {
     const value = input[inputKey];
