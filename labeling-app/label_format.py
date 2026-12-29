@@ -41,6 +41,68 @@ def normalize_difficulty(value):
     return s if s in DIFFICULTIES else None
 
 
+# 画面種別はソロ／マルチ／ランクマの3区分＋不明。
+# medley は複数画像を1投稿にまとめる投稿形式であり画面種別ではない
+# （各画像はソロ画面）。投稿形式そのものは discord.format 等に残す。
+SCREEN_TYPES = ("single", "multi", "versus", "unknown")
+CHART_TYPES = ("official", "custom", "unknown")
+
+
+def normalize_screen_type(value):
+    """画面種別を single/multi/versus/unknown へ寄せる。
+
+    旧 manifest・旧 run JSON の medley や single_blur_fallback のような
+    派生値、投稿形式（medley-card / team-card 等）も受け付ける。
+    """
+    if value is None:
+        return "unknown"
+    text = str(value).strip().lower()
+    if text.startswith(("single", "medley")):
+        return "single"
+    if text.startswith(("multi", "team")):
+        return "multi"
+    if text.startswith("versus"):
+        return "versus"
+    return "unknown"
+
+
+def normalize_chart_type(value):
+    """譜面種別を official/custom/unknown へ寄せる。無ければ unknown。"""
+    if value is None:
+        return "unknown"
+    text = str(value).strip().lower()
+    if text.startswith("official"):
+        return "official"
+    if text.startswith("custom"):
+        return "custom"
+    return "unknown"
+
+
+def has_versus_signal(container):
+    """dict 内にランクマ（versus）判定の記録があるか。
+
+    trace 本体・保存予測・ラベルのどれを渡してもよい形で、
+    screen_type / performance.layout / versus_check 陽性を見る。
+    versus_check は performance 直下と trace 経由の両方を受ける。
+    """
+    if not isinstance(container, dict):
+        return False
+    if normalize_screen_type(container.get("screen_type")) == "versus":
+        return True
+    performance = container.get("performance")
+    if isinstance(performance, dict):
+        if str(performance.get("layout") or "").strip().lower() == "versus":
+            return True
+        versus_check = performance.get("versus_check")
+        if isinstance(versus_check, dict) and versus_check.get("path") in (
+                "scaled_positive", "fallback_positive"):
+            return True
+    trace = container.get("trace")
+    if isinstance(trace, dict) and trace is not container:
+        return has_versus_signal(trace)
+    return False
+
+
 def counts_total(row):
     """判定カウントの合計。5 項目すべて整数として読めなければ None。"""
     if not isinstance(row, dict):
