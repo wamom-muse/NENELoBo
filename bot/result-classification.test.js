@@ -84,3 +84,10 @@ test('除いた画像の注記', () => {
   assert.equal(skippedImagesNote(0), '');
   assert.match(skippedImagesNote(2), /2枚を除いて/);
 });
+
+test('除いた画像の位置が返る（手入力でメドレーへ組み込むため）', () => {
+  const c = classifyOCRResults([solo('A'), failed(), solo('B'), errorPlayer(), solo('C')]);
+  assert.equal(c.kind, 'medley');
+  assert.deepEqual(c.validImageIndexes, [0, 2, 4]);
+  assert.deepEqual(c.skippedImageIndexes, [1, 3]);
+});
