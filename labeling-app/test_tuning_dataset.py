@@ -759,5 +759,53 @@ class TuningDatasetTest(unittest.TestCase):
         self.assertIn("A/B/C（人間確認済み全体）", markdown)
 
 
+class ScreenTaxonomyTest(unittest.TestCase):
+    def test_medley_is_posting_format_not_screen_type(self):
+        metadata = [{"discord": {"format": "medley-card"}}]
+        self.assertEqual(
+            tuning_dataset._screen_type(metadata, label(), prediction()),
+            "single")
+        # 投稿形式そのものは posting_format として残る。
+        self.assertEqual(
+            tuning_dataset._posting_format(metadata), "medley-card")
+        team = [{"discord": {"format": "team-embed"}}]
+        self.assertEqual(
+            tuning_dataset._screen_type(team, label(), prediction()),
+            "multi")
+
+    def test_versus_signal_beats_single_posting_format(self):
+        metadata = [{
+            "discord": {"format": "single-card"},
+            "trace": {"performance": {"layout": "versus"}},
+        }]
+        self.assertEqual(
+            tuning_dataset._screen_type(metadata, label(), prediction()),
+            "versus")
+
+    def test_taxonomy_change_does_not_move_existing_splits(self):
+        def records(screen_type, posting_format):
+            return [{
+                "group_id": "group:taxonomy",
+                "era_bucket": "2024",
+                "aspect_bucket": "wide_16_9",
+                "screen_type": screen_type,
+                "posting_format": posting_format,
+                "source_kind": "live",
+                "dataset_version": tuning_dataset.DATASET_VERSION,
+                "split": None,
+            }]
+
+        legacy_medley = tuning_dataset.assign_splits(
+            records("medley", None))[0]["split"]
+        new_medley = tuning_dataset.assign_splits(
+            records("single", "medley-card"))[0]["split"]
+        self.assertEqual(legacy_medley, new_medley)
+        legacy_single = tuning_dataset.assign_splits(
+            records("single", "single-card"))[0]["split"]
+        new_versus = tuning_dataset.assign_splits(
+            records("versus", "single-card"))[0]["split"]
+        self.assertEqual(legacy_single, new_versus)
+
+
 if __name__ == "__main__":
     unittest.main()
