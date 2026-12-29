@@ -393,7 +393,7 @@ class ReplaySamplingTest(unittest.TestCase):
         overrides = {
             0: {"aspect": "portrait"},
             1: {"screen_type": "multi"},
-            2: {"screen_type": "medley"},
+            2: {"screen_type": "versus"},
             3: {"primary_failure": "title_null",
                 "failure_tags": ["title_null"]},
             4: {"label_quality": "B"},
@@ -413,6 +413,39 @@ class ReplaySamplingTest(unittest.TestCase):
         complement = {p["image"] for p in candidates} - {
             p["image"] for p in base}
         self.assertTrue(complement.issubset(names))
+
+    def test_screen_taxonomy_medley_single_versus_exception(self):
+        medley_pair = {
+            "label": make_label(),
+            "prediction": success_prediction(
+                discord={"format": "medley-card"}),
+        }
+        self.assertEqual(
+            replay_sampling._screen_type(medley_pair), "single")
+        versus_pair = {
+            "label": make_label(),
+            "prediction": success_prediction(
+                discord={"format": "single-card"},
+                trace={"screen_type": "versus"}),
+        }
+        self.assertEqual(
+            replay_sampling._screen_type(versus_pair), "versus")
+
+        candidates = self._synthetic_candidates(4, {
+            0: {"screen_type": "medley"},
+            1: {"screen_type": "versus"},
+            2: {"screen_type": "multi"},
+            3: {"aspect": "portrait"},
+        })
+        tiers = [
+            replay_sampling._hard_priority_key(1, pair)[0]
+            for pair in candidates]
+        # medley は例外扱いせず、portrait/multi/versus は例外優先。
+        self.assertEqual(tiers, [3, 0, 0, 0])
+        breakdown = replay_sampling.breakdown(candidates)
+        self.assertEqual(
+            breakdown["screen_type"],
+            {"multi": 1, "single": 2, "versus": 1})
 
     def test_complement_hard_large_complement_and_small_pool(self):
         candidates = self._synthetic_candidates(100)
