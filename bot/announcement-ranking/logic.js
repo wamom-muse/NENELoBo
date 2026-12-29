@@ -179,6 +179,31 @@ export function effectiveRecord(entry, ranking) {
   return matched[0] ?? null;
 }
 
+/**
+ * 判定数と難易度を確定する。難易度が不明（手入力で曲名だけ直した等）
+ * でも、判定合計が総ノーツ数と一意に一致すればその難易度として扱う。
+ * 難易度が入っている場合は合計不一致を救済しない（誤入力を弾く）。
+ */
+function resolveCountsAndDifficulty(player, ranking, rawDifficulty) {
+  const counts = {};
+  for (const key of COUNT_KEYS) {
+    const value = player?.[key];
+    if (!Number.isInteger(value) || value < 0) return null;
+    counts[key] = value;
+  }
+  const total = COUNT_KEYS.reduce((sum, k) => sum + counts[k], 0);
+  const difficulty = String(rawDifficulty ?? '').toUpperCase();
+  if (DIFFICULTIES.includes(difficulty)) {
+    const diffInfo = ranking.difficulties?.[difficulty];
+    if (!diffInfo || diffInfo.totalNotes !== total) return null;
+    return { counts, difficulty, totalNotes: diffInfo.totalNotes };
+  }
+  const matched = DIFFICULTIES.filter(
+    (d) => ranking.difficulties?.[d]?.totalNotes === total);
+  if (matched.length !== 1) return null;
+  return { counts, difficulty: matched[0], totalNotes: total };
+}
+
 function isExcluded(entry, record, exclusions) {
   if (!exclusions) return false;
   const keys = exclusions.keys ?? [];
@@ -207,20 +232,12 @@ export function rankingCandidate(entry, ranking, exclusions = null) {
   if (isExcluded(entry, record, exclusions)) return null;
 
   const player = entry.players[0];
-  const difficulty = String(player?.difficulty ?? '').toUpperCase();
-  const diffInfo = ranking.difficulties?.[difficulty];
-  if (!diffInfo || !Number.isInteger(diffInfo.totalNotes)) return null;
+  const resolved = resolveCountsAndDifficulty(
+    player, ranking, player?.difficulty);
+  if (!resolved) return null;
+  const { counts, difficulty } = resolved;
 
-  const counts = {};
-  for (const key of COUNT_KEYS) {
-    const value = player?.[key];
-    if (!Number.isInteger(value) || value < 0) return null;
-    counts[key] = value;
-  }
-  const total = COUNT_KEYS.reduce((sum, k) => sum + counts[k], 0);
-  if (total !== diffInfo.totalNotes) return null;
-
-  const scored = difficultyPoints(counts, diffInfo.totalNotes);
+  const scored = difficultyPoints(counts, resolved.totalNotes);
   if (!scored) return null;
   return {
     key: entry.key ?? null,
@@ -656,18 +673,11 @@ export function formatMyRank(items, userId) {
  */
 export function eventCandidateForPlayer(player, ranking, postedMs) {
   if (!player || player.song_title !== ranking.songTitle) return null;
-  const difficulty = String(player.song_difficulty ?? '').toUpperCase();
-  const diffInfo = ranking.difficulties?.[difficulty];
-  if (!diffInfo || !Number.isInteger(diffInfo.totalNotes)) return null;
-  const counts = {};
-  for (const key of COUNT_KEYS) {
-    const value = player[key];
-    if (!Number.isInteger(value) || value < 0) return null;
-    counts[key] = value;
-  }
-  const total = COUNT_KEYS.reduce((sum, k) => sum + counts[k], 0);
-  if (total !== diffInfo.totalNotes) return null;
-  const scored = difficultyPoints(counts, diffInfo.totalNotes);
+  const resolved = resolveCountsAndDifficulty(
+    player, ranking, player.song_difficulty);
+  if (!resolved) return null;
+  const { counts, difficulty } = resolved;
+  const scored = difficultyPoints(counts, resolved.totalNotes);
   if (!scored) return null;
   return { difficulty, counts, ...scored, postedMs };
 }
