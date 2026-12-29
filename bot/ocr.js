@@ -275,7 +275,10 @@ function savedImageNames(attachmentUrls) {
     .filter(Boolean);
 }
 
-async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, format = 'single-card') {
+async function recordDiscordReply(
+  attachmentUrl, replyMsg, originalMessage, format = 'single-card',
+  { attachmentIndex = null, medleyPending = false } = {},
+) {
   try {
     const savedImageName = savedImageByUrl.get(attachmentUrl);
     if (!savedImageName || !replyMsg) return;
@@ -293,6 +296,12 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, form
       posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
       guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
       format,
+      // 元投稿内での添付順。反応しなかったメドレー候補を手入力で
+      // 足すときに、元の曲順へ挿入するために使う
+      attachment_index: attachmentIndex,
+      // 認識できず表示から除いた画像。手入力されたら同じ返信の
+      // メドレーへ組み込む対象（labeling-app / dashboard が見る）
+      medley_pending: medleyPending || undefined,
       // labeling-app が編集トークンを使い分けるための投稿bot種別
       bot: 'main',
     });
@@ -305,11 +314,15 @@ async function recordDiscordReply(attachmentUrl, replyMsg, originalMessage, form
 /**
  * OCR失敗メッセージの情報を .ocr.json に記録する。
  * labeling-app でラベルが確定・修正されたとき、失敗メッセージを
- * 認識結果の表示に書き換えるために使う（1枚投稿のときだけ紐付ける。
- * 複数枚では1つの失敗メッセージをどの画像の結果で書き換えるか決められないため）。
+ * 認識結果の表示に書き換えるために使う。
  * 認識結果ファイルが無い場合（OCR API 呼び出し自体が投げた場合）は新規に作る。
+ * 複数枚全滅の場合も全画像へ同じ失敗メッセージを紐付ける
+ * （手入力が揃った分から labeling-app がメドレーとして組み立てる）。
  */
-async function recordDiscordFailure(attachmentUrl, failMsg, originalContent, originalMessage) {
+async function recordDiscordFailure(
+  attachmentUrl, failMsg, originalContent, originalMessage,
+  { attachmentIndex = null } = {},
+) {
   try {
     const savedImageName = savedImageByUrl.get(attachmentUrl);
     if (!savedImageName || !failMsg) return;
@@ -330,6 +343,7 @@ async function recordDiscordFailure(attachmentUrl, failMsg, originalContent, ori
       posted_at: originalMessage?.createdAt ? originalMessage.createdAt.toISOString() : null,
       guild_id: originalMessage?.guildId ? String(originalMessage.guildId) : null,
       format: 'failed',
+      attachment_index: attachmentIndex,
       bot: 'main',
       original_content: originalContent,
     });
@@ -567,8 +581,10 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
       { isDebug }
     );
 
-    const { kind, players, validImageIndexes, skippedCount, errors } =
-      classifyOCRResults(ocrResults);
+    const {
+      kind, players, validImageIndexes, skippedImageIndexes,
+      skippedCount, errors,
+    } = classifyOCRResults(ocrResults);
     if (errors.length > 0) {
       console.warn('OCR処理中のエラー:', errors);
     }
@@ -581,36 +597,66 @@ async function handleOCRProcessing(message, imageAttachments, options = {}) {
           : 'いまOCRが混雑しています。少し待ってからもう一度送ってください。')
         : `<@${mentionDeveloper}> OCR処理に失敗しました。`;
       const failMsg = await message.channel.send(failText);
-      // 1枚だけの投稿なら失敗メッセージをその画像に紐付けておく
-      // （labeling-app でラベルを直したとき、失敗メッセージを結果表示に書き換えるため）
-      if (imageAttachments.length === 1) {
-        await recordDiscordFailure(imageAttachments[0].url, failMsg, failText, message);
+      // 全画像へ失敗メッセージを紐付けておく（labeling-app で
+      // 手入力された分から結果表示へ書き換え、ランキング集計の
+      // 投稿記録としても使うため。混雑で画像を消した分は記録されない）
+      for (const [index, att] of imageAttachments.entries()) {
+        await recordDiscordFailure(
+          att.url, failMsg, failText, message,
+          { attachmentIndex: index });
       }
       console.error('OCR APIレスポンスが無効です:', ocrResults);
       return;
     }
 
-    // 返信の紐付け・カード状態の image_names は有効画像だけにする
-    // （除いた画像を混ぜると labeling-app の曲順対応がずれるため）
+    // カード状態の image_names は表示中の有効画像だけにする。
+    // ただし返信の紐付けは除いた画像にも付ける。手入力修正された
+    // ときに同じ投稿のメドレーへ組み込み、ランキング集計でも
+    // 投稿チャンネル・日時・投稿者を辿れるようにするため。
     const validAttachments = validImageIndexes.map(i => imageAttachments[i]);
     const validUrls = validAttachments.map(att => att.url);
     const note = skippedImagesNote(skippedCount);
+    const recordSkippedAsMedley = async (replyMsg, format) => {
+      for (const index of skippedImageIndexes) {
+        const att = imageAttachments[index];
+        if (!att) continue;
+        await recordDiscordReply(att.url, replyMsg, message, format, {
+          attachmentIndex: index,
+          medleyPending: true,
+        });
+      }
+    };
 
     if (kind === 'medley') {
       const { replyMsg, format } = await handleMedleyCalculation(message, players, validUrls, note);
-      for (const att of validAttachments) {
-        await recordDiscordReply(att.url, replyMsg, message, format);
+      for (const index of validImageIndexes) {
+        await recordDiscordReply(
+          imageAttachments[index].url, replyMsg, message, format,
+          { attachmentIndex: index });
       }
+      await recordSkippedAsMedley(replyMsg, format);
     } else if (kind === 'single') {
       const att = imageAttachments[players[0].imageIndex];
       const { replyMsg, format } = await sendSinglePlayerResponse(
         message, players[0], isDebug, ocrResults[players[0].imageIndex], att?.url, note);
-      if (att) await recordDiscordReply(att.url, replyMsg, message, format);
+      if (att) {
+        await recordDiscordReply(att.url, replyMsg, message, format, {
+          attachmentIndex: players[0].imageIndex,
+        });
+      }
+      // 反応したのが1枚だけでも、除いた画像が手入力されれば
+      // 2曲メドレーとして組み立てる（単独表示のままにしない）
+      await recordSkippedAsMedley(
+        replyMsg, format === 'single-card' ? 'medley-card' : 'medley-embed');
     } else {
       const { replyMsg, format } = await sendMultiPlayerResponse(message, players, validUrls, note);
-      for (const att of validAttachments) {
-        await recordDiscordReply(att.url, replyMsg, message, format);
+      for (const index of validImageIndexes) {
+        await recordDiscordReply(
+          imageAttachments[index].url, replyMsg, message, format,
+          { attachmentIndex: index });
       }
+      // チーム表示に除いた画像は混ぜない（手入力でチームカードを
+      // 上書きしないため。マルチはランキング対象外でもある）
     }
 
   } catch (err) {
