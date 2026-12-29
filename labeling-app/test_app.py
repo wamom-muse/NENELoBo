@@ -92,12 +92,14 @@ class LabelingAppTest(unittest.TestCase):
             "difficulty": "MASTER",   # トップ難易度は受け取っても書かない
             "level": "32",            # レベルも書かない
             "players": players,
+            "chart_type": "custom",
             "source": "manual",
         })
         self.assertEqual(resp.status_code, 200)
         label = resp.get_json()["label"]
         self.assertNotIn("difficulty", label)
         self.assertNotIn("level", label)
+        self.assertEqual(label["chart_type"], "custom")
         self.assertEqual(
             [p["difficulty"] for p in label["players"]],
             ["MASTER", "EXPERT", None, None, "APPEND"])
@@ -120,6 +122,10 @@ class LabelingAppTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         resp = self.client.post("/api/labels/a.png", json={
             "song_title": "Calc.", "players": []})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post("/api/labels/a.png", json={
+            "song_title": "Calc.", "chart_type": "bogus",
+            "players": [dict(COUNTS, difficulty="MASTER")]})
         self.assertEqual(resp.status_code, 400)
 
     def test_get_old_label_normalized(self):
@@ -181,7 +187,7 @@ class LabelingAppTest(unittest.TestCase):
         mocked.assert_called_once_with(
             "12345", "Calc.",
             [dict(COUNTS, difficulty="MASTER")],
-            image_name="b.png", medley_index=1)
+            image_name="b.png", medley_index=1, chart_type=None)
         # 不正な難易度・message_id は 400 で理由が見える
         resp = self.client.post("/api/sync-card-state/12345", json={
             "song_title": "Calc.",

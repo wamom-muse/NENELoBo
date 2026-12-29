@@ -31,6 +31,11 @@ const PLAYER_FIELDS = [
   'bad',
   'miss',
   'score',
+  // 創作譜面チェック（画像由来。ランキング除外とdashboard表示用）
+  'chart_type',
+  'chart_type_reasons',
+  'custom_chart_confirmed',
+  'custom_chart_suspected',
 ];
 
 /** OCR API の URL（.../ocr）から描画エンドポイント（.../render-card）を導出する。 */

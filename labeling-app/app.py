@@ -842,9 +842,15 @@ def save_label(name):
 
     # トップレベルの difficulty / level は受け取っても書かない
     # （難易度はプレイヤーごと、レベルは保存しない）
+    chart_type = label_format.normalize_chart_type(body.get("chart_type"))
+    if body.get("chart_type") not in (None, "") and \
+            str(body.get("chart_type")).strip().lower() not in \
+            label_format.CHART_TYPES:
+        return jsonify({"error": "chart_type が不正です"}), 400
     label = {
         "image": name,
         "song_title": str(body.get("song_title", "")).strip(),
+        "chart_type": chart_type,
         "players": players,
         "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
         # ocr-confirmed = OCR 予測をそのまま確定 / manual = 人間が入力・修正
@@ -951,6 +957,7 @@ def sync_card_state(message_id):
         players,
         image_name=body.get("image_name"),
         medley_index=medley_index,
+        chart_type=body.get("chart_type"),
     )
     http_status = 404 if "card-state が見つかりません" in status else 200
     return jsonify({"ok": status == "ok", "discord_edit": status}), http_status
@@ -1423,6 +1430,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <input type="text" id="song_title" placeholder="曲名（ひらがな読みでも検索可）" autocomplete="off">
             <div id="titleSuggest"></div>
             <div id="comboRef" style="font-size:12px;color:var(--muted);min-height:16px"></div>
+            <label>譜面種別</label>
+            <select id="chart_type">
+              <option value="unknown">不明</option>
+              <option value="official">公式譜面</option>
+              <option value="custom">創作譜面</option>
+            </select>
+            <div id="chartTypeHint" style="font-size:12px;color:var(--muted)"></div>
           </div>
           <div class="field">
             <label>判定数（難易度はプレイヤーごと）</label>
@@ -1798,6 +1812,9 @@ async function select(name, opts = {}) {
   tbody.innerHTML = '';
   if (res.labeled) {
     document.getElementById('song_title').value = res.label.song_title || '';
+    document.getElementById('chart_type').value =
+      res.label.chart_type || 'unknown';
+    document.getElementById('chartTypeHint').textContent = '';
     (res.label.players || [{}]).forEach(p => addPlayerRow(p));
   } else {
     document.getElementById('song_title').value = '';
@@ -1805,6 +1822,12 @@ async function select(name, opts = {}) {
     const results = (pr.has_prediction && pr.prediction && Array.isArray(pr.prediction.results)) ? pr.prediction.results : [];
     if (results.length > 0) {
       const first = results[0];
+      document.getElementById('chart_type').value =
+        first.chart_type || pr.prediction.chart_type || 'unknown';
+      document.getElementById('chartTypeHint').textContent =
+        first.custom_chart_confirmed
+          ? '自動検知で創作譜面確定（公式に変えてもランキング対象外）'
+          : '';
       if (first.song_title) document.getElementById('song_title').value = first.song_title;
       // 難易度は各行の song_difficulty をそのままプリフィルする
       results.slice(0, 5).forEach(p => addPlayerRow(p));
@@ -1814,6 +1837,8 @@ async function select(name, opts = {}) {
       hint.style.display = 'inline';
       hint.textContent = '予測を入力済み。合っていたら「予測のまま確定」、違ったら直して「保存して次へ」。';
     } else {
+      document.getElementById('chart_type').value = 'unknown';
+      document.getElementById('chartTypeHint').textContent = '';
       addPlayerRow();
     }
   }
@@ -1850,6 +1875,7 @@ async function submit(source) {
   });
   const body = {
     song_title: document.getElementById('song_title').value,
+    chart_type: document.getElementById('chart_type').value,
     players,
     source,
     base_version: baseVersion

@@ -196,6 +196,15 @@ def _convert_players(rows, song_title, top_difficulty, total_notes_map, stats):
     return converted
 
 
+CHART_TYPES = ("official", "custom", "unknown")
+
+
+def normalize_chart_type(value):
+    if isinstance(value, str) and value.strip().lower() in CHART_TYPES:
+        return value.strip().lower()
+    return "unknown"
+
+
 def normalize_label(label, total_notes_map=None):
     """ラベルを新形式へ正規化したコピーを返す（入力は変更しない）。
 
@@ -219,6 +228,9 @@ def convert_label(label, total_notes_map=None):
                 stats["level_removed"] += 1
             continue
         new_label[key] = copy.deepcopy(value)
+    if "chart_type" in new_label:
+        new_label["chart_type"] = normalize_chart_type(
+            new_label["chart_type"])
     rows = label.get("players")
     if isinstance(rows, list):
         new_label["players"] = _convert_players(

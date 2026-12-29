@@ -719,6 +719,22 @@ def _payload_player(row, song_title, difficulty, base=None, index=0,
         player["name_image_base64"] = image
     player["song_title"] = song_title
     player["song_difficulty"] = label_format.normalize_difficulty(difficulty)
+    # 創作譜面フラグは編集で消さない。手動chart_type（row優先）と
+    # 画像由来の確定フラグ（base優先）を引き継ぐ。
+    chart_type = label_format.normalize_chart_type(
+        row.get("chart_type") or base.get("chart_type"))
+    if chart_type != "unknown":
+        player["chart_type"] = chart_type
+    reasons = row.get("chart_type_reasons") or base.get(
+        "chart_type_reasons")
+    if isinstance(reasons, list) and reasons:
+        player["chart_type_reasons"] = [
+            r for r in reasons if isinstance(r, str)]
+    if row.get("custom_chart_confirmed") or base.get(
+            "custom_chart_confirmed"):
+        player["custom_chart_confirmed"] = True
+        player["chart_type"] = (
+            chart_type if chart_type != "unknown" else "custom")
     for key, _label, _points, _weight in _JUDGEMENTS:
         player[key] = _count(row, key)
     if (row.get("disconnected") or base.get("disconnected")) \
@@ -771,6 +787,9 @@ def _label_players(label, base_players, card_type):
         if not isinstance(row, dict):
             continue
         base = base_players[i] if i < len(base_players) else {}
+        row = dict(row)
+        if normalized.get("chart_type"):
+            row.setdefault("chart_type", normalized["chart_type"])
         players.append(_payload_player(
             row, normalized.get("song_title"), row.get("difficulty"),
             base=base, index=len(players), card_type=card_type))
@@ -1031,7 +1050,8 @@ def sync_card_message(discord_info, counts, song_title, difficulty,
 
 
 def sync_card_state_edit(message_id, song_title, players_in,
-                         image_name=None, medley_index=None):
+                         image_name=None, medley_index=None,
+                         chart_type=None):
     """card-state だけがあるエントリの編集を Discord へ反映する。
 
     dashboard 用。players_in はラベル形式の行（difficulty＋判定数）。
@@ -1056,7 +1076,8 @@ def sync_card_state_edit(message_id, song_title, players_in,
         "format": f"{card_type}-card",
     }
     base_players = _state_players(state)
-    label = {"song_title": song_title, "players": players_in}
+    label = {"song_title": song_title, "players": players_in,
+             "chart_type": label_format.normalize_chart_type(chart_type)}
     if card_type == "medley":
         index = medley_index
         image_names = state.get("image_names") or []
