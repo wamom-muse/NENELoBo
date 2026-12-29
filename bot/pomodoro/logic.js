@@ -23,6 +23,9 @@ export const DEFAULT_OPTIONS = {
   cycles: 4,
   sound: 'cuckoo',
   volumePercent: 15,
+  // VCチャンネルステータス表示。null は「ギルド設定に従う」
+  // （開始時に service が解決してセッションへ boolean で保持する）。
+  channelStatus: null,
 };
 
 // work/break/long_break はテスト用に1分から許可する。
@@ -60,6 +63,14 @@ export function validateStartOptions(input = {}) {
       errors.push(`sound は ${SOUND_CHOICES.join(' / ')} のどちらかで指定してね`);
     } else {
       options.sound = input.sound;
+    }
+  }
+
+  if (input.channelStatus != null) {
+    if (typeof input.channelStatus !== 'boolean') {
+      errors.push('status は true / false で指定してね');
+    } else {
+      options.channelStatus = input.channelStatus;
     }
   }
 
@@ -109,6 +120,20 @@ export function createSession({
     longBreakMinutes: options.longBreakMinutes,
     sound: options.sound,
     volumePercent: options.volumePercent,
+    // ステータス表示の有効/無効（開始時に解決済みの boolean）。
+    // channelStatusExplicit は start で明示指定されたか
+    // （ギルド設定変更の即時反映は明示なしのセッションだけに効く）。
+    channelStatus: options.channelStatus ?? true,
+    channelStatusExplicit: Boolean(options.channelStatusExplicit),
+    // 自分が最後に設定したステータス文面（クリア・再適用の判定用）
+    lastStatusText: null,
+    // ステータス設定失敗のテキスト警告を出したか（連投防止）
+    statusWarned: false,
+    // メンション付きフェーズ通知のメッセージID一覧。
+    // 相対タイムスタンプ入りの通知が「○分前」のまま溜まらないよう、
+    // 新しい通知を投稿したら前回分を削除し、置き換え削除に失敗した分も
+    // ここに残して終了時（完了・stop）に全件削除を試みる。
+    notificationMessageIds: [],
     paused: false,
     endsAt: now + options.workMinutes * 60 * 1000,
     remainingMs: null,
@@ -251,6 +276,13 @@ export function isValidSession(session) {
   }
   if (session.cycle > session.cycles) return false;
   if (!SOUND_CHOICES.includes(session.sound)) return false;
+  // channelStatus は後付け項目。無い旧セッションは既定ONとして復元する。
+  if (
+    session.channelStatus !== undefined &&
+    typeof session.channelStatus !== 'boolean'
+  ) {
+    return false;
+  }
   if (session.paused) return Number.isFinite(session.remainingMs);
   return Number.isFinite(session.endsAt);
 }
@@ -264,4 +296,49 @@ export function formatRemainingMs(ms) {
   const mm = hours > 0 ? String(minutes).padStart(2, '0') : String(minutes);
   const ss = String(seconds).padStart(2, '0');
   return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+// ---- フェーズ通知のメンション ----
+
+// 全員メンションの上限。超過分はメンションせず「ほかN人」と表記する。
+export const MENTION_LIMIT = 20;
+
+/**
+ * VCメンバー一覧から人間メンバーのIDだけを取り出す（Bot除外・重複除去）。
+ * members は配列 / Map / discord.js Collection（values() を持つもの）。
+ * メンバーの形は { id, bot } でも { user: { id, bot } } でもよい。
+ */
+export function humanMemberIds(members) {
+  let list = [];
+  if (Array.isArray(members)) list = members;
+  else if (members && typeof members.values === 'function') {
+    list = [...members.values()];
+  }
+  const ids = [];
+  for (const member of list) {
+    if (!member) continue;
+    const isBot = member.user?.bot ?? member.bot ?? false;
+    if (isBot) continue;
+    const id = member.user?.id ?? member.id;
+    if (id == null) continue;
+    const idText = String(id);
+    if (!ids.includes(idText)) ids.push(idText);
+  }
+  return ids;
+}
+
+/**
+ * フェーズ通知のメンション組み立て。
+ * VCにいる人間全員をメンションし、誰もいなければ開始者のみ。
+ * 上限超過分はメンションせず「ほかN人」表記にする。
+ * 戻り値 { text, userIds }（userIds は allowedMentions 用）。
+ */
+export function buildMentions(memberIds, startedBy, limit = MENTION_LIMIT) {
+  const unique = [...new Set((memberIds ?? []).map(String))];
+  const targets = unique.length > 0 ? unique : [String(startedBy)];
+  const mentioned = targets.slice(0, limit);
+  const overflow = targets.length - mentioned.length;
+  let text = mentioned.map((id) => `<@${id}>`).join(' ');
+  if (overflow > 0) text += ` ほか${overflow}人`;
+  return { text, userIds: mentioned };
 }
