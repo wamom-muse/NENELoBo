@@ -57,8 +57,10 @@ initVerify(client).catch((e) => {
 
 // レベル（level）機能。LEVEL_* 未設定なら無効化されて従来通り起動する。
 // 初期化失敗でも本体は落とさない（initLevel 内で握る）。
-initLevel(client).catch((e) => {
+// ポモドーロ完遂EXPの付与口として service を後段へ渡す。
+const levelReady = initLevel(client).catch((e) => {
   console.error('[level] 初期化で予期しないエラー:', e);
+  return null;
 });
 
 // 一時チャンネル（チケット / 一時VC）機能。既定で有効、設定は
@@ -70,10 +72,17 @@ initTempChannels(client).catch((e) => {
 
 // ポモドーロ機能。VC単位の共有タイマーで、音はTTS-Bot内部APIへ
 // 鳩時計の再生を依頼する。既定で有効、POMODORO_ENABLED=0 で無効化。
+// 完遂EXPはレベル機能の service 経由で付与する（無効時はEXPなし）。
 // 初期化失敗でも本体は落とさない（initPomodoro 内で握る）。
-initPomodoro(client).catch((e) => {
-  console.error('[pomodoro] 初期化で予期しないエラー:', e);
-});
+levelReady
+  .then((level) =>
+    initPomodoro(client, process.env, {
+      levelService: level?.service ?? null,
+    }),
+  )
+  .catch((e) => {
+    console.error('[pomodoro] 初期化で予期しないエラー:', e);
+  });
 
 // お知らせ連動・新曲チャレンジ機能。連動アクションはサーバーごとに
 // /announce settings で設定し、状態はデータボリュームへ保存する。
