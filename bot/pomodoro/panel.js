@@ -9,6 +9,10 @@
 
 export const PANEL_PREFIX = 'pomodoro-panel';
 export const PANEL_MODAL_PREFIX = 'pomodoro-panel-modal';
+// 一時VC入室時の公開ダッシュボード用。対象VCを特定するため vcId を含む:
+// pomodoro-dash:<action>:<vcId>:<sound>:<statusMode>
+export const DASHBOARD_PREFIX = 'pomodoro-dash';
+export const DASHBOARD_MODAL_PREFIX = 'pomodoro-dash-modal';
 
 // パネルのトグル既定値: 音は鳩時計、ステータス表示はギルド設定に従う。
 export const DEFAULT_PANEL_PREFS = { sound: 'cuckoo', statusMode: 'guild' };
@@ -29,8 +33,17 @@ export const PANEL_ACTIONS = [
   'toggle-sound',
   'toggle-status',
   'config-toggle',
+  'config-toggle-auto',
   'config-edit',
   'config-reset',
+];
+
+export const DASHBOARD_ACTIONS = [
+  'start',
+  'custom',
+  'dismiss',
+  'toggle-sound',
+  'toggle-status',
 ];
 
 // トグル状態を正規化する（壊れた値は既定へ落とす）。
@@ -66,6 +79,35 @@ export function decodePanelCustomId(customId) {
   if (prefix !== PANEL_PREFIX && prefix !== PANEL_MODAL_PREFIX) return null;
   if (!action) return null;
   return { action, prefs: normalizePanelPrefs({ sound, statusMode }) };
+}
+
+export function encodeDashboardCustomId(action, voiceChannelId, prefs) {
+  const { sound, statusMode } = normalizePanelPrefs(prefs);
+  return `${DASHBOARD_PREFIX}:${action}:${voiceChannelId}:${sound}:${statusMode}`;
+}
+
+export function encodeDashboardModalCustomId(voiceChannelId, prefs) {
+  const { sound, statusMode } = normalizePanelPrefs(prefs);
+  return `${DASHBOARD_MODAL_PREFIX}:custom:${voiceChannelId}:${sound}:${statusMode}`;
+}
+
+/**
+ * ダッシュボードの customId を解釈する。ダッシュボード用でなければ null。
+ * 戻り値 { action, voiceChannelId, prefs }（モーダルは action='custom'）。
+ */
+export function decodeDashboardCustomId(customId) {
+  const parts = String(customId ?? '').split(':');
+  if (parts.length !== 5) return null;
+  const [prefix, action, voiceChannelId, sound, statusMode] = parts;
+  if (prefix !== DASHBOARD_PREFIX && prefix !== DASHBOARD_MODAL_PREFIX) {
+    return null;
+  }
+  if (!DASHBOARD_ACTIONS.includes(action) || !voiceChannelId) return null;
+  return {
+    action,
+    voiceChannelId,
+    prefs: normalizePanelPrefs({ sound, statusMode }),
+  };
 }
 
 // 音トグル: 鳩時計 ⇄ なし

@@ -66,18 +66,23 @@ const levelReady = initLevel(client).catch((e) => {
 // 一時チャンネル（チケット / 一時VC）機能。既定で有効、設定は
 // Discord 上の管理者コマンドで行う。TEMP_CHANNELS_ENABLED=0 で無効化。
 // 初期化失敗でも本体は落とさない（initTempChannels 内で握る）。
-initTempChannels(client).catch((e) => {
+// service はポモドーロの入室時ダッシュボード用に部屋照会口として渡す。
+const tempChannelsReady = initTempChannels(client).catch((e) => {
   console.error('[temp-channels] 初期化で予期しないエラー:', e);
+  return null;
 });
 
 // ポモドーロ機能。VC単位の共有タイマーで、音はTTS-Bot内部APIへ
 // 鳩時計の再生を依頼する。既定で有効、POMODORO_ENABLED=0 で無効化。
 // 完遂EXPはレベル機能の service 経由で付与する（無効時はEXPなし）。
+// 一時VC入室時のダッシュボードは temp-channels の service 経由で
+// 生成部屋を照会する（無効時はダッシュボードだけ静かに無効）。
 // 初期化失敗でも本体は落とさない（initPomodoro 内で握る）。
-levelReady
-  .then((level) =>
+Promise.all([levelReady, tempChannelsReady])
+  .then(([level, tempChannels]) =>
     initPomodoro(client, process.env, {
       levelService: level?.service ?? null,
+      tempChannels: tempChannels?.service ?? null,
     }),
   )
   .catch((e) => {

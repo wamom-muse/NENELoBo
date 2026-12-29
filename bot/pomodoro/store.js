@@ -12,9 +12,15 @@ export function emptyState() {
     // `${guildId}:${voiceChannelId}` -> セッション（logic.js の形）
     sessions: {},
     // guildId -> ギルド設定の上書き分
-    // { channelStatus?: boolean, texts?: { work?: string, ... } }
+    // { channelStatus?: boolean, autoDashboard?: boolean,
+    //   texts?: { work?: string, ... } }
     // 既定値は channel-status.js の resolveGuildSettings が埋める。
     settings: {},
+    // `${guildId}:${voiceChannelId}` -> 一時VC入室時ダッシュボードの状態
+    // { guildId, voiceChannelId, textChannelId, messageId, suppressed, prefs }
+    // messageId が null でも「やらない」抑制やトグル状態の保持に使う。
+    // 部屋が空になる・部屋が消えるとエントリごと消える。
+    dashboards: {},
   };
 }
 
@@ -40,6 +46,10 @@ export class PomodoroStore {
       // settings は後付け項目。無い旧stateでも空から始める（後方互換）。
       if (!this.state.settings || typeof this.state.settings !== 'object') {
         this.state.settings = {};
+      }
+      // dashboards も後付け項目（入室時ダッシュボード）。同じく後方互換。
+      if (!this.state.dashboards || typeof this.state.dashboards !== 'object') {
+        this.state.dashboards = {};
       }
     } catch (err) {
       // 壊れた状態ファイルで本体を落とさない。退避して空から始める。

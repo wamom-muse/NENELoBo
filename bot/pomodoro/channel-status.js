@@ -47,6 +47,8 @@ export const STATUS_TEXT_RESET_VALUES = ['', 'default'];
 
 export const DEFAULT_GUILD_SETTINGS = {
   channelStatus: true,
+  // 一時VCへ最初の人が入ったときのダッシュボード自動表示（既定ON）
+  autoDashboard: true,
   texts: { ...DEFAULT_STATUS_TEXTS },
 };
 
@@ -57,11 +59,15 @@ export const DEFAULT_GUILD_SETTINGS = {
 export function resolveGuildSettings(raw) {
   const settings = {
     channelStatus: DEFAULT_GUILD_SETTINGS.channelStatus,
+    autoDashboard: DEFAULT_GUILD_SETTINGS.autoDashboard,
     texts: { ...DEFAULT_STATUS_TEXTS },
   };
   if (!raw || typeof raw !== 'object') return settings;
   if (typeof raw.channelStatus === 'boolean') {
     settings.channelStatus = raw.channelStatus;
+  }
+  if (typeof raw.autoDashboard === 'boolean') {
+    settings.autoDashboard = raw.autoDashboard;
   }
   if (raw.texts && typeof raw.texts === 'object') {
     for (const key of STATUS_TEXT_KEYS) {
@@ -80,10 +86,12 @@ export function resolveGuildSettings(raw) {
 
 /**
  * パネル設定の入力を検証する。
- * input: { channelStatus, workText, breakText, longBreakText, pausedText }
+ * input: { channelStatus, autoDashboard, workText, breakText,
+ *          longBreakText, pausedText }
  * 未指定（null/undefined）は変更なし。文面の空文字・空白のみ・"default"
  * は「既定に戻す」として texts[key] = null にする。
- * 戻り値 { ok, errors, changes: { channelStatus?, texts: {key: string|null} } }
+ * 戻り値 { ok, errors, changes: { channelStatus?, autoDashboard?,
+ *          texts: {key: string|null} } }
  */
 export function validateConfigInput(input = {}) {
   const errors = [];
@@ -94,6 +102,14 @@ export function validateConfigInput(input = {}) {
       errors.push('ステータス表示は true / false で指定してね');
     } else {
       changes.channelStatus = input.channelStatus;
+    }
+  }
+
+  if (input.autoDashboard != null) {
+    if (typeof input.autoDashboard !== 'boolean') {
+      errors.push('入室時の自動表示は true / false で指定してね');
+    } else {
+      changes.autoDashboard = input.autoDashboard;
     }
   }
 
@@ -125,6 +141,7 @@ export function validateConfigInput(input = {}) {
   if (errors.length > 0) return { ok: false, errors, changes: null };
   const hasChanges =
     changes.channelStatus !== undefined ||
+    changes.autoDashboard !== undefined ||
     Object.keys(changes.texts).length > 0;
   return { ok: true, errors: [], changes, hasChanges };
 }

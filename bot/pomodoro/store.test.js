@@ -91,3 +91,39 @@ test('store: settings保存・旧state（settings無し）後方互換・壊れ�
   broken.load();
   assert.deepEqual(broken.state.settings, {});
 });
+
+test('store: dashboards保存・旧state（dashboards無し）後方互換・壊れたdashboards', () => {
+  const dir = tempDir();
+  const store = new PomodoroStore(dir);
+  store.load();
+  store.state.dashboards['g1:v1'] = {
+    guildId: 'g1',
+    voiceChannelId: 'v1',
+    textChannelId: 't1',
+    messageId: 'm1',
+    suppressed: false,
+    prefs: { sound: 'cuckoo', statusMode: 'guild' },
+  };
+  store.save();
+  const reloaded = new PomodoroStore(dir);
+  reloaded.load();
+  assert.equal(reloaded.state.dashboards['g1:v1'].messageId, 'm1');
+
+  const oldDir = tempDir();
+  fs.writeFileSync(
+    path.join(oldDir, 'state.json'),
+    JSON.stringify({ version: 1, sessions: {}, settings: {} }),
+  );
+  const old = new PomodoroStore(oldDir);
+  old.load();
+  assert.deepEqual(old.state.dashboards, {});
+
+  const brokenDir = tempDir();
+  fs.writeFileSync(
+    path.join(brokenDir, 'state.json'),
+    JSON.stringify({ version: 1, sessions: {}, dashboards: 'nope' }),
+  );
+  const broken = new PomodoroStore(brokenDir);
+  broken.load();
+  assert.deepEqual(broken.state.dashboards, {});
+});
