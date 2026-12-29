@@ -381,6 +381,31 @@ test('イベント候補は対象曲・難易度・判定数一致のときだ�
     { ...player, perfect: 99 }, ranking, 5000), null);
 });
 
+test('創作譜面は同じ総ノーツ数のAPでもランキング対象外', () => {
+  const ranking = makeRanking();
+  const player = {
+    song_title: 'テスト曲', song_difficulty: 'MASTER', ...AP,
+  };
+  // OCR直後のevent候補: マーカー確定・手動customとも除外
+  assert.equal(eventCandidateForPlayer(
+    { ...player, chart_type: 'custom', custom_chart_confirmed: true },
+    ranking, 5000), null);
+  assert.equal(eventCandidateForPlayer(
+    { ...player, chart_type: 'custom' }, ranking, 5000), null);
+  // 手動でofficialへ変えても確定フラグがあれば除外が解けない
+  assert.equal(eventCandidateForPlayer(
+    { ...player, chart_type: 'official', custom_chart_confirmed: true },
+    ranking, 5000), null);
+  // 正式集計・再集計（aggregateRanking）でも除外
+  const rows = aggregateRanking([
+    entry('u1', 'MASTER', AP, 2000,
+      { chart_type: 'official', custom_chart_confirmed: true }),
+    entry('u2', 'MASTER', AP, 2100, { chart_type: 'custom' }),
+    entry('u3', 'MASTER', AP, 2200, { chart_type: 'official' }),
+  ], ranking);
+  assert.deepEqual(rows.map((r) => r.userId), ['u3']);
+});
+
 test('投稿直後の候補を仮反映して順位と自己ベスト更新が分かる', () => {
   const ranking = makeRanking();
   const rows = aggregateRanking([
