@@ -471,7 +471,8 @@ def create_app(config=None):
             except Exception:
                 return e.code, None
 
-    def sync_card_state(entry, song_title, label_players, user=None):
+    def sync_card_state(entry, song_title, label_players, user=None,
+                        chart_type=None):
         """card-state 経由で Discord カードを更新する。状態文字列を返す。
 
         画像・予測が無いエントリや、ラベル経由の同期が skipped だった
@@ -486,6 +487,7 @@ def create_app(config=None):
                 {
                     "song_title": song_title,
                     "players": label_players,
+                    "chart_type": chart_type,
                     "image_name": entry.get("image_name"),
                     "medley_index": entry.get("medley_index"),
                     "user_id": (user or {}).get("id"),
@@ -498,7 +500,8 @@ def create_app(config=None):
             return body["discord_edit"]
         return "failed: labeling-app の応答が読めません"
 
-    def write_label(entry, song_title, players, source, user=None):
+    def write_label(entry, song_title, players, source, user=None,
+                    chart_type=None):
         """修正内容をラベルJSONへ反映し、Discord 表示も更新する。
 
         labeling-app API 経由を優先し、その discord_edit 結果を見る。
@@ -522,6 +525,7 @@ def create_app(config=None):
                     {
                         "song_title": song_title,
                         "players": label_players,
+                        "chart_type": chart_type,
                         "source": source,
                     }, user=user)
                 if status == 200 and isinstance(body, dict):
@@ -539,7 +543,9 @@ def create_app(config=None):
         if sync_status is None or sync_status.startswith(
                 ("skipped", "failed")):
             # ラベル経由で更新できなかった分を card-state 経由で試す
-            card_status = sync_card_state(entry, song_title, label_players, user=user)
+            card_status = sync_card_state(
+                entry, song_title, label_players, user=user,
+                chart_type=chart_type)
             if card_status == "ok":
                 sync_status = "ok"
             elif card_status and sync_status is None:
@@ -557,6 +563,7 @@ def create_app(config=None):
             label = {
                 "image": image_name,
                 "song_title": song_title,
+                "chart_type": chart_type or "unknown",
                 "players": label_players,
                 "labeled_at": datetime.now(JST).isoformat(timespec="seconds"),
                 "source": source,
@@ -921,7 +928,8 @@ def create_app(config=None):
         sync_status = write_label(
             entry, entry["song_title"], entry["players"],
             entry.get("label_source") if entry.get("has_label")
-            else "ocr-confirmed", user=user)
+            else "ocr-confirmed", user=user,
+            chart_type=entry.get("chart_type"))
         flash_sync_result(sync_status, "確定しました。")
         store.upsert_entry_state(key, user["id"], status="confirmed",
                                  last_error=None)
@@ -940,7 +948,8 @@ def create_app(config=None):
             flash(error, "error")
             return redirect(url_for("index"))
         sync_status = write_label(entry, parsed["song_title"],
-                                  parsed["players"], "manual", user=user)
+                                  parsed["players"], "manual", user=user,
+                                  chart_type=parsed.get("chart_type"))
         flash_sync_result(sync_status, "修正を保存しました。")
         store.upsert_entry_state(
             key, user["id"], status="confirmed",
@@ -1253,6 +1262,11 @@ def create_app(config=None):
                 "format": entry.get("format"),
                 "song_title": entry.get("song_title"),
                 "image_name": entry.get("image_name"),
+                "chart_type": entry.get("chart_type") or "unknown",
+                "chart_type_auto": entry.get("chart_type_auto") or "unknown",
+                "custom_chart_confirmed": bool(
+                    entry.get("custom_chart_confirmed")),
+                "chart_type_reasons": entry.get("chart_type_reasons") or [],
                 "players": [
                     {"difficulty": p.get("difficulty"),
                      **{k: p.get(k) for k in COUNT_KEYS}}
@@ -1333,6 +1347,9 @@ def _parse_correction_form(form, entry):
     song_title = form.get("song_title", "").strip()
     if not song_title:
         return None, "曲名を入力してください。"
+    chart_type = form.get("chart_type", "unknown").strip().lower()
+    if chart_type not in entries_mod.CHART_TYPES:
+        return None, "譜面種別が不正です。"
     players = []
     for i, original in enumerate(entry["players"]):
         raw_difficulty = form.get(f"p{i}_difficulty", "").strip().upper()
@@ -1355,6 +1372,7 @@ def _parse_correction_form(form, entry):
         players.append(player)
     return {
         "song_title": song_title,
+        "chart_type": chart_type,
         "players": players,
     }, None
 
@@ -1825,6 +1843,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <span class="chip">未確認</span>
         {% endif %}
         {% if entry.has_label %}<span class="chip">ラベル確定済み</span>{% endif %}
+        {% if entry.custom_chart_confirmed %}<span class="chip">創作譜面（自動検知・ランキング対象外）</span>{% elif entry.chart_type == 'custom' %}<span class="chip">創作譜面</span>{% elif entry.chart_type == 'official' %}<span class="chip">公式譜面</span>{% endif %}
       </div>
       <div class="counts-wrap"><table class="counts">
         <tr><th></th><th>難易度</th>{% for k in count_keys %}<th class="j-{{ k }}">{{ k.upper() }}</th>{% endfor %}</tr>
@@ -1863,6 +1882,14 @@ INDEX_HTML = """<!DOCTYPE html>
       <div class="field"><label>曲名</label>
         <input type="text" name="song_title" list="song-titles" required
                class="song-input" value="{{ entry.song_title or '' }}">
+      </div>
+      <div class="field"><label>譜面種別</label>
+        <select name="chart_type" aria-label="譜面種別">
+          <option value="unknown" {% if entry.chart_type not in ('official', 'custom') %}selected{% endif %}>不明</option>
+          <option value="official" {% if entry.chart_type == 'official' %}selected{% endif %}>公式譜面</option>
+          <option value="custom" {% if entry.chart_type == 'custom' %}selected{% endif %}>創作譜面</option>
+        </select>
+        {% if entry.custom_chart_confirmed %}<span class="meta">自動検知で創作譜面確定のため、公式に変えてもランキング対象外のままです</span>{% endif %}
       </div>
       {% for player in entry.players %}
       {% set pi = loop.index0 %}
