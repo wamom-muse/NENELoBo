@@ -802,30 +802,28 @@ def create_app(config=None):
         return response
 
     # ---- 夜間検証レポート（/nightly/ 静的サイト） ----
+    def nightly_response(response):
+        # 集計HTMLは人によって表示が変わらないのでログインなしで公開する。
+        # ただし検索エンジンには載せない。生成済みHTMLにも効くよう、
+        # metaタグではなく応答ヘッダーで付ける。
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        response.headers["Cache-Control"] = "public, max-age=300"
+        return response
+
     @app.route("/nightly")
     def nightly_redirect():
-        return redirect("/nightly/", code=302)
+        return nightly_response(redirect("/nightly/", code=302))
 
     @app.route("/nightly/", defaults={"path": ""})
     @app.route("/nightly/<path:path>")
     def nightly_site(path):
-        """夜間検証レポートの静的HTMLを配信する。
+        """夜間検証レポートの静的HTMLをログインなしで配信する。
 
-        認証は /labeling/ と同じ（ログイン＋鯖民ロールまたはオーナー）。
-        公開範囲は広げない。生成物は labeling-app の
-        nightly_report_site.py が nightly_site_dir へ出す集計HTMLのみで、
-        ここでは .html 以外を配信しない。
+        生成物は labeling-app の nightly_report_site.py が
+        nightly_site_dir へ出す集計HTMLのみで、ここでは .html 以外を
+        配信せず、nightly_site_dir の外も出さない。
+        dashboard本体や /labeling/ の認証は変えない。
         """
-        user = current_user()
-        if not user:
-            return redirect(url_for("login"))
-        if labeling_role(user) is None:
-            return (
-                "<!DOCTYPE html><html lang=\"ja\"><meta charset=\"utf-8\">"
-                "<title>夜間検証レポート</title>"
-                "<p>このページは Top of the SEKAI の鯖民ロール保持者"
-                "向けだよ。ロールが付いたらまた来てね。</p>"
-                "<p><a href=\"/\">ダッシュボードへ戻る</a></p>"), 403
         site_dir = Path(cfg["nightly_site_dir"]).resolve()
         rel = path or "index.html"
         if rel.endswith("/"):
@@ -834,15 +832,15 @@ def create_app(config=None):
         if (target.suffix != ".html"
                 or site_dir not in target.parents
                 or not target.is_file()):
-            return (
+            return nightly_response(app.response_class(
                 "<!DOCTYPE html><html lang=\"ja\"><meta charset=\"utf-8\">"
                 "<title>夜間検証レポート</title>"
                 "<p>まだレポートが生成されていないよ。"
                 "夜間検証のあとにまた来てね。</p>"
-                "<p><a href=\"/nightly/\">レポート一覧へ</a></p>"), 404
-        response = send_file(target, mimetype="text/html; charset=utf-8")
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
+                "<p><a href=\"/nightly/\">レポート一覧へ</a></p>",
+                status=404, mimetype="text/html; charset=utf-8"))
+        return nightly_response(
+            send_file(target, mimetype="text/html; charset=utf-8"))
 
     @app.route("/healthz")
     def healthz():

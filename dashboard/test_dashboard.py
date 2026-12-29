@@ -1579,36 +1579,41 @@ class NightlySiteTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_login_required_redirects(self):
-        resp = self.client.get("/nightly/")
-        self.assertEqual(resp.status_code, 302)
-        self.assertIn("/login", resp.headers["Location"])
+    def assert_noindex(self, resp):
+        self.assertEqual(
+            resp.headers.get("X-Robots-Tag"), "noindex, nofollow")
 
-    def test_member_can_read_index_and_run_page(self):
-        self.client.get(f"/dev-login?user_id={USER}")
+    def test_public_without_login(self):
         resp = self.client.get("/nightly/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("nightly index", resp.get_data(as_text=True))
+        self.assert_noindex(resp)
+        self.assertEqual(
+            resp.headers.get("Cache-Control"), "public, max-age=300")
         resp = self.client.get("/nightly/runs/run1.html")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("run1", resp.get_data(as_text=True))
+        self.assert_noindex(resp)
 
-    def test_owner_can_read(self):
-        self.client.get(f"/dev-login?user_id={self.OWNER}")
-        self.assertEqual(self.client.get("/nightly/").status_code, 200)
-
-    def test_without_role_forbidden(self):
+    def test_public_without_role(self):
         self.client.get("/dev-login?user_id=222222222222222222")
-        self.assertEqual(self.client.get("/nightly/").status_code, 403)
+        resp = self.client.get("/nightly/")
+        self.assertEqual(resp.status_code, 200)
+        self.assert_noindex(resp)
+
+    def test_redirect_has_noindex(self):
+        resp = self.client.get("/nightly")
+        self.assertEqual(resp.status_code, 302)
+        self.assert_noindex(resp)
 
     def test_non_html_and_traversal_not_served(self):
-        self.client.get(f"/dev-login?user_id={USER}")
         self.assertEqual(
             self.client.get("/nightly/secret.json").status_code, 404)
         self.assertEqual(
             self.client.get("/nightly/../outside.html").status_code, 404)
-        self.assertEqual(
-            self.client.get("/nightly/runs/missing.html").status_code, 404)
+        resp = self.client.get("/nightly/runs/missing.html")
+        self.assertEqual(resp.status_code, 404)
+        self.assert_noindex(resp)
 
 
 if __name__ == "__main__":
