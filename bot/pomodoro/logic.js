@@ -28,7 +28,8 @@ export const DEFAULT_OPTIONS = {
   channelStatus: null,
 };
 
-// work/break/long_break はテスト用に1分から許可する。
+// 絶対下限は1分（デバッグ用の短時間運転）。ただし一般ユーザーは
+// PUBLIC_MINIMUM_MINUTES 未満を使えない（validateStartOptions 参照）。
 export const OPTION_LIMITS = {
   workMinutes: { min: 1, max: 180, label: 'work（集中）' },
   breakMinutes: { min: 1, max: 60, label: 'break（休憩）' },
@@ -39,12 +40,32 @@ export const OPTION_LIMITS = {
 
 export const SOUND_CHOICES = ['cuckoo', 'none'];
 
+// 一般ユーザーの分数下限。これ未満はデバッグ用として
+// ManageGuild 保持者とオーナーだけが使える。
+export const PUBLIC_MINIMUM_MINUTES = {
+  workMinutes: 5,
+  breakMinutes: 3,
+  longBreakMinutes: 3,
+};
+
+// 一般ユーザーのサイクル数上限。免除者は OPTION_LIMITS の12まで。
+export const PUBLIC_MAXIMUM_CYCLES = 4;
+
+// 短時間・多サイクル設定の免除判定。actor: { canManageGuild, isOwner }
+export function canUseExtendedSettings(actor) {
+  return Boolean(actor?.canManageGuild || actor?.isOwner);
+}
+
 /**
  * /pomodoro start の入力を検証し、既定値を埋めた options を返す。
  * 未指定（null/undefined）は既定値。範囲外・非整数はエラーにする
  * （コマンド定義側の min/max と二重に守る）。
+ * allowExtendedSettings が false（一般ユーザー）のときは
+ * PUBLIC_MINIMUM_MINUTES 未満と PUBLIC_MAXIMUM_CYCLES 超過を拒否する。
+ * 既存セッションの復元はこの検証を通らないので、進行中の
+ * 短時間・多サイクルセッションは消えない。
  */
-export function validateStartOptions(input = {}) {
+export function validateStartOptions(input = {}, { allowExtendedSettings = false } = {}) {
   const options = { ...DEFAULT_OPTIONS };
   const errors = [];
 
@@ -53,6 +74,25 @@ export function validateStartOptions(input = {}) {
     if (value == null) continue;
     if (!Number.isInteger(value) || value < min || value > max) {
       errors.push(`${label} は ${min}〜${max} の整数で指定してね`);
+      continue;
+    }
+    const publicMinimum = PUBLIC_MINIMUM_MINUTES[key];
+    if (!allowExtendedSettings && publicMinimum != null && value < publicMinimum) {
+      errors.push(
+        `${label} は一般ユーザーは${publicMinimum}分以上で指定してね` +
+          '（短時間設定はサーバー管理権限を持つ人とオーナーのみ）',
+      );
+      continue;
+    }
+    if (
+      !allowExtendedSettings &&
+      key === 'cycles' &&
+      value > PUBLIC_MAXIMUM_CYCLES
+    ) {
+      errors.push(
+        `${label} は一般ユーザーは${PUBLIC_MAXIMUM_CYCLES}までで指定してね` +
+          '（それ以上はサーバー管理権限を持つ人とオーナーのみ）',
+      );
       continue;
     }
     options[key] = value;
