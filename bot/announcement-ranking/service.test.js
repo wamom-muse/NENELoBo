@@ -526,7 +526,7 @@ test('描画失敗時はテキスト版ボードへフォールバックする',
     rankingEntry('曲A', 'user-1', ctx.publishedAt + 120 * 1000));
   await ctx.service.tick();
   const board = ctx.channels['ranking-ch'].sent[0];
-  assert.match(board.content, /1位 <@user-1> 103\.00点/);
+  assert.match(board.content, /1位 <@user-1> 43\.15点/);
   assert.ok(Object.values(ctx.store.state.boards).every((b) => b.hasImage === false));
 });
 
@@ -594,7 +594,7 @@ test('自分の順位は描画失敗時にその曲のテキストへフォー�
     async reply(payload) { calls.push(['reply', payload]); },
   };
   await ctx.service.handleInteraction(interaction);
-  assert.match(calls[1][1].content, /「曲B」: 1位 103\.00点/);
+  assert.match(calls[1][1].content, /「曲B」: 1位 43\.15点/);
   assert.doesNotMatch(calls[1][1].content, /曲A/);
   assert.equal(calls[1][1].files.length, 0);
 });
@@ -968,7 +968,7 @@ test('イベント仕様カード装飾は対象リザルトだけに付く', as
   assert.equal(decoration.name, '新曲チャレンジ');
   assert.equal(decoration.songs.length, 1);
   assert.equal(decoration.songs[0].rank, 1);
-  assert.equal(decoration.songs[0].points, 103);
+  assert.equal(decoration.songs[0].points, 41.08);
   assert.deepEqual(decoration.songs[0].improved, ['MASTER']);
   assert.equal(decoration.songs[0].provisional, false);
 
@@ -1196,9 +1196,20 @@ test('手入力修正で対象曲になったカードへ装飾を付け直し�
   await service.tick();
   assert.equal(cardMessage.edits.length, 1);
 
+  // 旧方式の満点で装飾されたカードは新方式の点数で付け直す
+  const cardFile = path.join(cardDir, `${messageId}.json`);
+  const stale = JSON.parse(fs.readFileSync(cardFile, 'utf8'));
+  stale.event.songs[0].max_points = 515;
+  stale.event.songs[0].points = 103;
+  fs.writeFileSync(cardFile, JSON.stringify(stale));
+  await service.tick();
+  assert.equal(cardMessage.edits.length, 2);
+  assert.equal(rendered[1].event.songs[0].points, 43.15);
+  assert.ok(rendered[1].event.songs[0].max_points < 100);
+
   // 対象外の曲へ直したら装飾を外す
   writeCard('別の曲', 'MASTER');
   await service.tick();
-  assert.equal(cardMessage.edits.length, 2);
-  assert.equal(rendered[1].event, undefined);
+  assert.equal(cardMessage.edits.length, 3);
+  assert.equal(rendered[2].event, undefined);
 });
