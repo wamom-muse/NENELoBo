@@ -192,3 +192,82 @@ test('TTS連携: Bot ID取得失敗時はキャッシュ済み一覧で継続す
   assert.equal(unauthorized.ok, false);
   assert.deepEqual(link.botUserIds, ['100']);
 });
+
+test('announce: 鳩時計の再生依頼を契約通りのbodyで送る', async () => {
+  const config = resolveTtsLinkConfig({
+    TTS_INTERNAL_API_URL: 'http://tts-bot:50036',
+    TTS_INTERNAL_API_SECRET: 'secret-value',
+  });
+  const { calls, fetchImpl } = fakeFetch([
+    { ok: true, status: 200, body: { status: 'queued' } },
+  ]);
+  const link = createTtsLink(config, { fetchImpl, log: silentLog });
+  const result = await link.announce('g1', 'v1', { repeat: 2, volume: 0.15 });
+  assert.deepEqual(result, { ok: true, status: 'queued' });
+  assert.equal(calls[0].url, 'http://tts-bot:50036/internal/tts/announce');
+  assert.equal(calls[0].options.headers['X-TTS-Internal-Secret'], 'secret-value');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    guild_id: 'g1',
+    voice_channel_id: 'v1',
+    sound: 'cuckoo',
+    repeat: 2,
+    volume: 0.15,
+  });
+});
+
+test('announce: repeat/volumeは契約範囲に丸める', async () => {
+  const config = resolveTtsLinkConfig({
+    TTS_INTERNAL_API_URL: 'http://tts-bot:50036',
+    TTS_INTERNAL_API_SECRET: 'secret-value',
+  });
+  const { calls, fetchImpl } = fakeFetch([
+    { ok: true, status: 200, body: { status: 'queued' } },
+    { ok: true, status: 200, body: { status: 'queued' } },
+  ]);
+  const link = createTtsLink(config, { fetchImpl, log: silentLog });
+  await link.announce('g1', 'v1', { repeat: 99, volume: 1 });
+  await link.announce('g1', 'v1', { repeat: 0, volume: 0 });
+  assert.equal(JSON.parse(calls[0].options.body).repeat, 4);
+  assert.equal(JSON.parse(calls[0].options.body).volume, 0.3);
+  assert.equal(JSON.parse(calls[1].options.body).repeat, 1);
+  assert.equal(JSON.parse(calls[1].options.body).volume, 0.05);
+});
+
+test('announce: セッション無しは409 no_sessionをそのまま返す', async () => {
+  const config = resolveTtsLinkConfig({
+    TTS_INTERNAL_API_URL: 'http://tts-bot:50036',
+    TTS_INTERNAL_API_SECRET: 'secret-value',
+  });
+  const { calls, fetchImpl } = fakeFetch([
+    { ok: false, status: 409, body: { status: 'no_session' } },
+  ]);
+  const link = createTtsLink(config, { fetchImpl, log: silentLog });
+  const result = await link.announce('g1', 'v1', { repeat: 1, volume: 0.15 });
+  assert.deepEqual(result, { ok: false, status: 'no_session' });
+  assert.equal(calls.length, 1);
+});
+
+test('announce: 到達不可はunreachableで、リトライしない（二重再生防止）', async () => {
+  const config = resolveTtsLinkConfig({
+    TTS_INTERNAL_API_URL: 'http://tts-bot:50036',
+    TTS_INTERNAL_API_SECRET: 'secret-value',
+  });
+  const { calls, fetchImpl } = fakeFetch([new Error('ECONNREFUSED')]);
+  const link = createTtsLink(config, {
+    fetchImpl,
+    log: silentLog,
+    retryDelayMs: 0,
+  });
+  const result = await link.announce('g1', 'v1', { repeat: 3, volume: 0.15 });
+  assert.deepEqual(result, { ok: false, status: 'unreachable' });
+  assert.equal(calls.length, 1);
+});
+
+test('announce: env未設定ならdisabledで何も送らない', async () => {
+  const config = resolveTtsLinkConfig({});
+  const { calls, fetchImpl } = fakeFetch([]);
+  const link = createTtsLink(config, { fetchImpl, log: silentLog });
+  const result = await link.announce('g1', 'v1', { repeat: 1, volume: 0.15 });
+  assert.deepEqual(result, { ok: false, status: 'disabled' });
+  assert.equal(calls.length, 0);
+});
