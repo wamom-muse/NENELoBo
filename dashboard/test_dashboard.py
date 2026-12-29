@@ -233,6 +233,34 @@ class EntriesTest(unittest.TestCase):
         self.assertEqual(loaded[0]["players"][0]["difficulty"], "APPEND")
         self.assertEqual(loaded[0]["players"][0]["level"], 31)
 
+    def test_medley_pending_label_becomes_medley_entry(self):
+        # メドレーで反応しなかった画像（medley_pending）を手入力すると、
+        # 同じ投稿記録を持つメドレーエントリとして集計対象になる。
+        # 難易度不明のまま返り、bot 側の集計で判定合計から確定する
+        self.write_image("pending.png", {
+            "recognized_at": iso(NOW),
+            "results": [],
+            "discord": {"channel_id": "10", "message_id": "70",
+                        "original_message_id": "69", "author_id": USER,
+                        "guild_id": "555", "posted_at": iso(NOW),
+                        "format": "medley-card", "attachment_index": 1,
+                        "medley_pending": True},
+        }, label={
+            "image": "pending.png", "song_title": "Calc.",
+            "source": "manual",
+            "players": [{"difficulty": None, "perfect": 1290, "great": 5,
+                         "good": 0, "bad": 0, "miss": 0}],
+        })
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
+        self.assertEqual(len(loaded), 1)
+        entry = loaded[0]
+        self.assertEqual(entry["kind"], "medley")
+        self.assertEqual(entry["song_title"], "Calc.")
+        self.assertIsNone(entry["players"][0]["difficulty"])
+        self.assertEqual(entry["discord_records"][0]["channel_id"], "10")
+        self.assertEqual(entry["discord_records"][0]["author_id"], USER)
+
     def test_new_label_per_player_difficulty(self):
         self.write_image("new-label.png", {
             "recognized_at": iso(NOW),
