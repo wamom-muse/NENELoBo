@@ -39,6 +39,7 @@ import {
   buildBoardPayload,
   buildMyRankPayload,
   formatSongBoardContent,
+  maxPoints,
   formatMyRank,
   formatRankingMessage,
   formatReminderNotice,
@@ -1178,12 +1179,21 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       }
       const playersHash = cardPlayersHash(cardState);
       const recorded = state.cardDecorations[messageId];
-      if (recorded?.playersHash === playersHash) continue;
+      // 点数方式の切り替え前（旧満点）で装飾されたカードは、
+      // 内容が変わっていなくても新方式の点数で付け直す
+      const staleScoring = eligible.some(({ ranking }) => {
+        const existing = (cardState.event?.songs ?? [])
+          .find((song) => song?.title === ranking.songTitle);
+        return existing
+          && Math.abs(Number(existing.max_points ?? 0)
+            - maxPoints(ranking)) > 0.01;
+      });
+      if (recorded?.playersHash === playersHash && !staleScoring) continue;
       const existingTitles = (cardState.event?.songs ?? [])
         .map((song) => song?.title).filter(Boolean).sort();
       const eligibleTitles = eligible
         .map(({ ranking }) => ranking.songTitle).sort();
-      if (!recorded
+      if (!recorded && !staleScoring
           && JSON.stringify(existingTitles)
             === JSON.stringify(eligibleTitles)) {
         // 投稿時点で正しく装飾済み（順位は投稿時点の暫定値のまま）
