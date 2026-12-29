@@ -862,3 +862,39 @@ test('TTS連携: /child addで増えた子が既存部屋の上書きへ自動�
     fs.rmSync(world.dataDir, { recursive: true, force: true });
   }
 });
+
+test('部屋照会口: getTempVoiceRoom/listTempVoiceRoomsは生成部屋だけ返す', async () => {
+  const world = makeWorld();
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'owner' });
+    // 入口VC自体は生成部屋ではない
+    assert.equal(service.getTempVoiceRoom(world.guild.id, trigger.id), null);
+    assert.deepEqual(service.listTempVoiceRooms(world.guild.id), []);
+
+    await joinVoice(world, members.user1, trigger);
+    const [roomId, record] = Object.entries(service.state.tempVoices)[0];
+    const room = service.getTempVoiceRoom(world.guild.id, roomId);
+    assert.deepEqual(room, {
+      guildId: world.guild.id,
+      voiceChannelId: roomId,
+      textChannelId: record.textChannelId,
+      mode: 'owner',
+      ownerId: 'user1',
+    });
+    assert.deepEqual(service.listTempVoiceRooms(world.guild.id), [room]);
+    // 別ギルド・不明チャンネルは null / 空
+    assert.equal(service.getTempVoiceRoom('other-guild', roomId), null);
+    assert.equal(service.getTempVoiceRoom(world.guild.id, 'nope'), null);
+    assert.deepEqual(service.listTempVoiceRooms('other-guild'), []);
+    // 戻り値はコピー（書き換えても内部レコードに影響しない）
+    room.textChannelId = 'tampered';
+    assert.equal(
+      service.getTempVoiceRoom(world.guild.id, roomId).textChannelId,
+      record.textChannelId,
+    );
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
