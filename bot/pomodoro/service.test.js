@@ -136,6 +136,9 @@ class FakeClient extends EventEmitter {
 }
 
 class FakeInteraction {
+  // panelAction: パネルボタン、modalKind: 'custom' | 'config' のモーダル送信、
+  // button: セッションEmbedのボタン、subcommand: 旧サブコマンド指定を
+  // 等価なパネル操作へ翻訳する（既存テストの移行用）。
   constructor({
     subcommand = null,
     options = {},
@@ -144,6 +147,10 @@ class FakeInteraction {
     isAdmin = false,
     manageGuild = false,
     button = null,
+    panelAction = null,
+    prefs = { sound: 'cuckoo', statusMode: 'guild' },
+    modalKind = null,
+    fields = {},
     channel = null,
   } = {}) {
     this.guildId = 'g1';
@@ -159,18 +166,70 @@ class FakeInteraction {
       },
     };
     this.commandName = 'pomodoro';
-    this.customId = button ? `pomodoro:${button}:v1` : null;
+
+    if (subcommand === 'start') {
+      modalKind = 'custom';
+      prefs = {
+        sound: options.sound ?? 'cuckoo',
+        statusMode:
+          options.status == null ? 'guild' : options.status ? 'on' : 'off',
+      };
+      fields = {
+        work: options.work ?? '',
+        break: options.break ?? '',
+        long_break: options.long_break ?? '',
+        cycles: options.cycles ?? '',
+        volume: options.volume ?? '',
+      };
+    } else if (['pause', 'resume', 'skip', 'stop'].includes(subcommand)) {
+      panelAction = subcommand;
+    } else if (subcommand === 'status') {
+      panelAction = 'refresh';
+    } else if (subcommand === 'config') {
+      const textKeys = ['work_text', 'break_text', 'long_break_text', 'paused_text'];
+      if (textKeys.some((key) => options[key] != null)) {
+        modalKind = 'config';
+        fields = Object.fromEntries(
+          textKeys.map((key) => [key, options[key] ?? '🍅 集中中 {cycle}/{cycles}']),
+        );
+        // 触っていない欄は現在値と同じ扱いにするため、既定文面を入れる。
+        // ただし work_text 以外の既定はテスト側で上書きされる場合がある。
+        fields.break_text = options.break_text ?? '☕ 休憩中';
+        fields.long_break_text = options.long_break_text ?? '🌙 長休憩中';
+        fields.paused_text = options.paused_text ?? '⏸ 一時停止中';
+      } else if (options.channel_status != null) {
+        panelAction = 'config-toggle';
+      } else {
+        panelAction = 'config';
+      }
+    }
+
+    this.customId = button
+      ? `pomodoro:${button}:v1`
+      : panelAction
+        ? `pomodoro-panel:${panelAction}:${prefs.sound}:${prefs.statusMode}`
+        : modalKind
+          ? `pomodoro-panel-modal:${modalKind}:${prefs.sound}:${prefs.statusMode}`
+          : null;
+    this.fields = {
+      getTextInputValue: (id) =>
+        fields[id] == null ? '' : String(fields[id]),
+    };
     this.options = {
       getSubcommand: () => subcommand,
       getInteger: (name) => options[name] ?? null,
       getString: (name) => options[name] ?? null,
       getBoolean: (name) => options[name] ?? null,
     };
-    this.isButton = () => Boolean(button);
-    this.isChatInputCommand = () => !button;
+    this.isButton = () => Boolean(button || panelAction);
+    this.isModalSubmit = () => Boolean(modalKind);
+    this.isFromMessage = () => Boolean(modalKind);
+    this.isChatInputCommand = () => !button && !panelAction && !modalKind;
     this.replies = [];
     this.deferReplies = [];
     this.editReplies = [];
+    this.updates = [];
+    this.modals = [];
     this.followUps = [];
     this.deferUpdates = 0;
     this.replyMessage = null;
@@ -187,14 +246,21 @@ class FakeInteraction {
 
   async editReply(payload) {
     this.editReplies.push(payload);
-    if (this.channel && payload.embeds) {
-      this.replyMessage = await this.channel.send(payload);
-    }
     return this.replyMessage;
   }
 
   async fetchReply() {
     return this.replyMessage;
+  }
+
+  async update(payload) {
+    this.updates.push(payload);
+    return payload;
+  }
+
+  async showModal(modal) {
+    this.modals.push(modal);
+    return modal;
   }
 
   async deferUpdate() {
@@ -335,42 +401,13 @@ function seedSession(overrides = {}, optionOverrides = {}) {
   };
 }
 
-test('コマンド定義: サブコマンドと入力範囲', () => {
-  const [command] = buildPomodoroCommands();
+test('コマンド定義: 単一コマンドでサブコマンドなし（パネル方式）', () => {
+  const commands = buildPomodoroCommands();
+  assert.equal(commands.length, 1);
+  const [command] = commands;
   assert.equal(command.name, 'pomodoro');
-  const subs = Object.fromEntries(command.options.map((sub) => [sub.name, sub]));
-  assert.deepEqual(
-    Object.keys(subs).sort(),
-    ['config', 'pause', 'resume', 'skip', 'start', 'status', 'stop'],
-  );
-  const configOpts = Object.fromEntries(
-    subs.config.options.map((opt) => [opt.name, opt]),
-  );
-  assert.deepEqual(Object.keys(configOpts).sort(), [
-    'break_text',
-    'channel_status',
-    'long_break_text',
-    'paused_text',
-    'work_text',
-  ]);
-  assert.equal(configOpts.work_text.max_length, 100);
-  const startOpts = Object.fromEntries(
-    subs.start.options.map((opt) => [opt.name, opt]),
-  );
-  assert.equal(startOpts.work.min_value, 1);
-  assert.equal(startOpts.work.max_value, 180);
-  assert.match(startOpts.work.description, /一般は5分以上/);
-  assert.match(startOpts.break.description, /一般は3分以上/);
-  assert.match(startOpts.long_break.description, /一般は3分以上/);
-  assert.match(startOpts.cycles.description, /一般は4まで/);
-  assert.equal(startOpts.volume.min_value, 5);
-  assert.equal(startOpts.volume.max_value, 30);
-  assert.equal(startOpts.cycles.max_value, 12);
-  assert.deepEqual(
-    startOpts.sound.choices.map((choice) => choice.value),
-    ['cuckoo', 'none'],
-  );
-  assert.ok(startOpts.status, 'startにstatusオプションがある');
+  assert.equal(command.dm_permission, false);
+  assert.ok(!command.options || command.options.length === 0);
 });
 
 test('設定解決: 既定有効・無効化・ギルド絞り込み・TTS env再利用', () => {
@@ -437,12 +474,19 @@ test('start: セッション作成・Embed投稿・鳩1回・タイマー・保�
   ]);
   assert.equal(h.activeTimers().length, 1);
   assert.equal(h.activeTimers()[0].ms, MIN);
-  const embed = interaction.editReplies[0].embeds[0].data;
+  // パネルは実行中表示に更新される
+  assert.match(interaction.editReplies[0].content, /開始したよ/);
+  assert.match(
+    interaction.editReplies[0].embeds[0].data.description,
+    /集中中 1\/2サイクル目、残り <t:\d+:R>/,
+  );
+  // セッションEmbedはテキストチャンネルへ投稿される
+  const embedMessage = h.channel.messageMap.get(session.messageId);
+  const embed = embedMessage.payload.embeds[0].data;
   assert.match(embed.title, /集中中（1\/2/);
   assert.match(embed.description, /<t:\d+:R>/);
-  assert.equal(interaction.editReplies[0].content, undefined);
   // ボタンが付いている
-  const buttons = interaction.editReplies[0].components[0].components.map(
+  const buttons = embedMessage.payload.components[0].components.map(
     (button) => button.data.custom_id,
   );
   assert.deepEqual(buttons, [
@@ -463,7 +507,7 @@ test('start: VC外・重複・入力範囲外は弾く', async () => {
 
   const outside = h.interaction({ subcommand: 'start', voiceChannelId: null });
   await h.service.handleInteraction(outside);
-  assert.match(outside.replies[0].content, /VCに入ってから/);
+  assert.match(outside.editReplies[0].content, /VCに入ってから/);
   assert.deepEqual(h.service.state.sessions, {});
 
   const invalid = h.interaction({
@@ -471,7 +515,7 @@ test('start: VC外・重複・入力範囲外は弾く', async () => {
     options: { volume: 100 },
   });
   await h.service.handleInteraction(invalid);
-  assert.match(invalid.replies[0].content, /volume/);
+  assert.match(invalid.editReplies[0].content, /音量%/);
   assert.deepEqual(h.service.state.sessions, {});
 
   await h.service.handleInteraction(
@@ -479,7 +523,7 @@ test('start: VC外・重複・入力範囲外は弾く', async () => {
   );
   const duplicate = h.interaction({ subcommand: 'start', userId: 'u2' });
   await h.service.handleInteraction(duplicate);
-  assert.match(duplicate.replies[0].content, /もうポモドーロが動いてる/);
+  assert.match(duplicate.editReplies[0].content, /もうポモドーロが動いてる/);
   assert.equal(h.ttsCalls.length, 1);
 });
 
@@ -509,7 +553,7 @@ test('start: no_session / 到達不可なら音が出ない旨を警告、sound=
   });
   await muted.service.handleInteraction(i3);
   assert.equal(muted.ttsCalls.length, 0);
-  assert.equal(i3.editReplies[0].content, undefined);
+  assert.match(i3.editReplies[0].content, /^開始したよ。$/);
 });
 
 test('フェーズ切替: 通知投稿（開始者のみメンション）・Embed編集・鳩の回数・完了で削除', async () => {
@@ -668,20 +712,32 @@ test('stop: 開始者・管理者はVC外から可、他人は不可。音は鳴
   assert.deepEqual(h.service.state.sessions, {});
 });
 
-test('status: 状態Embedをephemeralで返す', async () => {
+test('status: パネル更新で現在の状態を表示する', async () => {
   const h = makeHarness();
   await h.start();
   const none = h.interaction({ subcommand: 'status' });
   await h.service.handleInteraction(none);
-  assert.match(none.editReplies[0].content, /動いてない/);
+  assert.match(none.updates[0].embeds[0].data.description, /動いてない/);
 
   await h.service.handleInteraction(
     h.interaction({ subcommand: 'start', options: { work: 25 } }),
   );
   const status = h.interaction({ subcommand: 'status', userId: 'u2' });
   await h.service.handleInteraction(status);
-  assert.match(status.editReplies[0].embeds[0].data.title, /集中中/);
-  assert.deepEqual(status.editReplies[0].components, []);
+  assert.match(
+    status.updates[0].embeds[0].data.description,
+    /集中中 1\/4サイクル目/,
+  );
+  // 実行中は開始系ボタンが無効、一時停止が有効
+  const buttons = status.updates[0].components.flatMap((row) =>
+    row.components.map((button) => button.data),
+  );
+  const byAction = Object.fromEntries(
+    buttons.map((button) => [button.custom_id.split(':')[1], button]),
+  );
+  assert.equal(byAction.start.disabled, true);
+  assert.equal(byAction.pause.disabled, false);
+  assert.equal(byAction.resume.disabled, true);
 });
 
 test('対象ギルド外ではコマンド登録も応答もしない', async () => {
@@ -690,7 +746,12 @@ test('対象ギルド外ではコマンド登録も応答もしない', async ()
   assert.deepEqual(h.registeredGuilds, []);
   const interaction = h.interaction({ subcommand: 'start' });
   await h.service.handleInteraction(interaction);
-  assert.equal(interaction.replies.length + interaction.deferReplies.length, 0);
+  assert.equal(
+    interaction.replies.length +
+      interaction.deferReplies.length +
+      interaction.deferUpdates,
+    0,
+  );
   assert.deepEqual(h.service.state.sessions, {});
 });
 
@@ -914,9 +975,23 @@ test('config: 表示は誰でも可、変更はManageGuildのみ、保存と即�
 
   const view = h.interaction({ subcommand: 'config', userId: 'u2' });
   await h.service.handleInteraction(view);
-  assert.match(view.replies[0].content, /表示: 有効/);
-  assert.match(view.replies[0].content, /🍅 集中中 \{cycle\}\/\{cycles\}/);
-  assert.match(view.replies[0].content, /権限はそろってる/);
+  const viewEmbed = view.updates[0].embeds[0].data;
+  const viewFields = Object.fromEntries(
+    viewEmbed.fields.map((field) => [field.name, field.value]),
+  );
+  assert.equal(viewFields['表示'], '有効');
+  assert.match(viewFields['集中中'], /🍅 集中中 \{cycle\}\/\{cycles\}/);
+  assert.match(viewFields['Botの権限'], /権限はそろってる/);
+  assert.match(viewEmbed.description, /閲覧のみ/);
+  // 非管理者は変更ボタンが無効
+  const viewButtons = view.updates[0].components[0].components.map(
+    (button) => button.data,
+  );
+  assert.equal(
+    viewButtons.find((button) => button.custom_id.includes('config-edit'))
+      .disabled,
+    true,
+  );
 
   const denied = h.interaction({
     subcommand: 'config',
@@ -934,8 +1009,15 @@ test('config: 表示は誰でも可、変更はManageGuildのみ、保存と即�
     options: { work_text: '集中！{cycle}/{cycles} {minutes}分' },
   });
   await h.service.handleInteraction(changed);
-  assert.match(changed.editReplies[0].content, /集中！\{cycle\}/);
+  assert.match(changed.editReplies[0].content, /設定を保存したよ/);
   assert.match(changed.editReplies[0].content, /進行中の1件にも反映/);
+  const changedFields = Object.fromEntries(
+    changed.editReplies[0].embeds[0].data.fields.map((field) => [
+      field.name,
+      field.value,
+    ]),
+  );
+  assert.match(changedFields['集中中'], /集中！\{cycle\}/);
   // 進行中セッションへ即時反映
   assert.equal(h.restCalls.at(-1).body.status, '集中！1/4 25分');
   assert.equal(
@@ -954,14 +1036,21 @@ test('config: 表示は誰でも可、変更はManageGuildのみ、保存と即�
   assert.equal(h.restCalls.at(-1).body.status, null);
   assert.equal(h.service.state.sessions['g1:v1'].channelStatus, false);
 
-  // 文面をdefaultで既定に戻す
+  // 文面をdefaultで既定に戻し、表示もトグルで有効へ戻す
   const reset = h.interaction({
     subcommand: 'config',
     userId: 'u3',
     manageGuild: true,
-    options: { work_text: 'default', channel_status: true },
+    options: { work_text: 'default' },
   });
   await h.service.handleInteraction(reset);
+  await h.service.handleInteraction(
+    h.interaction({
+      panelAction: 'config-toggle',
+      userId: 'u3',
+      manageGuild: true,
+    }),
+  );
   assert.equal(h.service.state.settings.g1.texts.work, undefined);
   assert.equal(h.restCalls.at(-1).body.status, '🍅 集中中 1/4');
 });
@@ -1180,8 +1269,8 @@ test('下限: 一般ユーザーは集中4分・休憩2分を拒否され、下�
   });
   await h.service.handleInteraction(rejectedWork);
   assert.deepEqual(h.service.state.sessions, {});
-  assert.match(rejectedWork.replies[0].content, /一般ユーザーは5分以上/);
-  assert.ok(rejectedWork.replies[0].flags, 'ephemeralで案内する');
+  assert.match(rejectedWork.editReplies[0].content, /一般ユーザーは5分以上/);
+  assert.equal(rejectedWork.deferUpdates, 1, 'パネル上で案内する');
 
   const rejectedBreak = h.interaction({
     subcommand: 'start',
@@ -1190,7 +1279,7 @@ test('下限: 一般ユーザーは集中4分・休憩2分を拒否され、下�
   });
   await h.service.handleInteraction(rejectedBreak);
   assert.deepEqual(h.service.state.sessions, {});
-  assert.match(rejectedBreak.replies[0].content, /一般ユーザーは3分以上/);
+  assert.match(rejectedBreak.editReplies[0].content, /一般ユーザーは3分以上/);
 
   const rejectedCycles = h.interaction({
     subcommand: 'start',
@@ -1199,8 +1288,8 @@ test('下限: 一般ユーザーは集中4分・休憩2分を拒否され、下�
   });
   await h.service.handleInteraction(rejectedCycles);
   assert.deepEqual(h.service.state.sessions, {});
-  assert.match(rejectedCycles.replies[0].content, /一般ユーザーは4まで/);
-  assert.ok(rejectedCycles.replies[0].flags, 'ephemeralで案内する');
+  assert.match(rejectedCycles.editReplies[0].content, /一般ユーザーは4まで/);
+  assert.equal(rejectedCycles.deferUpdates, 1, 'パネル上で案内する');
 
   const allowed = h.interaction({
     subcommand: 'start',
@@ -1260,4 +1349,236 @@ test('下限: 進行中の短時間セッションは復元で落とされない
   assert.equal(restored.cycles, 12);
   assert.equal(h.activeTimers().length, 1);
   assert.equal(h.activeTimers()[0].ms, MIN);
+});
+
+function panelButtons(payload) {
+  return Object.fromEntries(
+    payload.components
+      .flatMap((row) => row.components.map((button) => button.data))
+      .map((button) => [button.custom_id.split(':')[1], button]),
+  );
+}
+
+test('パネル: /pomodoro単体でephemeralパネル、状態別ボタン', async () => {
+  const h = makeHarness();
+  await h.start();
+
+  const panel = h.interaction({});
+  await h.service.handleInteraction(panel);
+  assert.equal(panel.replies.length, 1);
+  assert.ok(panel.replies[0].flags, 'ephemeral');
+  let buttons = panelButtons(panel.replies[0]);
+  assert.equal(buttons.start.disabled, false);
+  assert.equal(buttons.custom.disabled, false);
+  assert.equal(buttons.pause.disabled, true);
+  assert.equal(buttons.config.disabled, false);
+  assert.match(buttons['toggle-sound'].label, /鳩時計/);
+
+  // VC外では開始系が無効、設定は閲覧できる
+  const outside = h.interaction({ voiceChannelId: null });
+  await h.service.handleInteraction(outside);
+  buttons = panelButtons(outside.replies[0]);
+  assert.equal(buttons.start.disabled, true);
+  assert.equal(buttons.custom.disabled, true);
+  assert.equal(buttons.config.disabled, false);
+  assert.match(
+    outside.replies[0].embeds[0].data.description,
+    /VCに入ってから開始/,
+  );
+});
+
+test('パネル: トグルがcustomIdに保持され開始に適用される', async () => {
+  const h = makeHarness();
+  await h.start();
+
+  const toggleSound = h.interaction({ panelAction: 'toggle-sound' });
+  await h.service.handleInteraction(toggleSound);
+  let buttons = panelButtons(toggleSound.updates[0]);
+  assert.match(buttons['toggle-sound'].label, /なし/);
+  assert.match(buttons.start.custom_id, /:none:guild$/);
+
+  const toggleStatus = h.interaction({
+    panelAction: 'toggle-status',
+    prefs: { sound: 'none', statusMode: 'guild' },
+  });
+  await h.service.handleInteraction(toggleStatus);
+  buttons = panelButtons(toggleStatus.updates[0]);
+  assert.match(buttons.start.custom_id, /:none:on$/);
+
+  // 音なし・表示ONで開始（鳩は鳴らず、ステータスは設定される）
+  const start = h.interaction({
+    panelAction: 'start',
+    prefs: { sound: 'none', statusMode: 'on' },
+  });
+  await h.service.handleInteraction(start);
+  const session = h.service.state.sessions['g1:v1'];
+  assert.ok(session);
+  assert.equal(session.sound, 'none');
+  assert.equal(session.channelStatus, true);
+  assert.equal(session.channelStatusExplicit, true);
+  assert.equal(h.ttsCalls.length, 0);
+  assert.equal(h.restCalls.length, 1);
+  buttons = panelButtons(start.editReplies[0]);
+  assert.equal(buttons.start.disabled, true);
+  assert.equal(buttons.pause.disabled, false);
+  assert.equal(buttons['toggle-sound'].disabled, true);
+});
+
+test('パネル: カスタム開始モーダルの表示・パースエラー・制限', async () => {
+  const h = makeHarness();
+  await h.start();
+
+  const open = h.interaction({ panelAction: 'custom' });
+  await h.service.handleInteraction(open);
+  assert.equal(open.modals.length, 1);
+  const modal = open.modals[0].toJSON();
+  assert.match(modal.custom_id, /^pomodoro-panel-modal:custom:/);
+  assert.equal(modal.components.length, 5);
+  assert.equal(
+    modal.components[0].components[0].value,
+    '25',
+    '既定値が初期表示される',
+  );
+
+  // 数値でない入力はephemeralで理由を返し、開始しない
+  const bad = h.interaction({
+    modalKind: 'custom',
+    fields: { work: 'abc', break: '5', long_break: '15', cycles: '4', volume: '15' },
+  });
+  await h.service.handleInteraction(bad);
+  assert.match(bad.replies[0].content, /整数で入力/);
+  assert.ok(bad.replies[0].flags, 'ephemeral');
+  assert.deepEqual(h.service.state.sessions, {});
+
+  // 一般ユーザーの制限違反も開始しない
+  const limited = h.interaction({
+    modalKind: 'custom',
+    userId: 'u2',
+    fields: { work: '1', break: '5', long_break: '15', cycles: '4', volume: '15' },
+  });
+  await h.service.handleInteraction(limited);
+  assert.match(limited.editReplies[0].content, /一般ユーザーは5分以上/);
+  assert.deepEqual(h.service.state.sessions, {});
+
+  // 正常なカスタム値で開始できる
+  const ok = h.interaction({
+    modalKind: 'custom',
+    userId: 'u2',
+    fields: { work: '50', break: '10', long_break: '20', cycles: '2', volume: '10' },
+  });
+  await h.service.handleInteraction(ok);
+  const session = h.service.state.sessions['g1:v1'];
+  assert.equal(session.workMinutes, 50);
+  assert.equal(session.cycles, 2);
+  assert.equal(session.volumePercent, 10);
+  assert.match(ok.editReplies[0].content, /開始したよ/);
+});
+
+test('パネル: 設定ビューの権限別表示・トグル・文面編集・既定に戻す', async () => {
+  const h = makeHarness();
+  await h.start();
+
+  // 非管理者は閲覧のみ（変更ボタン無効、モーダルも開けない）
+  const view = h.interaction({ panelAction: 'config', userId: 'u2' });
+  await h.service.handleInteraction(view);
+  let buttons = panelButtons(view.updates[0]);
+  assert.equal(buttons['config-toggle'].disabled, true);
+  assert.equal(buttons['config-edit'].disabled, true);
+  assert.equal(buttons.back.disabled, false);
+
+  const deniedEdit = h.interaction({ panelAction: 'config-edit', userId: 'u2' });
+  await h.service.handleInteraction(deniedEdit);
+  assert.equal(deniedEdit.modals.length, 0);
+  assert.match(deniedEdit.replies[0].content, /ManageGuild/);
+
+  const deniedToggle = h.interaction({
+    panelAction: 'config-toggle',
+    userId: 'u2',
+  });
+  await h.service.handleInteraction(deniedToggle);
+  assert.match(deniedToggle.replies[0].content, /ManageGuild/);
+  assert.deepEqual(h.service.state.settings, {});
+
+  // 管理者は文面編集モーダルを開ける（現在値が初期表示）
+  const open = h.interaction({
+    panelAction: 'config-edit',
+    userId: 'u3',
+    manageGuild: true,
+  });
+  await h.service.handleInteraction(open);
+  assert.equal(open.modals.length, 1);
+  assert.equal(open.modals[0].toJSON().components.length, 4);
+  assert.match(
+    open.modals[0].toJSON().components[0].components[0].value,
+    /集中中/,
+  );
+
+  const edit = h.interaction({
+    modalKind: 'config',
+    userId: 'u3',
+    manageGuild: true,
+    fields: {
+      work_text: '作業中 {cycle}/{cycles}',
+      break_text: '☕ 休憩中',
+      long_break_text: '🌙 長休憩中',
+      paused_text: '⏸ 一時停止中',
+    },
+  });
+  await h.service.handleInteraction(edit);
+  assert.equal(h.service.state.settings.g1.texts.work, '作業中 {cycle}/{cycles}');
+  assert.equal(h.service.state.settings.g1.texts.break, undefined, '未変更欄は保存しない');
+  assert.match(edit.editReplies[0].content, /設定を保存したよ/);
+
+  // トグルで無効化、既定に戻すで全て初期化
+  const toggle = h.interaction({
+    panelAction: 'config-toggle',
+    userId: 'u3',
+    manageGuild: true,
+  });
+  await h.service.handleInteraction(toggle);
+  assert.equal(h.service.state.settings.g1.channelStatus, false);
+
+  const reset = h.interaction({
+    panelAction: 'config-reset',
+    userId: 'u3',
+    manageGuild: true,
+  });
+  await h.service.handleInteraction(reset);
+  assert.equal(h.service.state.settings.g1.channelStatus, true);
+  assert.deepEqual(h.service.state.settings.g1.texts, {});
+  buttons = panelButtons(reset.editReplies[0]);
+  assert.equal(buttons['config-toggle'].disabled, false);
+});
+
+test('パネル: 操作権限判定（VC外からの偽装ボタンは効かない）', async () => {
+  const h = makeHarness();
+  await h.start();
+  await h.service.handleInteraction(h.interaction({ panelAction: 'start' }));
+  const session = h.service.state.sessions['g1:v1'];
+  assert.ok(session);
+
+  // VC外の他人が一時停止ボタンを押しても止まらない
+  const outsider = h.interaction({
+    panelAction: 'pause',
+    userId: 'u9',
+    voiceChannelId: null,
+  });
+  await h.service.handleInteraction(outsider);
+  assert.equal(session.paused, false);
+  assert.match(outsider.editReplies[0].content, /VCに入ってから/);
+
+  // 同じVCのメンバーはパネルから一時停止・再開できる
+  const pause = h.interaction({ panelAction: 'pause', userId: 'u2' });
+  await h.service.handleInteraction(pause);
+  assert.equal(session.paused, true);
+  assert.match(pause.editReplies[0].content, /一時停止した/);
+  let buttons = panelButtons(pause.editReplies[0]);
+  assert.equal(buttons.resume.disabled, false);
+  assert.equal(buttons.pause.disabled, true);
+
+  const resume = h.interaction({ panelAction: 'resume', userId: 'u2' });
+  await h.service.handleInteraction(resume);
+  assert.equal(session.paused, false);
+  buttons = panelButtons(resume.editReplies[0]);
+  assert.equal(buttons.pause.disabled, false);
 });

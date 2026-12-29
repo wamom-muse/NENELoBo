@@ -31,11 +31,11 @@ export const DEFAULT_OPTIONS = {
 // 絶対下限は1分（デバッグ用の短時間運転）。ただし一般ユーザーは
 // PUBLIC_MINIMUM_MINUTES 未満を使えない（validateStartOptions 参照）。
 export const OPTION_LIMITS = {
-  workMinutes: { min: 1, max: 180, label: 'work（集中）' },
-  breakMinutes: { min: 1, max: 60, label: 'break（休憩）' },
-  longBreakMinutes: { min: 1, max: 120, label: 'long_break（長休憩）' },
-  cycles: { min: 1, max: 12, label: 'cycles（サイクル数）' },
-  volumePercent: { min: 5, max: 30, label: 'volume（音量%）' },
+  workMinutes: { min: 1, max: 180, label: '集中' },
+  breakMinutes: { min: 1, max: 60, label: '休憩' },
+  longBreakMinutes: { min: 1, max: 120, label: '長休憩' },
+  cycles: { min: 1, max: 12, label: 'サイクル数' },
+  volumePercent: { min: 5, max: 30, label: '音量%' },
 };
 
 export const SOUND_CHOICES = ['cuckoo', 'none'];
@@ -57,7 +57,7 @@ export function canUseExtendedSettings(actor) {
 }
 
 /**
- * /pomodoro start の入力を検証し、既定値を埋めた options を返す。
+ * パネルからの開始入力を検証し、既定値を埋めた options を返す。
  * 未指定（null/undefined）は既定値。範囲外・非整数はエラーにする
  * （コマンド定義側の min/max と二重に守る）。
  * allowExtendedSettings が false（一般ユーザー）のときは
@@ -100,7 +100,7 @@ export function validateStartOptions(input = {}, { allowExtendedSettings = false
 
   if (input.sound != null) {
     if (!SOUND_CHOICES.includes(input.sound)) {
-      errors.push(`sound は ${SOUND_CHOICES.join(' / ')} のどちらかで指定してね`);
+      errors.push(`音は ${SOUND_CHOICES.join(' / ')} のどちらかで指定してね`);
     } else {
       options.sound = input.sound;
     }
@@ -108,7 +108,7 @@ export function validateStartOptions(input = {}, { allowExtendedSettings = false
 
   if (input.channelStatus != null) {
     if (typeof input.channelStatus !== 'boolean') {
-      errors.push('status は true / false で指定してね');
+      errors.push('ステータス表示は true / false で指定してね');
     } else {
       options.channelStatus = input.channelStatus;
     }
@@ -161,7 +161,7 @@ export function createSession({
     sound: options.sound,
     volumePercent: options.volumePercent,
     // ステータス表示の有効/無効（開始時に解決済みの boolean）。
-    // channelStatusExplicit は start で明示指定されたか
+    // channelStatusExplicit は開始時に明示指定されたか
     // （ギルド設定変更の即時反映は明示なしのセッションだけに効く）。
     channelStatus: options.channelStatus ?? true,
     channelStatusExplicit: Boolean(options.channelStatusExplicit),
