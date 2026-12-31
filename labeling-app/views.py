@@ -12,20 +12,21 @@ from pathlib import Path
 from flask import jsonify, render_template_string, request, send_from_directory
 
 from auth import actor
+import boxes as label_boxes
 from discord_edit import sync_card_state_edit, sync_message
 from evaluation import evaluate_pairs, load_pairs, replay_pairs
 import label_format
 from state import (
     AUDIT_LOG_PATH, CLAIM_TTL_SECONDS, DISCARDED_DIR, IMAGE_EXTS,
     IMAGES_DIR, JST, MEDIUM_DIR, MUSICS_JSON, REPLAY_MAX, RESULT_CALC_URL,
-    SKIP_TTL_SECONDS, THUMBS_DIR, _claims, _evaluate_cache, _skipped,
-    _state_lock, _thumb_lock, _tier_cache,
+    SKIP_TTL_SECONDS, THUMBS_DIR, _boxes_queue_cache, _claims,
+    _evaluate_cache, _skipped, _state_lock, _thumb_lock, _tier_cache,
 )
 from store import (
-    _cached_list_images, _purge_claims_locked, append_audit, label_version,
-    list_images, load_not_result, load_prediction, prediction_path,
-    release_claim, safe_image_path, save_not_result, sidecar_path,
-    total_notes_map,
+    _cached_list_images, _purge_claims_locked, append_audit, boxes_draft_path,
+    boxes_path, boxes_version, label_version, list_images, load_json_file,
+    load_not_result, load_prediction, prediction_path, release_claim,
+    safe_image_path, save_not_result, sidecar_path, total_notes_map,
 )
 from templates import INDEX_HTML
 
@@ -440,6 +441,204 @@ def get_prediction(name):
     return jsonify({"has_prediction": True, "prediction": pred})
 
 
+def _image_size(name):
+    """原画像の (width, height)。読めなければ (None, None)。
+
+    下書きが切り抜き基準座標のときの変換にだけ使う。
+    """
+    p = safe_image_path(name)
+    if p is None:
+        return None, None
+    try:
+        from PIL import Image
+        with Image.open(p) as im:
+            return im.size
+    except Exception:
+        return None, None
+
+
+def get_boxes(name):
+    """保存済み矩形と自動生成下書きを返す。座標は原画像正規化値。"""
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    saved = load_json_file(boxes_path(name))
+    width, height = _image_size(name)
+    draft = label_boxes.extract_draft(
+        load_json_file(boxes_draft_path(name)), load_prediction(name),
+        width, height)
+    return jsonify({
+        "coordinate_space": label_boxes.COORDINATE_SPACE,
+        "saved": saved,
+        "draft": draft,
+        "version": boxes_version(name),
+    })
+
+
+def save_boxes(name):
+    """矩形を保存する。下書きと完全一致なら auto-confirmed として記録。"""
+    if safe_image_path(name) is None:
+        return jsonify({"error": "not found"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    if "base_version" in body and body.get("base_version") != boxes_version(name):
+        return jsonify({
+            "error": "他の人が先に保存しました。再読み込みしてください",
+            "current_version": boxes_version(name),
+        }), 409
+    try:
+        boxes = label_boxes.normalize_boxes(body.get("boxes"))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    width, height = _image_size(name)
+    draft = label_boxes.extract_draft(
+        load_json_file(boxes_draft_path(name)), load_prediction(name),
+        width, height)
+    confirmed_draft = bool(draft) and label_boxes.boxes_equal(
+        boxes, draft["boxes"])
+    for b in boxes:
+        # 下書きそのまま確定した分は auto、手で触った分は manual。
+        # クライアントが付けた source は下書き一致の場合だけ尊重する
+        b["source"] = "auto" if confirmed_draft else "manual"
+    old = load_json_file(boxes_path(name))
+    a = actor()
+    record = {
+        "image": name,
+        "coordinate_space": label_boxes.COORDINATE_SPACE,
+        "boxes": boxes,
+        "source": "auto-confirmed" if confirmed_draft else "manual",
+        "updated_at": datetime.now(JST).isoformat(timespec="seconds"),
+    }
+    if a.get("id"):
+        record["updated_by"] = {
+            "id": str(a["id"]), "username": a.get("username") or ""}
+    path = boxes_path(name)
+    tmp = path.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(record, f, ensure_ascii=False, indent=2)
+    tmp.rename(path)
+    append_audit("boxes_save", name, old=old, new=record)
+    return jsonify({"ok": True, "saved": record,
+                    "version": boxes_version(name)})
+
+
+def _boxes_queue_item(item):
+    """座標キューの優先度判定（キャッシュ付き）。
+
+    優先理由: 予測とラベルの不一致 / 例外レイアウト
+    （portrait・multi・versus）。下書きがあるものは確認だけで済む。
+    """
+    name = item["name"]
+
+    def stamp(path):
+        try:
+            st = path.stat()
+            return (st.st_mtime, st.st_size)
+        except OSError:
+            return None
+
+    key = (stamp(sidecar_path(name)), stamp(prediction_path(name)),
+           stamp(boxes_draft_path(name)), stamp(IMAGES_DIR / name))
+    cached = _boxes_queue_cache.get(name)
+    if cached and cached[0] == key:
+        return cached[1]
+    label = load_json_file(sidecar_path(name)) if item["labeled"] else None
+    prediction = load_prediction(name)
+    width, height = _image_size(name)
+    draft = label_boxes.extract_draft(
+        load_json_file(boxes_draft_path(name)), prediction, width, height)
+    reasons = []
+    mismatch = label_boxes.prediction_mismatch(label, prediction)
+    if mismatch:
+        reasons.append("不一致")
+    results = (prediction or {}).get("results")
+    rows = [r for r in results if isinstance(r, dict)] \
+        if isinstance(results, list) else []
+    players = label.get("players") if isinstance(label, dict) else None
+    if len(rows) > 1 or (isinstance(players, list) and len(players) > 1):
+        reasons.append("multi")
+    if label_format.has_versus_signal(prediction or {}) or \
+            label_format.has_versus_signal(label or {}):
+        reasons.append("versus")
+    if width and height and height > width:
+        reasons.append("portrait")
+    if not item["labeled"]:
+        reasons.append("未ラベル")
+    result = {
+        "name": name,
+        "labeled": item["labeled"],
+        "has_prediction": item["has_prediction"],
+        "cached": item.get("cached", False),
+        "has_draft": bool(draft),
+        "mismatch": bool(mismatch),
+        "exception": any(r in reasons
+                         for r in ("multi", "versus", "portrait")),
+        "reasons": reasons,
+        "ocr_at": item.get("ocr_at"),
+    }
+    _boxes_queue_cache[name] = (key, result)
+    return result
+
+
+def api_boxes_queue():
+    """座標未入力の優先キュー。
+
+    オーナー: 不一致・例外レイアウト（難しいもの）を先に。
+    鯖民: 下書き確認だけで済むもの・整合性OK（特定しやすいもの）を先に。
+    既存ラベリングキューの役割割り当てと同じ考え方。
+    """
+    try:
+        limit = int(request.args.get("limit", 50))
+    except ValueError:
+        limit = 50
+    limit = max(1, min(limit, 500))
+    a = actor()
+    uid = str(a.get("id") or "")
+    not_result = load_not_result()
+    now = time.monotonic()
+    with _state_lock:
+        _purge_claims_locked(now)
+        claims = dict(_claims)
+        skipped = set(_skipped.get(uid, {}))
+    items_all = _cached_list_images()
+    total = len(items_all)
+    done = sum(1 for i in items_all if i.get("has_boxes"))
+    queue = []
+    for item in items_all:
+        name = item["name"]
+        if item.get("has_boxes") or name in not_result:
+            continue
+        claim = claims.get(name)
+        if claim and claim["user_id"] != uid:
+            continue
+        entry = dict(_boxes_queue_item(item))
+        entry["claimed_by_me"] = bool(claim and claim["user_id"] == uid)
+        entry["skipped"] = name in skipped
+        queue.append(entry)
+
+    def hard_rank(e):
+        # 不一致・例外レイアウトが最優先、次に未ラベル
+        if e["mismatch"] or e["exception"]:
+            return 0
+        return 2 if e["labeled"] else 1
+
+    def easy_rank(e):
+        # 下書きあり（確認だけ）→ 整合性OK → それ以外
+        if e["has_draft"]:
+            return 0
+        return 2 if (e["mismatch"] or e["exception"]) else 1
+
+    rank = hard_rank if a.get("role") == "owner" else easy_rank
+    queue.sort(key=lambda e: (
+        rank(e), e["skipped"],
+        e["ocr_at"] if e["ocr_at"] is not None else float("inf"),
+        e["name"]))
+    return jsonify({
+        "total": total,
+        "boxes_done": done,
+        "queue": queue[:limit],
+        "queue_total": len(queue),
+    })
+
+
 def get_label(name):
     if safe_image_path(name) is None:
         return jsonify({"error": "not found"}), 404
@@ -648,7 +847,8 @@ def _safe_path_in(directory, name):
 def _move_image_files(name, src, dst):
     # 画像本体とサイドカー（ラベル・予測）を一緒に移動する
     dst.mkdir(parents=True, exist_ok=True)
-    for fname in (name, name + ".json", name + ".ocr.json"):
+    for fname in (name, name + ".json", name + ".ocr.json",
+                  name + ".boxes.json", name + ".boxes-draft.json"):
         s = src / fname
         if s.exists():
             s.rename(dst / fname)
@@ -788,6 +988,9 @@ ROUTES = [
     ("/medium/<name>", 'serve_medium', serve_medium, None),
     ("/api/titles", 'api_titles', api_titles, None),
     ("/api/predictions/<name>", 'get_prediction', get_prediction, None),
+    ("/api/boxes-queue", 'api_boxes_queue', api_boxes_queue, None),
+    ("/api/boxes/<name>", 'get_boxes', get_boxes, ["GET"]),
+    ("/api/boxes/<name>", 'save_boxes', save_boxes, ["POST"]),
     ("/api/labels/<name>", 'get_label', get_label, ["GET"]),
     ("/api/labels/<name>", 'save_label', save_label, ["POST"]),
     ("/api/labels/<name>", 'delete_label', delete_label, ["DELETE"]),
