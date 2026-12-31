@@ -430,8 +430,14 @@ export function aggregateRanking(
     }
     let user = byUser.get(candidate.userId);
     if (!user) {
-      user = { userId: candidate.userId, best: {} };
+      user = { userId: candidate.userId, best: {}, postedDifficulties: new Set() };
       byUser.set(candidate.userId, user);
+    }
+    // 期間中に実際に投稿された難易度（台帳の過去ベストは除く）。
+    // 新曲チャレンジEXPの付与判定に使う。自己ベストでなくても
+    // 投稿自体が対象なら数える。
+    if (!candidate.fromLedger) {
+      user.postedDifficulties.add(candidate.difficulty);
     }
     const current = user.best[candidate.difficulty];
     if (!current || candidate.points > current.points + 1e-9) {
@@ -450,6 +456,7 @@ export function aggregateRanking(
       apCount: bestList.filter((c) => c.ap).length,
       fcCount: bestList.filter((c) => c.fc && !c.ap).length,
       postedCount: bestList.length,
+      postedDifficulties: [...user.postedDifficulties],
       reachedMs: Math.max(...bestList.map((c) => c.postedMs)),
     };
   });
