@@ -22,7 +22,11 @@ import fetch from 'node-fetch';
 import { resetSpoilerRoleAndChannel, setMysekaiChannel } from '../events.js';
 import { registerGuildCommandProvider } from '../guild-commands.js';
 import { buildAnnouncementCommands } from './commands.js';
-import { fetchRankingEntries } from './dashboard-client.js';
+import {
+  fetchRankingEntries,
+  syncRankingGuilds,
+  syncUserDirectory,
+} from './dashboard-client.js';
 import {
   clearEventDecorationProvider,
   setEventDecorationProvider,
@@ -34,6 +38,7 @@ import {
   applyEventCandidates,
   buildEventSongDecoration,
   eventCandidateForPlayer,
+  fallbackDisplayName,
   boardDescription,
   boardDisplayRows,
   buildBoardPayload,
@@ -70,6 +75,11 @@ const MAX_ACTION_ATTEMPTS = 10;
 const PENDING_SONG_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const RANKING_FETCH_INTERVAL_MS = 2 * 60 * 1000;
 const REMINDER_BEFORE_MS = 24 * 60 * 60 * 1000;
+// ユーザー一覧（メンバー全取得）の同期間隔と失敗時リトライ
+const MEMBER_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const MEMBER_SYNC_RETRY_MS = 60 * 60 * 1000;
+// Discord API エラー: Unknown Member（脱退確定）
+const UNKNOWN_MEMBER_CODE = 10007;
 
 function announcementPostText(announcement) {
   const title = plainAnnouncementTitle(announcement.title);
@@ -85,6 +95,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   const loadSongIndexFn = deps.loadSongIndexFn
     || (() => loadSongIndex(config.assetsDir));
   const fetchRankingEntriesFn = deps.fetchRankingEntriesFn || fetchRankingEntries;
+  const syncRankingGuildsFn = deps.syncRankingGuildsFn || syncRankingGuilds;
+  const syncUserDirectoryFn = deps.syncUserDirectoryFn || syncUserDirectory;
   const registerGuildCommandsFn = deps.registerGuildCommandsFn
     || registerGuildCommandProvider;
   const store = deps.store
@@ -102,6 +114,12 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   let dmQueueInFlight = null;
   const rankingLastFetchedAt = new Map();
   const rankingRowsCache = new Map(); // rankingId -> rows
+  // dashboard 同期の状態。許可リストは内容が変わったときだけ送り、
+  // メンバー一覧はギルドごとに次回同期時刻を持つ
+  let lastGuildSyncHash = null;
+  const memberSyncDueAt = new Map(); // guildId -> ms
+  // 一時的な取得失敗時に使う前回表示名（guildId:userId -> name）
+  const lastKnownNames = new Map();
   const fetchBoardImageFn = deps.fetchBoardImageFn || null;
   // リザルトカード状態（bot / labeling-app 共有）。手入力修正で
   // 対象曲になったカードへイベント装飾を付け直すために読む
@@ -149,6 +167,82 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       ?? await client.channels.fetch(channelId).catch(() => null);
   }
 
+  // ---- dashboard 同期（台帳の許可リスト・ユーザー一覧） ----
+  // 正は bot 側設定とメンバー一覧。失敗しても bot 本体は止めず、
+  // 次回 tick で再試行する。
+
+  function rankingEnabledGuilds() {
+    return targetGuildIds()
+      .map((guildId) => ({ guildId, settings: store.guildSettings(guildId) }))
+      .filter(({ settings }) => settings.ranking.enabled)
+      .map(({ guildId, settings }) => ({
+        guildId,
+        resultChannelId: settings.ranking.resultChannelId ?? null,
+      }));
+  }
+
+  async function syncDashboardGuilds() {
+    const guilds = rankingEnabledGuilds();
+    const hash = JSON.stringify(guilds);
+    if (hash === lastGuildSyncHash) return true;
+    try {
+      const ok = await syncRankingGuildsFn(guilds, { env: config.env });
+      if (ok) lastGuildSyncHash = hash;
+      return ok;
+    } catch (err) {
+      logger.error(
+        '[announcement-ranking] ランキング有効ギルド同期に失敗:', err);
+      return false;
+    }
+  }
+
+  async function syncGuildMembers(guildId) {
+    const guild = client.guilds.cache.get(guildId)
+      ?? await client.guilds.fetch(guildId);
+    // 全メンバー取得。失敗・部分取得では同期しない
+    // （脱退と誤認して present を一斉に落とさないため）
+    const fetched = await guild.members.fetch();
+    if (!fetched || typeof fetched.values !== 'function') {
+      throw new Error('メンバー一覧を取得できませんでした');
+    }
+    const members = [...fetched.values()]
+      .filter((member) => !member.user?.bot)
+      .map((member) => ({
+        userId: String(member.id ?? member.user?.id ?? ''),
+        displayName: member.displayName || null,
+        username: member.user?.username || null,
+      }))
+      .filter((member) => member.userId);
+    if (!members.length) {
+      throw new Error('メンバー一覧が空でした');
+    }
+    for (const member of members) {
+      const name = member.displayName || member.username;
+      if (name) lastKnownNames.set(`${guildId}:${member.userId}`, name);
+    }
+    const ok = await syncUserDirectoryFn(
+      guildId, members, { env: config.env });
+    if (!ok) throw new Error('ユーザー一覧の同期に失敗しました');
+    return true;
+  }
+
+  async function maybeSyncDashboard() {
+    await syncDashboardGuilds();
+    const now = nowFn();
+    for (const { guildId } of rankingEnabledGuilds()) {
+      if (now < (memberSyncDueAt.get(guildId) ?? 0)) continue;
+      try {
+        await syncGuildMembers(guildId);
+        memberSyncDueAt.set(guildId, now + MEMBER_SYNC_INTERVAL_MS);
+      } catch (err) {
+        logger.error(
+          `[announcement-ranking] ユーザー一覧同期に失敗 (${guildId}):`,
+          err);
+        memberSyncDueAt.set(guildId, now + MEMBER_SYNC_RETRY_MS);
+      }
+    }
+  }
+
   // ---- 連動アクション ----
 
   async function runAnnouncementPost(guildId, settings, announcement) {
@@ -171,10 +265,18 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   async function runBroadcast(guildId, settings, announcement, broadcast) {
     const jstYear = new Date(announcement.startAt + 9 * 60 * 60 * 1000)
       .getUTCFullYear();
-    const startMs = Date.UTC(
+    let startMs = Date.UTC(
       jstYear, broadcast.month - 1, broadcast.day,
       broadcast.hour - 9, broadcast.minute,
     );
+    // 年末に翌年1月の放送が告知されると同年計算では約1年前になる。
+    // お知らせ時刻より大きく過去なら翌年の放送として扱う
+    if (startMs < announcement.startAt - 30 * 24 * 60 * 60 * 1000) {
+      startMs = Date.UTC(
+        jstYear + 1, broadcast.month - 1, broadcast.day,
+        broadcast.hour - 9, broadcast.minute,
+      );
+    }
     if (startMs <= nowFn()) return null; // 過ぎた放送は作らない
     const guild = await client.guilds.fetch(guildId);
     // 作成後の投稿失敗で再試行してもイベントを重複作成しない
@@ -823,11 +925,27 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     }
     for (const userId of userIds) {
       let member = guild?.members?.cache?.get?.(userId) ?? null;
+      let departed = false;
       if (!member && guild?.members?.fetch) {
-        member = await guild.members.fetch(userId).catch(() => null);
+        member = await guild.members.fetch(userId).catch((err) => {
+          // Unknown Member は脱退確定。それ以外は一時的な
+          // 取得失敗として前回表示名を使う
+          if (err?.code === UNKNOWN_MEMBER_CODE) departed = true;
+          return null;
+        });
       }
       const name = member?.displayName || member?.user?.username;
-      names.set(userId, name || `参加者${String(userId).slice(-4)}`);
+      const key = `${guildId}:${userId}`;
+      if (name) {
+        lastKnownNames.set(key, name);
+        names.set(userId, name);
+      } else if (departed) {
+        lastKnownNames.delete(key);
+        names.set(userId, fallbackDisplayName(userId));
+      } else {
+        names.set(
+          userId, lastKnownNames.get(key) || fallbackDisplayName(userId));
+      }
     }
     return names;
   }
@@ -1346,6 +1464,13 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   async function tick() {
     if (tickInFlight) return tickInFlight;
     tickInFlight = (async () => {
+      // 台帳の許可リスト・ユーザー一覧同期（失敗しても止めない）。
+      // 起動直後の tick で初回同期が走り、設定変更も次回 tick
+      // （最大1分）で追随する
+      await maybeSyncDashboard().catch((err) => {
+        logger.error(
+          '[announcement-ranking] dashboard 同期に失敗:', err);
+      });
       await resolvePendingSongs();
       await refreshRankings();
     })().finally(() => {
@@ -1445,6 +1570,11 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     }
     await interaction.update(
       buildSettingsPanel(store.guildSettings(guildId), selectedTarget, note));
+    // ランキングON/OFFやリザルトチャンネル変更を台帳許可リストへ
+    // 即時反映する（失敗しても次回 tick で再試行）
+    maybeSyncDashboard().catch((err) => {
+      logger.error('[announcement-ranking] dashboard 同期に失敗:', err);
+    });
   }
 
   /**
@@ -1766,6 +1896,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     eventDecorationForResult,
     reconcileResultCards,
     tick,
+    // テスト・運用確認用
+    maybeSyncDashboard,
+    resolveDisplayNames,
     store,
   };
 }

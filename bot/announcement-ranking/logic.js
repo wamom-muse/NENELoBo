@@ -1,5 +1,6 @@
 // お知らせ連動・新曲チャレンジの純粋ロジック。
 // Discord / ファイル / HTTP には依存せず、単体テストで仕様を固定する。
+import { createHash } from 'node:crypto';
 
 export const DIFFICULTIES = [
   'EASY', 'NORMAL', 'HARD', 'EXPERT', 'MASTER', 'APPEND',
@@ -32,6 +33,18 @@ export const ACTION_LABELS = {
 
 const COUNT_KEYS = ['perfect', 'great', 'good', 'bad', 'miss'];
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/**
+ * 脱退済み・未知ユーザーの表示名。ユーザーIDから安定して決まる
+ * 短いハッシュ付き（ID末尾そのままは使わない）。
+ * dashboard 側 best_ledger.fallback_display_name と一致させる。
+ */
+export function fallbackDisplayName(userId) {
+  const digest = createHash('sha256')
+    .update(String(userId), 'utf8')
+    .digest('hex');
+  return `セカイの住人#${digest.slice(0, 4)}`;
+}
 
 // ---- お知らせタイトルの解析 ----
 

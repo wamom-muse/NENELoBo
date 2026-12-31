@@ -1213,3 +1213,145 @@ test('手入力修正で対象曲になったカードへ装飾を付け直し�
   assert.equal(cardMessage.edits.length, 3);
   assert.equal(rendered[2].event, undefined);
 });
+
+test('ランキング有効ギルドとメンバー一覧をdashboardへ同期する', async (t) => {
+  const guildSyncs = [];
+  const directorySyncs = [];
+  const { service, store, client } = makeService(t, {
+    env: ENV,
+    channels: {},
+    deps: {
+      syncRankingGuildsFn: async (guilds) => {
+        guildSyncs.push(guilds);
+        return true;
+      },
+      syncUserDirectoryFn: async (guildId, members) => {
+        directorySyncs.push({ guildId, members });
+        return true;
+      },
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  // g1 はランキング有効、g2 は入っているだけ（対象外）
+  client.guilds.cache.set('g2', { id: 'g2', members: { cache: new Map() } });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'board-ch';
+    s.ranking.enabled = true;
+  });
+  const guild = client.guilds.cache.get('g1');
+  guild.members = {
+    cache: new Map(),
+    async fetch() {
+      return new Map([
+        ['user-1', {
+          id: 'user-1', displayName: 'わも',
+          user: { id: 'user-1', username: 'wamom', bot: false },
+        }],
+        ['bot-1', {
+          id: 'bot-1', displayName: 'Bot',
+          user: { id: 'bot-1', username: 'somebot', bot: true },
+        }],
+      ]);
+    },
+  };
+
+  await service.maybeSyncDashboard();
+  assert.deepEqual(guildSyncs, [[{
+    guildId: 'g1', resultChannelId: 'ranking-ch',
+  }]]);
+  // Botは除いてメンバー全一覧を送る
+  assert.deepEqual(directorySyncs, [{
+    guildId: 'g1',
+    members: [{
+      userId: 'user-1', displayName: 'わも', username: 'wamom',
+    }],
+  }]);
+
+  // 変わっていなければ再送しない（メンバーは1日1回）
+  await service.maybeSyncDashboard();
+  assert.equal(guildSyncs.length, 1);
+  assert.equal(directorySyncs.length, 1);
+
+  // ランキングをOFFにしたら許可リストから外れて再送される
+  store.updateGuildSettings('g1', (s) => { s.ranking.enabled = false; });
+  await service.maybeSyncDashboard();
+  assert.deepEqual(guildSyncs[1], []);
+});
+
+test('メンバー全取得に失敗したらユーザー一覧を同期しない', async (t) => {
+  const directorySyncs = [];
+  const { service, store, client } = makeService(t, {
+    env: ENV,
+    channels: {},
+    deps: {
+      syncRankingGuildsFn: async () => true,
+      syncUserDirectoryFn: async (...args) => {
+        directorySyncs.push(args);
+        return true;
+      },
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'board-ch';
+    s.ranking.enabled = true;
+  });
+  client.guilds.cache.get('g1').members = {
+    cache: new Map(),
+    async fetch() { throw new Error('gateway down'); },
+  };
+  // 失敗しても例外は外へ出ず、同期もされない（present維持）
+  await service.maybeSyncDashboard();
+  assert.equal(directorySyncs.length, 0);
+});
+
+test('脱退確定はセカイの住人、一時失敗は前回表示名を使う', async (t) => {
+  const { service, store, client } = makeService(t, {
+    env: ENV,
+    channels: {},
+    deps: {
+      syncRankingGuildsFn: async () => true,
+      syncUserDirectoryFn: async () => true,
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.resultChannelId = 'ranking-ch';
+    s.ranking.boardChannelId = 'board-ch';
+    s.ranking.enabled = true;
+  });
+  const guild = client.guilds.cache.get('g1');
+  guild.members = {
+    cache: new Map([
+      ['user-1', { displayName: 'わも', user: { username: 'wamom' } }],
+    ]),
+    async fetch(userId) {
+      if (userId === undefined) {
+        return new Map([['user-1', {
+          id: 'user-1', displayName: 'わも',
+          user: { id: 'user-1', username: 'wamom', bot: false },
+        }]]);
+      }
+      if (userId === 'gone-1') {
+        const err = new Error('Unknown Member');
+        err.code = 10007;
+        throw err;
+      }
+      throw new Error('network down');
+    },
+  };
+  // メンバー同期で前回表示名を覚える
+  await service.maybeSyncDashboard();
+  guild.members.cache.clear();
+
+  const names = await service.resolveDisplayNames(
+    'g1', ['user-1', 'gone-1', 'never-seen']);
+  // 一時失敗（network down）は前回表示名
+  assert.equal(names.get('user-1'), 'わも');
+  // 脱退確定と未知はセカイの住人#ハッシュ
+  assert.match(names.get('gone-1'), /^セカイの住人#[0-9a-f]{4}$/);
+  assert.match(names.get('never-seen'), /^セカイの住人#[0-9a-f]{4}$/);
+  assert.notEqual(names.get('gone-1'), names.get('never-seen'));
+});
