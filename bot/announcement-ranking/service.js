@@ -191,7 +191,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       return ok;
     } catch (err) {
       logger.error(
-        '[announcement-ranking] ランキング有効ギルド同期に失敗:', err);
+        '[announcement-ranking] ランキング有効ギルド同期に失敗: '
+        + `${err?.name || 'Error'}: ${err?.message || err}`);
       return false;
     }
   }
@@ -236,8 +237,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         memberSyncDueAt.set(guildId, now + MEMBER_SYNC_INTERVAL_MS);
       } catch (err) {
         logger.error(
-          `[announcement-ranking] ユーザー一覧同期に失敗 (${guildId}):`,
-          err);
+          `[announcement-ranking] ユーザー一覧同期に失敗 (${guildId}): `
+          + `${err?.name || 'Error'}: ${err?.message || err}`);
         memberSyncDueAt.set(guildId, now + MEMBER_SYNC_RETRY_MS);
       }
     }
@@ -1469,7 +1470,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       // （最大1分）で追随する
       await maybeSyncDashboard().catch((err) => {
         logger.error(
-          '[announcement-ranking] dashboard 同期に失敗:', err);
+          '[announcement-ranking] dashboard 同期に失敗: '
+          + `${err?.name || 'Error'}: ${err?.message || err}`);
       });
       await resolvePendingSongs();
       await refreshRankings();
@@ -1573,7 +1575,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     // ランキングON/OFFやリザルトチャンネル変更を台帳許可リストへ
     // 即時反映する（失敗しても次回 tick で再試行）
     maybeSyncDashboard().catch((err) => {
-      logger.error('[announcement-ranking] dashboard 同期に失敗:', err);
+      logger.error(
+        '[announcement-ranking] dashboard 同期に失敗: '
+        + `${err?.name || 'Error'}: ${err?.message || err}`);
     });
   }
 
