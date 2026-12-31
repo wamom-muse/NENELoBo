@@ -1685,12 +1685,16 @@ def create_app(config=None):
             return guard
         body = request.get_json(silent=True) or {}
         guild_id = str(body.get("guild_id") or "")
-        channel_id = str(body.get("channel_id") or "")
+        # channel_id は任意。無ければギルド単位（旧チャンネル分含む）
+        channel_id = body.get("channel_id")
+        if channel_id is not None:
+            channel_id = str(channel_id)
         song_title = body.get("song_title")
         song_id = body.get("song_id")
         limit = body.get("limit", 1000)
         if not guild_id.isdigit() or len(guild_id) > 32 \
-                or not channel_id.isdigit() or len(channel_id) > 32:
+                or (channel_id is not None and (
+                    not channel_id.isdigit() or len(channel_id) > 32)):
             return {"error": "invalid_params"}, 400
         if song_title is not None and (
                 not isinstance(song_title, str)
