@@ -3,9 +3,18 @@ import assert from 'node:assert/strict';
 import {
   aggregateLabelingRanking,
   buildRankingEmbed,
+  cronMatchesJst,
+  jstParts,
   labelingWindowDays,
+  nextCronRunJst,
   parseAuditLog,
 } from './rankingLogic.js';
+
+function parsed(cron) {
+  const [minute, hour, day, month, dayOfWeek] = cron.split(' ')
+    .map((part) => (part === '*' ? '*' : Number(part)));
+  return { minute, hour, day, month, dayOfWeek };
+}
 
 const SINCE = new Date('2026-12-15T00:00:00+09:00');
 const UNTIL = new Date('2026-12-22T00:00:00+09:00');
@@ -101,4 +110,66 @@ test('buildRankingEmbed: ラベリング部門フィールド', () => {
   // labelingTop 未指定（旧呼び出し）ではフィールドを足さない
   const legacy = buildRankingEmbed('週間', data);
   assert.equal(legacy.fields.length, 3);
+});
+
+test('cronMatchesJst: 日間8:01 JSTはUTC前日23:01に一致する', () => {
+  const daily = parsed('1 8 * * *');
+  // 2026-12-31 08:01 JST = 2026-12-30 23:01 UTC（コンテナ時刻）
+  assert.equal(cronMatchesJst(daily, new Date('2026-12-30T23:01:00Z')), true);
+  // 旧挙動で投稿されていた17:01 JSTには一致しない
+  assert.equal(cronMatchesJst(daily, new Date('2026-12-31T08:01:00Z')), false);
+  assert.deepEqual(jstParts(new Date('2026-12-30T23:01:00Z')), {
+    year: 2026, month: 12, date: 31, dayOfWeek: 4, hour: 8, minute: 1,
+  });
+});
+
+test('cronMatchesJst: 年境界 12月31日23:55 JST', () => {
+  const yearly = parsed('55 23 31 12 *');
+  assert.equal(cronMatchesJst(yearly, new Date('2026-12-31T14:55:00Z')), true);
+  // 翌年1月1日0:55 JST（UTC 12月31日15:55）には一致しない
+  assert.equal(cronMatchesJst(yearly, new Date('2026-12-31T15:55:00Z')), false);
+  // 12月30日23:55 JSTにも一致しない
+  assert.equal(cronMatchesJst(yearly, new Date('2026-12-30T14:55:00Z')), false);
+});
+
+test('cronMatchesJst: 月境界 1日8:02 JSTと曜日境界 金曜17:01 JST', () => {
+  const monthly = parsed('2 8 1 * *');
+  // 2027-01-01 08:02 JST = 2026-12-31 23:02 UTC（月も年もUTCとずれる）
+  assert.equal(cronMatchesJst(monthly, new Date('2026-12-31T23:02:00Z')), true);
+  assert.equal(cronMatchesJst(monthly, new Date('2027-01-01T08:02:00Z')), false);
+
+  const weekly = parsed('1 17 * * 5');
+  // 2027-01-01は金曜。17:01 JST = 08:01 UTC
+  assert.equal(cronMatchesJst(weekly, new Date('2027-01-01T08:01:00Z')), true);
+  // 土曜17:01 JSTには一致しない
+  assert.equal(cronMatchesJst(weekly, new Date('2027-01-02T08:01:00Z')), false);
+});
+
+test('nextCronRunJst: 次回時刻をJST基準で返す', () => {
+  // 日間: 2026-12-31 17:17 JST時点で次は翌日8:01 JST
+  assert.equal(
+    nextCronRunJst(parsed('1 8 * * *'), new Date('2026-12-31T08:17:00Z'))
+      .toISOString(),
+    '2026-12-31T23:01:00.000Z');
+  // 年間: 2026-12-31 17:17 JST時点で次は同日23:55 JST
+  assert.equal(
+    nextCronRunJst(parsed('55 23 31 12 *'), new Date('2026-12-31T08:17:00Z'))
+      .toISOString(),
+    '2026-12-31T14:55:00.000Z');
+  // 年間を過ぎたら翌年
+  assert.equal(
+    nextCronRunJst(parsed('55 23 31 12 *'), new Date('2026-12-31T15:00:00Z'))
+      .toISOString(),
+    '2027-12-31T14:55:00.000Z');
+  // 週間: 木曜17:17 JST時点で次は金曜17:01 JST
+  assert.equal(
+    nextCronRunJst(parsed('1 17 * * 5'), new Date('2026-12-31T08:17:00Z'))
+      .toISOString(),
+    '2027-01-01T08:01:00.000Z');
+  // 月間: 12月31日時点で次は1月1日8:02 JST
+  assert.equal(
+    nextCronRunJst(parsed('2 8 1 * *'), new Date('2026-12-31T08:17:00Z'))
+      .toISOString(),
+    '2026-12-31T23:02:00.000Z');
+  assert.equal(nextCronRunJst(null, new Date()), null);
 });
