@@ -21,7 +21,10 @@ test_best_ledger.py で固定している。
 - 同じ画像の再投稿はチャンネル内で最も早い投稿だけを数える
 - 同点の自己ベストは先に達成した方を残す
 - ランキング有効ギルドのデータだけを入れる（bot が同期する
-  許可リストで絞る。未同期の間は台帳を空に保つ）
+  許可リストで絞る。未同期の間は台帳を空に保つ）。guild_id
+  欠落の旧記録は、チャンネル→ギルド解決キャッシュで許可ギルド
+  所属と確認できたもの、または許可ギルドのリザルトチャンネル
+  投稿と分かるものだけ入れる（旧リザルトチャンネル分も拾う）
 
 表示名は台帳行に持たず、ユーザー一覧（ディレクトリ）を別ファイルで
 管理する。脱退済み・未知のユーザーは「セカイの住人#xxxx」
@@ -164,7 +167,65 @@ def _records_of(entry):
     }]
 
 
-def build_rows(entries, song_table, song_ids=None, ranking_guilds=None):
+def _allowed_guilds(ranking_guilds):
+    """(許可ギルドID集合, {リザルトチャンネルID: ギルドID}) を返す。
+    ranking_guilds が None なら (None, {})（絞り込みなし）。"""
+    if ranking_guilds is None:
+        return None, {}
+    allowed_guild_ids = set()
+    result_channel_guilds = {}
+    for guild in ranking_guilds:
+        if not isinstance(guild, dict):
+            continue
+        guild_id = str(guild["guild_id"]) if guild.get("guild_id") else None
+        if guild_id:
+            allowed_guild_ids.add(guild_id)
+        if guild.get("result_channel_id") and guild_id:
+            result_channel_guilds[str(guild["result_channel_id"])] = guild_id
+    return allowed_guild_ids, result_channel_guilds
+
+
+def _eligible_entry(entry, song_table):
+    """対象条件（kind・創作譜面・判定合計）を満たすエントリなら
+    (counts, difficulty, info, points) を、対象外なら None を返す。"""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("kind") not in ("solo", "medley"):
+        return None
+    if _is_custom_chart(entry):
+        return None
+    resolved = _resolve_counts_and_difficulty(entry, song_table)
+    if not resolved:
+        return None
+    counts, difficulty, info = resolved
+    points = difficulty_points(
+        counts, info.get("total_notes"), info.get("level"))
+    if points is None:
+        return None
+    return counts, difficulty, info, points
+
+
+def _record_guild_id(record, entry, channel_guilds,
+                     result_channel_guilds):
+    """記録のギルドIDを確定する。記録・エントリに無ければ
+    チャンネル→ギルド解決キャッシュ、それも無ければ許可ギルドの
+    リザルトチャンネル対応で補う。分からなければ None。"""
+    if record.get("guild_id"):
+        return str(record["guild_id"])
+    if entry.get("guild_id"):
+        return str(entry["guild_id"])
+    channel_id = record.get("channel_id") or entry.get("channel_id")
+    if not channel_id:
+        return None
+    channel_id = str(channel_id)
+    resolved = (channel_guilds or {}).get(channel_id)
+    if resolved:
+        return str(resolved)
+    return result_channel_guilds.get(channel_id)
+
+
+def build_rows(entries, song_table, song_ids=None, ranking_guilds=None,
+               channel_guilds=None, stats=None):
     """統一エントリ一覧から台帳行を作る。
 
     song_table は entries.load_song_data の表
@@ -172,40 +233,27 @@ def build_rows(entries, song_table, song_ids=None, ranking_guilds=None):
     {曲名: 曲ID}（任意。無ければ song_id は None）。
     ranking_guilds はランキング有効ギルド一覧
     [{guild_id, result_channel_id}]。渡された場合はそのギルドの
-    データだけを入れる（guild_id 欠落の旧記録は、リザルト
-    チャンネル一致のときだけ入れる）。None は絞り込みなし
+    データだけを入れる（guild_id 欠落の旧記録は、channel_guilds
+    {チャンネルID: ギルドID} の解決キャッシュで許可ギルド所属と
+    確認できたもの、またはリザルトチャンネル一致のものだけ
+    入れる）。None は絞り込みなし
     （単体テスト用。dashboard 経由では常に渡す）。
+    stats を渡すと、対象条件を満たしながら帰属不明等で落ちた
+    記録数を unknown_author / unknown_guild / other_guild に数える。
     戻り値は行 dict のリスト（キー順にソート済み）。
     """
     song_ids = song_ids or {}
-    allowed_guild_ids = None
-    allowed_result_channels = set()
-    if ranking_guilds is not None:
-        allowed_guild_ids = set()
-        for guild in ranking_guilds:
-            if not isinstance(guild, dict):
-                continue
-            if guild.get("guild_id"):
-                allowed_guild_ids.add(str(guild["guild_id"]))
-            if guild.get("result_channel_id"):
-                allowed_result_channels.add(
-                    str(guild["result_channel_id"]))
+    allowed_guild_ids, result_channel_guilds = _allowed_guilds(
+        ranking_guilds)
+    if stats is not None:
+        for key in ("unknown_author", "unknown_guild", "other_guild"):
+            stats.setdefault(key, 0)
     candidates = []
     for entry in entries or []:
-        if not isinstance(entry, dict):
+        eligible = _eligible_entry(entry, song_table)
+        if not eligible:
             continue
-        if entry.get("kind") not in ("solo", "medley"):
-            continue
-        if _is_custom_chart(entry):
-            continue
-        resolved = _resolve_counts_and_difficulty(entry, song_table)
-        if not resolved:
-            continue
-        counts, difficulty, info = resolved
-        points = difficulty_points(
-            counts, info.get("total_notes"), info.get("level"))
-        if points is None:
-            continue
+        counts, difficulty, _info, points = eligible
         title = entry["song_title"]
         for record in _records_of(entry):
             if not isinstance(record, dict) or record.get("bot") == "mini":
@@ -213,20 +261,26 @@ def build_rows(entries, song_table, song_ids=None, ranking_guilds=None):
             author_id = record.get("author_id") or entry.get("author_id")
             channel_id = record.get("channel_id") or entry.get("channel_id")
             posted_at = entries_mod.parse_datetime(record.get("posted_at"))
-            if not author_id or not channel_id or posted_at is None:
+            if not channel_id or posted_at is None:
                 continue
-            guild_id = (str(record["guild_id"])
-                        if record.get("guild_id")
-                        else (str(entry["guild_id"])
-                              if entry.get("guild_id") else None))
+            if not author_id:
+                if stats is not None:
+                    stats["unknown_author"] += 1
+                continue
+            guild_id = _record_guild_id(
+                record, entry, channel_guilds, result_channel_guilds)
             if allowed_guild_ids is not None:
                 # ランキング有効ギルド以外は台帳に入れない。
-                # guild_id 欠落の旧記録は、許可ギルドの
-                # リザルトチャンネル投稿と分かる場合だけ入れる
-                if guild_id is not None:
-                    if guild_id not in allowed_guild_ids:
-                        continue
-                elif str(channel_id) not in allowed_result_channels:
+                # guild_id 欠落の旧記録は、チャンネル解決キャッシュ
+                # かリザルトチャンネル対応で許可ギルド所属と
+                # 確認できた場合だけ入れる
+                if guild_id is None:
+                    if stats is not None:
+                        stats["unknown_guild"] += 1
+                    continue
+                if guild_id not in allowed_guild_ids:
+                    if stats is not None:
+                        stats["other_guild"] += 1
                     continue
             candidates.append({
                 "guild_id": guild_id,
@@ -278,6 +332,67 @@ def build_rows(entries, song_table, song_ids=None, ranking_guilds=None):
         r["guild_id"] or "", r["channel_id"], r["song_title"],
         r["user_id"], DIFFICULTIES.index(r["difficulty"])))
     return rows
+
+
+def attribution_targets(entries, song_table, ranking_guilds=None,
+                        channel_guilds=None):
+    """帰属（投稿者・ギルド）が分かれば台帳に入る記録のうち、
+    Discord API で特定すべき対象を集める（キャッシュ育成用）。
+
+    戻り値: {"author": [(channel_id, message_id), ...],
+             "channel": [channel_id, ...]}
+    - author: 投稿者不明のエントリ（エントリ単位。キャッシュキーは
+      resolve_authors と同じ original_message_id 優先）。
+      投稿者特定でギルドも一緒に分かるため、ギルド不明でもこちら。
+    - channel: 投稿者は分かるがギルド不明で、チャンネル解決
+      キャッシュにもリザルトチャンネル対応にも無いチャンネル。
+    既に他ギルドと分かる記録、対象条件を満たさない記録、
+    bot-mini は対象にしない。どちらも重複なし・投稿の古い順。
+    キャッシュ済み（確定した否定含む）の除外は呼び出し側で行う。
+    """
+    allowed_guild_ids, result_channel_guilds = _allowed_guilds(
+        ranking_guilds)
+    author_targets = {}
+    channel_targets = {}
+    for entry in entries or []:
+        if not _eligible_entry(entry, song_table):
+            continue
+        for record in _records_of(entry):
+            if not isinstance(record, dict) or record.get("bot") == "mini":
+                continue
+            channel_id = record.get("channel_id") or entry.get("channel_id")
+            posted_at = entries_mod.parse_datetime(record.get("posted_at"))
+            if not channel_id or posted_at is None:
+                continue
+            channel_id = str(channel_id)
+            guild_id = _record_guild_id(
+                record, entry, channel_guilds, result_channel_guilds)
+            if allowed_guild_ids is not None and guild_id is not None \
+                    and guild_id not in allowed_guild_ids:
+                continue  # 他ギルド確定分は特定しても入らない
+            author_id = record.get("author_id") or entry.get("author_id")
+            if not author_id:
+                message_id = (entry.get("original_message_id")
+                              or entry.get("message_id"))
+                # author キャッシュのキーは resolve_authors と同じ
+                # エントリ側チャンネルで引く
+                key_channel = str(entry.get("channel_id") or channel_id)
+                if message_id:
+                    key = (key_channel, str(message_id))
+                    if key not in author_targets \
+                            or posted_at < author_targets[key]:
+                        author_targets[key] = posted_at
+                continue
+            if guild_id is None and allowed_guild_ids is not None:
+                if channel_id not in channel_targets \
+                        or posted_at < channel_targets[channel_id]:
+                    channel_targets[channel_id] = posted_at
+    return {
+        "author": [key for key, _ in sorted(
+            author_targets.items(), key=lambda item: item[1])],
+        "channel": [key for key, _ in sorted(
+            channel_targets.items(), key=lambda item: item[1])],
+    }
 
 
 # ---- 保存・読み込み ----
