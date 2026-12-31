@@ -471,21 +471,29 @@ def ledger_age_seconds(ledger, now=None):
     return (now - built_at).total_seconds()
 
 
-def query_rows(ledger, guild_id, channel_id, song_title=None,
+def query_rows(ledger, guild_id, channel_id=None, song_title=None,
                song_id=None, limit=1000):
-    """ギルド・チャンネル・曲で絞って台帳行を返す。
+    """ギルド・曲で絞って台帳行を返す。
 
-    旧記録は guild_id が欠けることがある。チャンネル一致を正とし、
-    guild_id がある行だけ不一致を弾く（ランキングと同じ扱い）。
+    channel_id を渡すとそのチャンネル分だけに絞る（旧記録は
+    guild_id が欠けることがあるため、チャンネル一致を正とし
+    guild_id がある行だけ不一致を弾く）。
+    channel_id 無しではギルド単位で引く。復刻チャレンジの
+    初期順位は旧リザルトチャンネル分も含めるためで、その場合は
+    guild_id が確定している行だけを返す（他ギルド混入防止）。
     """
     if not ledger:
         return []
     rows = []
     for row in ledger.get("rows") or []:
-        if str(row.get("channel_id") or "") != str(channel_id):
+        if channel_id is not None and \
+                str(row.get("channel_id") or "") != str(channel_id):
             continue
         row_guild = row.get("guild_id")
-        if row_guild and str(row_guild) != str(guild_id):
+        if channel_id is None:
+            if not row_guild or str(row_guild) != str(guild_id):
+                continue
+        elif row_guild and str(row_guild) != str(guild_id):
             continue
         if song_title is not None and row.get("song_title") != song_title:
             continue
