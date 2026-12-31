@@ -46,6 +46,7 @@ _skipped = {}  # user_id -> {image name: expires_at(monotonic)}
 
 _source_cache = {}  # name -> (mtime, source)
 _tier_cache = {}    # name -> (mtime, size, tier, reason)
+_boxes_queue_cache = {}  # name -> (stamp, item) 座標キューの優先度判定
 
 _list_cache = {"at": 0.0, "items": None}
 _thumb_lock = threading.Lock()
