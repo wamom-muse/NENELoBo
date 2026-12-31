@@ -36,6 +36,7 @@ from flask import (
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import api_keys as api_keys_mod
+import best_ledger as best_ledger_mod
 import discord_api
 import entries as entries_mod
 import sekai_rec
@@ -183,9 +184,25 @@ def create_app(config=None):
         "internal_secret": derive_internal_secret(),
         "sekai_post": sekai_rec.post_result,
         "fetch_message_author": discord_api.fetch_message_author,
+        # 自己ベスト台帳（best_ledger.py）。保存先は既定で状態DBと
+        # 同じディレクトリ。鮮度を過ぎたら裏で全走査再構築する
+        "best_ledger_path": (
+            Path(os.environ["BEST_LEDGER_PATH"])
+            if os.environ.get("BEST_LEDGER_PATH") else None),
+        "best_ledger_max_age_seconds": int(
+            os.environ.get("BEST_LEDGER_MAX_AGE_SECONDS", "3600")),
+        "best_ledger_autobuild": _env_bool(
+            "BEST_LEDGER_AUTOBUILD", default=True),
+        # 起動直後の全走査で通常リクエストと競合しないよう少し待つ
+        "best_ledger_autobuild_delay_seconds": int(os.environ.get(
+            "BEST_LEDGER_AUTOBUILD_DELAY_SECONDS", "60")),
     }
     if config:
         cfg.update(config)
+    if not cfg.get("best_ledger_path"):
+        cfg["best_ledger_path"] = (
+            Path(cfg["db_path"]).parent / "best-ledger.json")
+    cfg["best_ledger_path"] = Path(cfg["best_ledger_path"])
     app.config["DASH"] = cfg
 
     secret = os.environ.get("DASHBOARD_SESSION_SECRET", "")
@@ -405,6 +422,84 @@ def create_app(config=None):
             if entry["key"] == key:
                 return entry
         return None
+
+    # ---- 自己ベスト台帳 ----
+    # 正は labeling 側データで、台帳は全走査再構築できる集約
+    # キャッシュ。差分更新は持たず、鮮度（既定1時間）を過ぎたら
+    # 裏スレッドで再構築する。修正・削除は再構築で必ず反映され、
+    # 古い行が残らない代わりに、反映は最大で鮮度分だけ遅れる。
+    ledger_state = {"ledger": None, "building": False}
+    ledger_lock = threading.Lock()
+
+    def current_ledger():
+        if ledger_state["ledger"] is None:
+            ledger_state["ledger"] = best_ledger_mod.load_ledger(
+                cfg["best_ledger_path"])
+        return ledger_state["ledger"]
+
+    def rebuild_best_ledger():
+        """全走査して台帳を作り直す。呼び出し側で ledger_lock を
+        保持すること。マスターデータが読めないときは既存台帳を
+        空で上書きせず None を返す。"""
+        _titles, table = song_data()
+        if not table:
+            app.logger.warning(
+                "マスターデータが読めないため台帳再構築を中止します")
+            return None
+        all_entries = entries_mod.load_entries(
+            cfg["images_dir"], cfg["card_state_dir"], song_table=table)
+        resolve_authors(
+            [e for e in all_entries if e.get("kind") in ("solo", "medley")])
+        now = datetime.now(timezone.utc)
+        for i in range(0, len(all_entries), 500):
+            decorate_entries(all_entries[i:i + 500], now)
+        rows = best_ledger_mod.build_rows(
+            all_entries, table,
+            song_ids=best_ledger_mod.load_song_ids(cfg["assets_dir"]))
+        ledger = best_ledger_mod.make_ledger(rows, len(all_entries))
+        best_ledger_mod.save_ledger(cfg["best_ledger_path"], ledger)
+        ledger_state["ledger"] = ledger
+        app.logger.info(
+            "自己ベスト台帳を再構築しました: %d行（元エントリ%d件）",
+            len(rows), len(all_entries))
+        return ledger
+
+    def run_ledger_rebuild():
+        if not ledger_lock.acquire(blocking=False):
+            return False
+        ledger_state["building"] = True
+        try:
+            rebuild_best_ledger()
+        except Exception:
+            app.logger.exception("自己ベスト台帳の再構築に失敗しました")
+        finally:
+            ledger_state["building"] = False
+            ledger_lock.release()
+        return True
+
+    def ledger_is_stale():
+        age = best_ledger_mod.ledger_age_seconds(current_ledger())
+        return age is None or age > cfg["best_ledger_max_age_seconds"]
+
+    def ensure_ledger_fresh_async():
+        if ledger_is_stale() and not ledger_state["building"]:
+            threading.Thread(
+                target=run_ledger_rebuild, daemon=True,
+                name="best-ledger-rebuild").start()
+
+    if cfg["best_ledger_autobuild"]:
+        def ledger_watch_loop():
+            time.sleep(cfg["best_ledger_autobuild_delay_seconds"])
+            while True:
+                try:
+                    ensure_ledger_fresh_async()
+                except Exception:
+                    app.logger.exception("台帳の鮮度確認に失敗しました")
+                time.sleep(600)
+
+        threading.Thread(
+            target=ledger_watch_loop, daemon=True,
+            name="best-ledger-watch").start()
 
     def _discord_url(entry):
         channel_id = entry.get("channel_id")
@@ -1277,6 +1372,86 @@ def create_app(config=None):
 
         matched = [e for e in candidates if e.get("song_title") == song_title]
         return {"entries": [serialize_ranking_entry(e) for e in matched]}
+
+    @app.route("/internal/best-ledger", methods=["POST"])
+    def internal_best_ledger():
+        """自己ベスト台帳の参照。ギルド・チャンネル・曲を指定して
+        その曲の全ユーザー×難易度ベストを返す（将来の復刻
+        チャレンジで bot が初期順位用に引く想定）。
+
+        台帳が無い・古い場合は裏で再構築を始め、手元の台帳
+        （無ければ空）を stale/building フラグ付きで返す。
+        通常リクエストを全走査で塞がないため。"""
+        guard = internal_guard()
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        guild_id = str(body.get("guild_id") or "")
+        channel_id = str(body.get("channel_id") or "")
+        song_title = body.get("song_title")
+        song_id = body.get("song_id")
+        limit = body.get("limit", 1000)
+        if not guild_id.isdigit() or len(guild_id) > 32 \
+                or not channel_id.isdigit() or len(channel_id) > 32:
+            return {"error": "invalid_params"}, 400
+        if song_title is not None and (
+                not isinstance(song_title, str)
+                or not 1 <= len(song_title) <= 200):
+            return {"error": "invalid_params"}, 400
+        if song_id is not None and (
+                not isinstance(song_id, int)
+                or isinstance(song_id, bool) or song_id <= 0):
+            return {"error": "invalid_params"}, 400
+        if song_title is None and song_id is None:
+            return {"error": "invalid_params"}, 400
+        if not isinstance(limit, int) or isinstance(limit, bool) \
+                or not 1 <= limit <= 5000:
+            return {"error": "invalid_params"}, 400
+        ensure_ledger_fresh_async()
+        ledger = current_ledger()
+        rows = best_ledger_mod.query_rows(
+            ledger, guild_id, channel_id, song_title=song_title,
+            song_id=song_id, limit=limit)
+        return {
+            "rows": rows,
+            "built_at": ledger.get("built_at") if ledger else None,
+            "stale": ledger_is_stale(),
+            "building": ledger_state["building"],
+        }
+
+    @app.route("/internal/best-ledger/rebuild", methods=["POST"])
+    def internal_best_ledger_rebuild():
+        """台帳の全走査再構築。既定は裏で走らせて202を返す。
+        wait=true なら完了まで待つ（運用・初回流し込み確認用）。"""
+        guard = internal_guard()
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        if body.get("wait") is True:
+            with ledger_lock:
+                ledger_state["building"] = True
+                try:
+                    ledger = rebuild_best_ledger()
+                finally:
+                    ledger_state["building"] = False
+            if ledger is None:
+                return {"error": "master_data_unavailable"}, 503
+            return {
+                "ok": True,
+                "built_at": ledger["built_at"],
+                "rows": len(ledger["rows"]),
+                "source_entries": ledger["source_entries"],
+            }
+        started = run_ledger_rebuild_async()
+        return {"ok": True, "building": True, "started": started}, 202
+
+    def run_ledger_rebuild_async():
+        if ledger_state["building"]:
+            return False
+        threading.Thread(
+            target=run_ledger_rebuild, daemon=True,
+            name="best-ledger-rebuild").start()
+        return True
 
     @app.route("/internal/send", methods=["POST"])
     def internal_send():
