@@ -1,0 +1,1116 @@
+#!/usr/bin/env python3
+"""教師データの棚卸し・split manifest書き出し・座標下書き自動生成 CLI。
+
+サブコマンド:
+  inventory  教師データの集計（テキスト/JSON、muse-drop配置可）
+  manifest   has_boxes / has_draft_boxes と holdout 注記付き split manifest 書き出し
+  drafts     result-calc へ trace=1 で再送し、完全一致画像の座標下書きを生成
+
+プライバシー:
+  inventory / drafts の集計および muse-drop 配置には、個人情報・曲名・
+  プレイヤー名・ユーザーID・メッセージIDを一切含めない。
+"""
+import argparse
+import io
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import boxes as label_boxes  # noqa: E402
+import evaluation  # noqa: E402
+import label_format  # noqa: E402
+import tuning_dataset  # noqa: E402
+
+DEFAULT_DATA_DIR = "/app/data/labeling"
+DEFAULT_RESULT_CALC_URL = "http://python-result-calc:53744/ocr"
+# drop-cat の上限（nightly_publish.py と同一）
+DROP_MAX_BYTES = 2_000_000
+DROP_MAX_FILENAME_LEN = 180
+_DROP_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+JST = timezone(timedelta(hours=9))
+
+SPLIT_NOTES = {
+    "dev": "train相当（学習・モデル検討に使用）",
+    "validation": "val相当（閾値調整・モデル比較に使用）",
+    "test": "holdout（最終評価専用。学習・閾値調整には使わない）",
+    "policy": (
+        "dev=train相当、validation=val相当、"
+        "test=holdoutで学習・閾値調整に使わない"
+    ),
+}
+
+_INVENTORY_ORDERS = {
+    "split": ("dev", "validation", "test", "unknown"),
+    "label_source": (
+        "manual", "community", "ocr-confirmed", "unknown", "unlabeled"),
+    "screen_type": ("single", "multi", "versus", "unknown"),
+    "aspect_bucket": (
+        "portrait", "squareish", "landscape", "wide_16_9",
+        "ultrawide", "unknown"),
+    "label_quality": ("A", "B", "C", "X", "unlabeled"),
+    "label_status": ("labeled", "unlabeled", "invalid"),
+}
+
+
+class DropWriteError(RuntimeError):
+    """muse-drop への配置に失敗した場合（切り捨てず未配置）。"""
+
+
+class TraceUnavailableError(RuntimeError):
+    """result-calc から trace が返らなかった場合。"""
+
+
+def _default_data_dir():
+    return os.environ.get("LABELING_DATA_DIR", DEFAULT_DATA_DIR)
+
+
+def _default_result_calc_url():
+    return os.environ.get("RESULT_CALC_URL", DEFAULT_RESULT_CALC_URL)
+
+
+def _now_jst():
+    return datetime.now(JST)
+
+
+def _atomic_write_bytes(target_path, content, mode=None):
+    """出力先ディレクトリ内で一時ファイルを作り原子的に置換する（/tmp不使用）。"""
+    target_path = Path(target_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target_path.parent,
+                prefix=f".{target_path.name}.",
+                suffix=".tmp",
+                delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if mode is not None:
+            tmp_path.chmod(mode)
+        os.replace(tmp_path, target_path)
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target_path
+
+
+def _validate_drop_filename(filename):
+    if (not isinstance(filename, str)
+            or not filename
+            or len(filename) > DROP_MAX_FILENAME_LEN
+            or ".." in filename
+            or "/" in filename
+            or "\\" in filename
+            or not _DROP_FILENAME_RE.match(filename)):
+        raise DropWriteError(
+            f"muse-drop ファイル名制約に違反しています: {filename!r}"
+            "（英数字と . _ - のみ、180文字以内）")
+    return filename
+
+
+def drop_filename(prefix, timestamp=None):
+    """muse-drop 用ファイル名（<prefix>-<YYYYMMDD-HHMMSS>.txt）を作る。"""
+    ts = timestamp or _now_jst()
+    stamp = ts.strftime("%Y%m%d-%H%M%S")
+    name = f"{prefix}-{stamp}.txt"
+    return _validate_drop_filename(name)
+
+
+def write_drop_text(drop_dir, filename, text):
+    """集計テキストを muse-drop 形式でアトミック配置する。
+
+    2MB上限を超過した場合や配置先がディレクトリでない場合は、
+    切り捨てず DropWriteError を送出する。
+    """
+    filename = _validate_drop_filename(filename)
+    drop_path = Path(drop_dir)
+    if not drop_path.is_dir():
+        raise DropWriteError(
+            f"muse-drop配置先がディレクトリではない: {drop_path}"
+            "（mount設定を確認してください）")
+    body = text if text.endswith("\n") else text + "\n"
+    content = body.encode("utf-8")
+    if len(content) > DROP_MAX_BYTES:
+        raise DropWriteError(
+            f"出力がmuse-drop上限を超える: {len(content)} bytes"
+            f" > {DROP_MAX_BYTES} bytes（切り捨てず未配置）")
+    drop_file = drop_path / filename
+    try:
+        _atomic_write_bytes(drop_file, content, mode=0o644)
+    except OSError as e:
+        raise DropWriteError(
+            f"muse-dropへ書き込めない: {drop_file}: {e}") from e
+    return drop_file
+
+
+def _scan_box_flags_for_dir(images_dir, prefix):
+    """tuning_dataset._scan_directory と同じ順序で座標サイドカー有無を走査する。"""
+    images_dir = Path(images_dir)
+    if not images_dir.is_dir():
+        return []
+    entries = {e.name: e for e in os.scandir(images_dir)}
+    flags = []
+    for name in sorted(entries):
+        entry = entries[name]
+        if Path(name).suffix.lower() not in evaluation.IMAGE_EXTS:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        boxes_entry = entries.get(name + ".boxes.json")
+        draft_entry = entries.get(name + ".boxes-draft.json")
+        has_boxes = False
+        has_draft = False
+        if boxes_entry is not None:
+            try:
+                has_boxes = boxes_entry.is_file()
+            except OSError:
+                has_boxes = False
+        if draft_entry is not None:
+            try:
+                has_draft = draft_entry.is_file()
+            except OSError:
+                has_draft = False
+        flags.append({
+            "relative_path": tuning_dataset._redacted_relative_path(
+                prefix, name),
+            "has_boxes": has_boxes,
+            "has_draft_boxes": has_draft,
+        })
+    return flags
+
+
+def _load_master_titles(assets_dir):
+    musics_path, _diffs_path = label_format.master_paths(assets_dir)
+    try:
+        with open(musics_path, encoding="utf-8") as f:
+            musics = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(musics, list):
+        return None
+    titles = {
+        item["title"] for item in musics
+        if isinstance(item, dict) and isinstance(item.get("title"), str)
+        and item["title"].strip()
+    }
+    return titles or None
+
+
+def load_annotated_records(data_dir, assets_dir=None,
+                           dataset_version=tuning_dataset.DATASET_VERSION,
+                           near_duplicate_threshold=(
+                               tuning_dataset.DEFAULT_NEAR_DUPLICATE_THRESHOLD
+                           )):
+    """scan_records + グループ化 + split割当 + 代表選択 + 座標有無を付与する。"""
+    data_dir = Path(data_dir)
+    total_notes_map = label_format.default_total_notes_map(assets_dir)
+    master_titles = _load_master_titles(assets_dir)
+
+    records = tuning_dataset.scan_records(
+        data_dir,
+        total_notes_map=total_notes_map,
+        master_titles=master_titles,
+    )
+    box_flags = (
+        _scan_box_flags_for_dir(data_dir / "images", "images")
+        + _scan_box_flags_for_dir(data_dir / "discarded", "discarded")
+    )
+    if len(box_flags) == len(records) and all(
+            f["relative_path"] == r["relative_path"]
+            for f, r in zip(box_flags, records)):
+        for record, flag in zip(records, box_flags):
+            record["has_boxes"] = flag["has_boxes"]
+            record["has_draft_boxes"] = flag["has_draft_boxes"]
+    else:
+        # 走査中にファイル増減があった場合のフォールバック
+        by_rel = {}
+        for flag in box_flags:
+            by_rel.setdefault(flag["relative_path"], []).append(flag)
+        for record in records:
+            queue = by_rel.get(record["relative_path"])
+            flag = queue.pop(0) if queue else None
+            record["has_boxes"] = bool(flag and flag["has_boxes"])
+            record["has_draft_boxes"] = bool(flag and flag["has_draft_boxes"])
+
+    tuning_dataset.assign_groups(records, near_duplicate_threshold)
+    tuning_dataset.assign_splits(records, dataset_version)
+    tuning_dataset.select_evaluation_representatives(records)
+    return records
+
+
+def _ordered_counts(counter, order=()):
+    keys = list(counter.keys())
+
+    def sort_key(k):
+        if k in order:
+            return (0, order.index(k), k)
+        if k in ("unknown", "unlabeled"):
+            return (2, 0, k)
+        return (1, 0, k)
+
+    return {k: counter[k] for k in sorted(keys, key=sort_key)}
+
+
+def build_inventory(records, dataset_version=tuning_dataset.DATASET_VERSION):
+    """レコード一覧から集計値のみの棚卸し辞書を構築する（個人情報ゼロ）。"""
+    split_counts = Counter(r.get("split") or "unknown" for r in records)
+    source_counts = Counter(
+        r.get("label_source") or "unlabeled" for r in records)
+    screen_counts = Counter(
+        r.get("screen_type") or "unknown" for r in records)
+    aspect_counts = Counter(
+        r.get("aspect_bucket") or "unknown" for r in records)
+    quality_counts = Counter(
+        r.get("label_quality") or "unlabeled" for r in records)
+    status_counts = Counter(
+        r.get("label_status") or "unknown" for r in records)
+
+    has_boxes_count = sum(1 for r in records if r.get("has_boxes"))
+    has_draft_count = sum(1 for r in records if r.get("has_draft_boxes"))
+    boxes_only = sum(
+        1 for r in records
+        if r.get("has_boxes") and not r.get("has_draft_boxes"))
+    draft_only = sum(
+        1 for r in records
+        if not r.get("has_boxes") and r.get("has_draft_boxes"))
+    both_boxes = sum(
+        1 for r in records
+        if r.get("has_boxes") and r.get("has_draft_boxes"))
+    neither_boxes = len(records) - boxes_only - draft_only - both_boxes
+
+    by_split_boxes = {}
+    for sp in ("dev", "validation", "test"):
+        sp_records = [r for r in records if r.get("split") == sp]
+        by_split_boxes[sp] = {
+            "total": len(sp_records),
+            "has_boxes": sum(1 for r in sp_records if r.get("has_boxes")),
+            "has_draft_boxes": sum(
+                1 for r in sp_records if r.get("has_draft_boxes")),
+        }
+
+    all_groups = {r.get("group_id") for r in records if r.get("group_id")}
+    dup_groups = {
+        r.get("group_id") for r in records
+        if r.get("group_id") and (r.get("group_size") or 1) > 1
+    }
+    dup_images = sum(1 for r in records if (r.get("group_size") or 1) > 1)
+    representatives = sum(
+        1 for r in records if r.get("evaluation_representative"))
+    primary_reps = sum(
+        1 for r in records if r.get("primary_evaluation"))
+
+    return {
+        "dataset_version": dataset_version,
+        "total": len(records),
+        "unique_sha": len({r["sha256"] for r in records}),
+        "groups": len(all_groups),
+        "duplicate_groups": len(dup_groups),
+        "duplicate_group_images": dup_images,
+        "evaluation_representatives": representatives,
+        "primary_evaluation_representatives": primary_reps,
+        "label_status": _ordered_counts(
+            status_counts, _INVENTORY_ORDERS["label_status"]),
+        "split": _ordered_counts(split_counts, _INVENTORY_ORDERS["split"]),
+        "label_source": _ordered_counts(
+            source_counts, _INVENTORY_ORDERS["label_source"]),
+        "screen_type": _ordered_counts(
+            screen_counts, _INVENTORY_ORDERS["screen_type"]),
+        "aspect_bucket": _ordered_counts(
+            aspect_counts, _INVENTORY_ORDERS["aspect_bucket"]),
+        "label_quality": _ordered_counts(
+            quality_counts, _INVENTORY_ORDERS["label_quality"]),
+        "boxes": {
+            "has_boxes": has_boxes_count,
+            "has_draft_boxes": has_draft_count,
+            "boxes_only": boxes_only,
+            "draft_only": draft_only,
+            "both": both_boxes,
+            "neither": neither_boxes,
+            "by_split": by_split_boxes,
+        },
+    }
+
+
+def _pct(part, total):
+    if not total:
+        return "0.0%"
+    return f"{part / total * 100:.1f}%"
+
+
+def _render_breakdown(title, counts, total):
+    lines = [f"[{title}]"]
+    if not counts:
+        lines.append("  (なし)")
+        return lines
+    for key, value in counts.items():
+        lines.append(f"  {key}: {value} ({_pct(value, total)})")
+    return lines
+
+
+def render_inventory_text(inv):
+    total = inv["total"]
+    boxes = inv["boxes"]
+    lines = [
+        "== 教師データ棚卸し (dataset_export inventory) ==",
+        f"データセット版: {inv['dataset_version']}",
+        f"総数: {total}",
+        f"ユニークSHA: {inv['unique_sha']}",
+        f"グループ総数: {inv['groups']}",
+        f"重複グループ数: {inv['duplicate_groups']} "
+        f"(重複グループ内画像: {inv['duplicate_group_images']})",
+        f"評価代表件数: {inv['evaluation_representatives']} "
+        f"(主評価A/B代表: {inv['primary_evaluation_representatives']})",
+        "",
+        "[座標入力状況]",
+        f"  座標入力済み (.boxes.json): {boxes['has_boxes']} "
+        f"({_pct(boxes['has_boxes'], total)})",
+        f"  下書きあり (.boxes-draft.json): {boxes['has_draft_boxes']} "
+        f"({_pct(boxes['has_draft_boxes'], total)})",
+        f"  確定のみ: {boxes['boxes_only']} / "
+        f"下書きのみ: {boxes['draft_only']} / "
+        f"両方: {boxes['both']} / なし: {boxes['neither']}",
+    ]
+    for sp, detail in boxes["by_split"].items():
+        lines.append(
+            f"  split={sp}: total={detail['total']}, "
+            f"has_boxes={detail['has_boxes']}, "
+            f"has_draft_boxes={detail['has_draft_boxes']}")
+    lines.append("")
+    lines.extend(_render_breakdown("split別", inv["split"], total))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "source別 (label_source)", inv["label_source"], total))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "画面種別別 (screen_type)", inv["screen_type"], total))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "アスペクト比区分別 (aspect_bucket)", inv["aspect_bucket"], total))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "ラベル品質別 (label_quality)", inv["label_quality"], total))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "ラベル状態別 (label_status)", inv["label_status"], total))
+    return "\n".join(lines)
+
+
+def build_export_manifest(records,
+                          dataset_version=tuning_dataset.DATASET_VERSION,
+                          generated_at=None,
+                          near_duplicate_threshold=(
+                              tuning_dataset.DEFAULT_NEAR_DUPLICATE_THRESHOLD
+                          )):
+    """build_manifest の結果に座標有無と split/holdout 注記を付与する。"""
+    manifest = tuning_dataset.build_manifest(
+        records,
+        dataset_version=dataset_version,
+        generated_at=generated_at,
+        near_duplicate_threshold=near_duplicate_threshold,
+    )
+    manifest["split_notes"] = dict(SPLIT_NOTES)
+    manifest["boxes_counts"] = {
+        "has_boxes": sum(1 for r in records if r.get("has_boxes")),
+        "has_draft_boxes": sum(
+            1 for r in records if r.get("has_draft_boxes")),
+    }
+    return manifest
+
+
+def render_manifest_summary(manifest, output_path):
+    records = manifest.get("records") or []
+    total = len(records)
+    split_counts = _ordered_counts(
+        Counter(r.get("split") or "unknown" for r in records),
+        _INVENTORY_ORDERS["split"])
+    screen_counts = _ordered_counts(
+        Counter(r.get("screen_type") or "unknown" for r in records),
+        _INVENTORY_ORDERS["screen_type"])
+    aspect_counts = _ordered_counts(
+        Counter(r.get("aspect_bucket") or "unknown" for r in records),
+        _INVENTORY_ORDERS["aspect_bucket"])
+    quality_counts = _ordered_counts(
+        Counter(r.get("label_quality") or "unlabeled" for r in records),
+        _INVENTORY_ORDERS["label_quality"])
+
+    lines = [
+        "== Split Manifest 書き出しサマリ ==",
+        f"出力先: {output_path}",
+        f"データセット版: {manifest.get('dataset_version')}",
+        f"レコード総数: {total} / グループ数: {manifest.get('group_count')}",
+        f"座標入力済み: {manifest['boxes_counts']['has_boxes']} / "
+        f"下書きあり: {manifest['boxes_counts']['has_draft_boxes']}",
+        f"注記: {manifest['split_notes']['policy']}",
+        "",
+        "[split別件数・比率]",
+    ]
+    for sp, count in split_counts.items():
+        sp_recs = [r for r in records if (r.get("split") or "unknown") == sp]
+        hb = sum(1 for r in sp_recs if r.get("has_boxes"))
+        hd = sum(1 for r in sp_recs if r.get("has_draft_boxes"))
+        lines.append(
+            f"  {sp}: {count} ({_pct(count, total)}) "
+            f"[has_boxes={hb}, has_draft_boxes={hd}]")
+    lines.append("")
+    lines.extend(_render_breakdown("層別内訳: 画面種別", screen_counts, total))
+    lines.append("")
+    lines.extend(_render_breakdown("層別内訳: アスペクト比", aspect_counts, total))
+    lines.append("")
+    lines.extend(_render_breakdown("層別内訳: ラベル品質", quality_counts, total))
+    return "\n".join(lines)
+
+
+def _image_dimensions_from_bytes(data):
+    """原画像の (width, height) を返す。PIL優先、無ければヘッダを簡易解析。"""
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(data)) as im:
+            im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except Exception:
+        pass
+
+    # PNG: 8byte signature + 4byte length + b"IHDR" + 4byte W + 4byte H
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" \
+            and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        if w > 0 and h > 0:
+            return w, h
+
+    # JPEG: SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+    if len(data) >= 4 and data[:2] == b"\xff\xd8":
+        i = 2
+        n = len(data)
+        while i + 3 < n:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 1 >= n:
+                break
+            seg_len = struct.unpack(">H", data[i:i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                          0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if seg_len >= 7:
+                    h, w = struct.unpack(">HH", data[i + 3:i + 7])
+                    if w > 0 and h > 0:
+                        return w, h
+                break
+            i += seg_len
+
+    # WebP (VP8X / VP8 / VP8L)
+    if len(data) >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X":
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            if w > 0 and h > 0:
+                return w, h
+        elif chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", data[26:30])
+            w &= 0x3FFF
+            h &= 0x3FFF
+            if w > 0 and h > 0:
+                return w, h
+        elif chunk == b"VP8L" and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            if w > 0 and h > 0:
+                return w, h
+
+    return None, None
+
+
+def _resolve_image_dimensions(data, trace):
+    w, h = _image_dimensions_from_bytes(data)
+    if w and h:
+        return w, h
+    image_meta = trace.get("image") if isinstance(trace, dict) else None
+    if isinstance(image_meta, dict):
+        tw, th = image_meta.get("width"), image_meta.get("height")
+        if (isinstance(tw, int) and not isinstance(tw, bool) and tw > 0
+                and isinstance(th, int) and not isinstance(th, bool)
+                and th > 0):
+            return tw, th
+    return None, None
+
+
+def extract_draft_boxes_from_trace(trace, width, height):
+    """trace.regions.perfect_labels / miss_labels を原画像基準矩形リストへ変換する。
+
+    trace.regions の矩形は 5:3 中央切り抜き→1800x1080 正規化空間
+    (center_crop_5_3_normalized) で記録されているため、
+    boxes.from_center_crop_box で原画像基準へ変換し、
+    boxes.normalize_boxes で検証する。
+    """
+    if not isinstance(trace, dict):
+        raise ValueError("trace が辞書ではありません")
+    if not width or not height:
+        raise ValueError("原画像の幅・高さを取得できません")
+    regions = trace.get("regions")
+    if not isinstance(regions, dict):
+        return []
+    raw_crop = []
+    for key, cls in (("perfect_labels", "PERFECT"), ("miss_labels", "MISS")):
+        items = regions.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            entry["class"] = cls
+            entry["source"] = "auto"
+            raw_crop.append(entry)
+    if not raw_crop:
+        return []
+    # まず切り抜き基準空間として妥当性を検証
+    crop_boxes = label_boxes.normalize_boxes(raw_crop)
+    # 原画像基準へ変換し、再度 normalize_boxes で最終検証
+    original_boxes = [
+        label_boxes.from_center_crop_box(b, width, height)
+        for b in crop_boxes
+    ]
+    validated = label_boxes.normalize_boxes(original_boxes)
+    for b in validated:
+        b["source"] = "auto"
+    return validated
+
+
+def is_full_match(pair, prediction, total_notes_map=None):
+    """evaluation.evaluate_pairs を使い1件の完全一致を判定する。"""
+    if not isinstance(prediction, dict):
+        return False
+    pred = prediction
+    if total_notes_map is not None:
+        pred = label_format.normalize_prediction(pred, total_notes_map)
+    label = pair["label"]
+    truth_rows = (
+        label_format.normalize_label(label, total_notes_map).get("players")
+        or []
+    )
+    if not truth_rows:
+        return False
+    metrics = evaluation.evaluate_pairs([{
+        "image": pair["image"],
+        "label": label,
+        "prediction": pred,
+    }])
+    details = metrics.get("details") or []
+    return bool(details and details[0].get("full_match"))
+
+
+def build_draft_payload(image_name, box_list, generated_at=None):
+    """<画像名>.boxes-draft.json へ保存するペイロードを組み立てる。"""
+    validated = label_boxes.normalize_boxes(box_list)
+    for b in validated:
+        b["source"] = "auto"
+    ts = generated_at or _now_jst().isoformat(timespec="seconds")
+    return {
+        "image": image_name,
+        "coordinate_space": label_boxes.COORDINATE_SPACE,
+        "boxes": validated,
+        "source": "auto",
+        "generated_at": ts,
+    }
+
+
+def plan_draft_targets(images_dir, pairs, overwrite_drafts=False, limit=None):
+    """下書き生成の対象とスキップ内訳を決める。"""
+    images_dir = Path(images_dir)
+    try:
+        entries = {e.name for e in os.scandir(images_dir) if e.is_file()}
+    except OSError:
+        entries = set()
+    skipped_has_boxes = 0
+    skipped_has_draft = 0
+    candidates = []
+    for pair in sorted(pairs, key=lambda p: p["image"]):
+        name = pair["image"]
+        if (name + ".boxes.json") in entries:
+            skipped_has_boxes += 1
+            continue
+        if not overwrite_drafts and (name + ".boxes-draft.json") in entries:
+            skipped_has_draft += 1
+            continue
+        candidates.append(pair)
+    selected = candidates[:limit] if limit is not None else candidates
+    return {
+        "labeled_total": len(pairs),
+        "skipped_has_boxes": skipped_has_boxes,
+        "skipped_has_draft": skipped_has_draft,
+        "candidate_total": len(candidates),
+        "targets": selected,
+    }
+
+
+def generate_drafts(data_dir, url, overwrite_drafts=False, limit=None,
+                    concurrency=1, dry_run=False, assets_dir=None,
+                    progress=True, generated_at=None,
+                    progress_stream=None):
+    """ラベル済み画像から完全一致分だけ座標下書きを生成する。"""
+    if (not isinstance(concurrency, int)
+            or isinstance(concurrency, bool)
+            or not 1 <= concurrency <= 3):
+        raise ValueError("concurrency は1〜3の整数で指定してください")
+    images_dir = Path(data_dir) / "images"
+    if not images_dir.is_dir():
+        raise FileNotFoundError(
+            f"images ディレクトリがありません: {images_dir}")
+    total_notes_map = label_format.default_total_notes_map(assets_dir)
+    pairs = evaluation.load_pairs(images_dir, total_notes_map)
+    plan = plan_draft_targets(
+        images_dir, pairs, overwrite_drafts=overwrite_drafts, limit=limit)
+    targets = plan["targets"]
+
+    summary = {
+        "dry_run": bool(dry_run),
+        "labeled_total": plan["labeled_total"],
+        "candidate_total": plan["candidate_total"],
+        "target_count": len(targets),
+        "processed": 0,
+        "full_match": 0,
+        "written": 0,
+        "mismatch": 0,
+        "failed": 0,
+        "skipped_has_boxes": plan["skipped_has_boxes"],
+        "skipped_has_draft": plan["skipped_has_draft"],
+        "skipped_no_boxes": 0,
+        "skipped_total": (
+            plan["skipped_has_boxes"] + plan["skipped_has_draft"]),
+        "concurrency": concurrency,
+        "overwrite_drafts": bool(overwrite_drafts),
+        "limit": limit,
+        "failure_reasons": {},
+    }
+    if dry_run or not targets:
+        return summary
+
+    stream = progress_stream or sys.stdout
+    started = time.monotonic()
+    failure_reasons = Counter()
+
+    def emit_progress():
+        if not progress:
+            return
+        done = summary["processed"]
+        total = summary["target_count"]
+        if done % 10 != 0 and done != total:
+            return
+        elapsed = time.monotonic() - started
+        eta = ""
+        if done and done < total:
+            eta_sec = elapsed / done * (total - done)
+            eta = f" ETA約{eta_sec:.0f}秒"
+        print(
+            f"下書き進捗: {done}/{total} "
+            f"成功(一致){summary['full_match']} "
+            f"書出{summary['written']} "
+            f"不一致{summary['mismatch']} "
+            f"失敗{summary['failed']} "
+            f"スキップ{summary['skipped_total']} "
+            f"経過{elapsed:.0f}秒{eta}",
+            file=stream,
+            flush=True,
+        )
+
+    def fetch_one(pair):
+        img_path = images_dir / pair["image"]
+        data = img_path.read_bytes()
+        pred = evaluation.fetch_prediction(
+            url, pair["image"], data, trace=True)
+        return data, pred
+
+    def handle_result(pair, data, pred, trace_verified):
+        summary["processed"] += 1
+        if not isinstance(pred, dict):
+            summary["failed"] += 1
+            failure_reasons["invalid_response"] += 1
+            emit_progress()
+            return False
+
+        trace = pred.get("trace")
+        trace_error = pred.get("trace_error")
+        if not isinstance(trace, dict):
+            message = (
+                "traceが返りませんでした。result-calc の "
+                "OCR_ALLOW_TRACE=1 と運用者キー（OCR_API_KEY）を"
+                f"確認してください: {trace_error or 'trace missing'}"
+            )
+            if not trace_verified:
+                raise TraceUnavailableError(message)
+            summary["failed"] += 1
+            failure_reasons["trace_missing"] += 1
+            emit_progress()
+            return True
+
+        # 予測評価用コピー（trace を除いて評価）
+        pred_clean = {
+            k: v for k, v in pred.items()
+            if k not in ("trace", "trace_error")
+        }
+        if not is_full_match(pair, pred_clean, total_notes_map):
+            summary["mismatch"] += 1
+            emit_progress()
+            return True
+
+        summary["full_match"] += 1
+        width, height = _resolve_image_dimensions(data, trace)
+        try:
+            draft_boxes = extract_draft_boxes_from_trace(trace, width, height)
+        except ValueError:
+            summary["failed"] += 1
+            failure_reasons["invalid_boxes"] += 1
+            emit_progress()
+            return True
+
+        if not draft_boxes:
+            summary["skipped_no_boxes"] += 1
+            summary["skipped_total"] += 1
+            emit_progress()
+            return True
+
+        payload = build_draft_payload(
+            pair["image"], draft_boxes, generated_at=generated_at)
+        draft_path = images_dir / (pair["image"] + ".boxes-draft.json")
+        try:
+            content = (
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+            _atomic_write_bytes(draft_path, content)
+        except OSError:
+            summary["failed"] += 1
+            failure_reasons["write_error"] += 1
+            emit_progress()
+            return True
+
+        summary["written"] += 1
+        emit_progress()
+        return True
+
+    def record_fetch_error(exc):
+        summary["processed"] += 1
+        summary["failed"] += 1
+        failure_reasons[type(exc).__name__] += 1
+        emit_progress()
+
+    pending = list(targets)
+    trace_verified = False
+    while pending:
+        # 最初の1件で trace が返ることを確認するまで逐次実行（設定ミスで大量送信しない）
+        if concurrency == 1 or not trace_verified:
+            pair = pending.pop(0)
+            try:
+                data, pred = fetch_one(pair)
+            except Exception as e:
+                record_fetch_error(e)
+                continue
+            verified = handle_result(pair, data, pred, trace_verified)
+            if verified:
+                trace_verified = True
+            continue
+
+        batch = pending
+        pending = []
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            future_to_pair = {
+                executor.submit(fetch_one, pair): pair for pair in batch
+            }
+            for future in as_completed(future_to_pair):
+                pair = future_to_pair[future]
+                try:
+                    data, pred = future.result()
+                except Exception as e:
+                    record_fetch_error(e)
+                    continue
+                handle_result(pair, data, pred, trace_verified=True)
+
+    summary["failure_reasons"] = dict(sorted(failure_reasons.items()))
+    return summary
+
+
+def render_drafts_summary(summary):
+    header = (
+        "== 座標下書き生成ドライラン =="
+        if summary.get("dry_run")
+        else "== 座標下書き生成サマリ =="
+    )
+    lines = [
+        header,
+        f"ラベル済み総数: {summary['labeled_total']}",
+        f"スキップ合計: {summary['skipped_total']} "
+        f"(人間入力済み: {summary['skipped_has_boxes']}, "
+        f"下書き既存: {summary['skipped_has_draft']}, "
+        f"矩形なし: {summary['skipped_no_boxes']})",
+        f"未処理候補数: {summary['candidate_total']}",
+        f"今回の対象件数: {summary['target_count']}",
+    ]
+    if summary.get("dry_run"):
+        lines.append("dry-run: OCR送信もファイル書き込みも行いません")
+        return "\n".join(lines)
+    lines.extend([
+        f"処理数: {summary['processed']}",
+        f"完全一致: {summary['full_match']}",
+        f"下書き書き出し: {summary['written']}",
+        f"不一致: {summary['mismatch']}",
+        f"失敗: {summary['failed']}",
+    ])
+    if summary.get("failure_reasons"):
+        reasons = ", ".join(
+            f"{k}={v}" for k, v in summary["failure_reasons"].items())
+        lines.append(f"失敗内訳: {reasons}")
+    return "\n".join(lines)
+
+
+def _positive_int(value):
+    try:
+        n = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(
+            f"正の整数で指定してください: {value!r}") from e
+    if n <= 0:
+        raise argparse.ArgumentTypeError(
+            f"正の整数で指定してください: {value!r}")
+    return n
+
+
+def _cmd_inventory(args):
+    data_dir = Path(args.data_dir)
+    if not (data_dir / "images").is_dir():
+        print(
+            f"エラー: images ディレクトリがありません: {data_dir / 'images'}",
+            file=sys.stderr)
+        return 2
+    records = load_annotated_records(
+        data_dir,
+        assets_dir=args.assets_dir,
+        dataset_version=args.dataset_version,
+        near_duplicate_threshold=args.near_duplicate_threshold,
+    )
+    inv = build_inventory(records, dataset_version=args.dataset_version)
+    text_output = render_inventory_text(inv)
+    json_output = json.dumps(inv, ensure_ascii=False, indent=2)
+
+    main_content = json_output if args.json else text_output
+    notice_stream = (
+        sys.stderr if (args.json and not args.output) else sys.stdout)
+    if args.output:
+        _atomic_write_bytes(
+            args.output, (main_content + "\n").encode("utf-8"))
+        print(f"出力しました: {args.output}", file=notice_stream)
+    else:
+        print(main_content)
+
+    if args.json_output:
+        _atomic_write_bytes(
+            args.json_output, (json_output + "\n").encode("utf-8"))
+        print(f"JSON出力しました: {args.json_output}", file=notice_stream)
+
+    if args.drop_dir:
+        try:
+            fname = drop_filename("dataset-inventory")
+            drop_file = write_drop_text(args.drop_dir, fname, text_output)
+        except DropWriteError as e:
+            print(f"エラー: {e}", file=sys.stderr)
+            return 2
+        print(f"muse-drop配置: {drop_file}", file=notice_stream)
+    return 0
+
+
+def _cmd_manifest(args):
+    data_dir = Path(args.data_dir)
+    if not (data_dir / "images").is_dir():
+        print(
+            f"エラー: images ディレクトリがありません: {data_dir / 'images'}",
+            file=sys.stderr)
+        return 2
+    records = load_annotated_records(
+        data_dir,
+        assets_dir=args.assets_dir,
+        dataset_version=args.dataset_version,
+        near_duplicate_threshold=args.near_duplicate_threshold,
+    )
+    manifest = build_export_manifest(
+        records,
+        dataset_version=args.dataset_version,
+        generated_at=args.generated_at,
+        near_duplicate_threshold=args.near_duplicate_threshold,
+    )
+    out_path = Path(args.output)
+    payload = (
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True)
+        + "\n"
+    ).encode("utf-8")
+    _atomic_write_bytes(out_path, payload)
+    print(render_manifest_summary(manifest, out_path))
+    return 0
+
+
+def _cmd_drafts(args):
+    try:
+        summary = generate_drafts(
+            args.data_dir,
+            args.url,
+            overwrite_drafts=args.overwrite_drafts,
+            limit=args.limit,
+            concurrency=args.concurrency,
+            dry_run=args.dry_run,
+            assets_dir=args.assets_dir,
+            progress=not args.dry_run,
+        )
+    except (FileNotFoundError, TraceUnavailableError, ValueError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+
+    summary_text = render_drafts_summary(summary)
+    print(summary_text)
+    if args.drop_dir and not args.dry_run:
+        try:
+            fname = drop_filename("dataset-drafts")
+            drop_file = write_drop_text(args.drop_dir, fname, summary_text)
+        except DropWriteError as e:
+            print(f"エラー: {e}", file=sys.stderr)
+            return 2
+        print(f"muse-drop配置: {drop_file}")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="教師データの棚卸し・split manifest書き出し・座標下書き生成ツール"
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    # inventory
+    p_inv = sub.add_parser(
+        "inventory",
+        help="教師データの棚卸し集計を出力する（個人情報なし）")
+    p_inv.add_argument(
+        "--data-dir", default=_default_data_dir(),
+        help="labeling データディレクトリ（既定: LABELING_DATA_DIR）")
+    p_inv.add_argument(
+        "--assets-dir", default=None,
+        help="マスターデータディレクトリ")
+    p_inv.add_argument(
+        "--dataset-version", default=tuning_dataset.DATASET_VERSION,
+        help="データセット版")
+    p_inv.add_argument(
+        "--near-duplicate-threshold", type=int,
+        default=tuning_dataset.DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+        help="近重複しきい値（既定: 6、-1で無効化）")
+    p_inv.add_argument(
+        "--json", action="store_true",
+        help="標準出力／--output を JSON 形式で出す")
+    p_inv.add_argument(
+        "--output", default=None,
+        help="出力先ファイルパス（未指定時は標準出力）")
+    p_inv.add_argument(
+        "--json-output", default=None,
+        help="集計JSONを別ファイルにも保存する場合の出力先")
+    p_inv.add_argument(
+        "--drop-dir", default=None,
+        help="集計テキストを muse-drop 形式で配置するディレクトリ")
+    p_inv.set_defaults(func=_cmd_inventory)
+
+    # manifest
+    p_man = sub.add_parser(
+        "manifest",
+        help="座標有無とholdout注記付き split manifest を書き出す")
+    p_man.add_argument(
+        "--data-dir", default=_default_data_dir(),
+        help="labeling データディレクトリ（既定: LABELING_DATA_DIR）")
+    p_man.add_argument(
+        "--assets-dir", default=None,
+        help="マスターデータディレクトリ")
+    p_man.add_argument(
+        "--output", required=True,
+        help="manifest JSON の出力先パス（必須）")
+    p_man.add_argument(
+        "--dataset-version", default=tuning_dataset.DATASET_VERSION,
+        help="データセット版")
+    p_man.add_argument(
+        "--near-duplicate-threshold", type=int,
+        default=tuning_dataset.DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+        help="近重複しきい値（既定: 6、-1で無効化）")
+    p_man.add_argument(
+        "--generated-at", default=None,
+        help="生成日時（ISO文字列。未指定なら決定的出力のため省略）")
+    p_man.set_defaults(func=_cmd_manifest)
+
+    # drafts
+    p_dr = sub.add_parser(
+        "drafts",
+        help="完全一致画像の trace.regions から座標下書きを自動生成する")
+    p_dr.add_argument(
+        "--data-dir", default=_default_data_dir(),
+        help="labeling データディレクトリ（既定: LABELING_DATA_DIR）")
+    p_dr.add_argument(
+        "--assets-dir", default=None,
+        help="マスターデータディレクトリ")
+    p_dr.add_argument(
+        "--url", default=_default_result_calc_url(),
+        help="result-calc /ocr のURL（既定: RESULT_CALC_URL）")
+    p_dr.add_argument(
+        "--limit", type=_positive_int, default=None,
+        help="処理する未処理対象の上限件数")
+    p_dr.add_argument(
+        "--concurrency", type=int, choices=(1, 2, 3), default=1,
+        help="並行送信数（1〜3、既定: 1）")
+    p_dr.add_argument(
+        "--overwrite-drafts", action="store_true",
+        help="既存の .boxes-draft.json を上書きする（.boxes.json は常にスキップ）")
+    p_dr.add_argument(
+        "--dry-run", action="store_true",
+        help="OCR送信・ファイル書き込みをせず対象件数だけ表示する")
+    p_dr.add_argument(
+        "--drop-dir", default=None,
+        help="実行結果サマリを muse-drop 形式で配置するディレクトリ")
+    p_dr.set_defaults(func=_cmd_drafts)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 0
+    if hasattr(args, "near_duplicate_threshold") and not (
+            -1 <= args.near_duplicate_threshold <= 512):
+        parser.error(
+            "--near-duplicate-threshold は-1〜512で指定してください")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
