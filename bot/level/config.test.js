@@ -384,6 +384,17 @@ test('grantNewSongXp: 難易度ごと1回＋全難易度ボーナス、二重付
     assert.equal(grants.length, 4);
     assert.equal(grants.reduce((sum, g) => sum + g.xp, 0), 80);
 
+    // 終了時お知らせ用の集計（別ギルド・別ランキングでは空）
+    assert.deepEqual(
+      result.service.newSongXpSummary({ guildId: '222', rankingId: 'r1' }),
+      [{ userId: '999', xp: 80, difficultyCount: 3, bonus: true }]);
+    assert.deepEqual(
+      result.service.newSongXpSummary({ guildId: 'other', rankingId: 'r1' }),
+      []);
+    assert.deepEqual(
+      result.service.newSongXpSummary({ guildId: '222', rankingId: 'none' }),
+      []);
+
     // 別ランキングでは改めて付与される
     const other = await result.service.grantNewSongXp({
       guildId: '222',
