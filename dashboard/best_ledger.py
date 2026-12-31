@@ -20,7 +20,14 @@ test_best_ledger.py で固定している。
   （難易度不明でも総ノーツ数と一意に一致すればその難易度）
 - 同じ画像の再投稿はチャンネル内で最も早い投稿だけを数える
 - 同点の自己ベストは先に達成した方を残す
+- ランキング有効ギルドのデータだけを入れる（bot が同期する
+  許可リストで絞る。未同期の間は台帳を空に保つ）
+
+表示名は台帳行に持たず、ユーザー一覧（ディレクトリ）を別ファイルで
+管理する。脱退済み・未知のユーザーは「セカイの住人#xxxx」
+（ユーザーIDの sha256 先頭4桁）と表示する。
 """
+import hashlib
 import json
 import os
 import tempfile
@@ -157,15 +164,32 @@ def _records_of(entry):
     }]
 
 
-def build_rows(entries, song_table, song_ids=None):
+def build_rows(entries, song_table, song_ids=None, ranking_guilds=None):
     """統一エントリ一覧から台帳行を作る。
 
     song_table は entries.load_song_data の表
     {(曲名, 難易度): {level, total_notes}}。song_ids は
     {曲名: 曲ID}（任意。無ければ song_id は None）。
+    ranking_guilds はランキング有効ギルド一覧
+    [{guild_id, result_channel_id}]。渡された場合はそのギルドの
+    データだけを入れる（guild_id 欠落の旧記録は、リザルト
+    チャンネル一致のときだけ入れる）。None は絞り込みなし
+    （単体テスト用。dashboard 経由では常に渡す）。
     戻り値は行 dict のリスト（キー順にソート済み）。
     """
     song_ids = song_ids or {}
+    allowed_guild_ids = None
+    allowed_result_channels = set()
+    if ranking_guilds is not None:
+        allowed_guild_ids = set()
+        for guild in ranking_guilds:
+            if not isinstance(guild, dict):
+                continue
+            if guild.get("guild_id"):
+                allowed_guild_ids.add(str(guild["guild_id"]))
+            if guild.get("result_channel_id"):
+                allowed_result_channels.add(
+                    str(guild["result_channel_id"]))
     candidates = []
     for entry in entries or []:
         if not isinstance(entry, dict):
@@ -191,11 +215,21 @@ def build_rows(entries, song_table, song_ids=None):
             posted_at = entries_mod.parse_datetime(record.get("posted_at"))
             if not author_id or not channel_id or posted_at is None:
                 continue
+            guild_id = (str(record["guild_id"])
+                        if record.get("guild_id")
+                        else (str(entry["guild_id"])
+                              if entry.get("guild_id") else None))
+            if allowed_guild_ids is not None:
+                # ランキング有効ギルド以外は台帳に入れない。
+                # guild_id 欠落の旧記録は、許可ギルドの
+                # リザルトチャンネル投稿と分かる場合だけ入れる
+                if guild_id is not None:
+                    if guild_id not in allowed_guild_ids:
+                        continue
+                elif str(channel_id) not in allowed_result_channels:
+                    continue
             candidates.append({
-                "guild_id": (str(record["guild_id"])
-                             if record.get("guild_id")
-                             else (str(entry["guild_id"])
-                                   if entry.get("guild_id") else None)),
+                "guild_id": guild_id,
                 "channel_id": str(channel_id),
                 "song_id": song_ids.get(title),
                 "song_title": title,
@@ -248,17 +282,23 @@ def build_rows(entries, song_table, song_ids=None):
 
 # ---- 保存・読み込み ----
 
-def make_ledger(rows, source_entries, built_at=None):
+def make_ledger(rows, source_entries, built_at=None,
+                ranking_guild_ids=None):
     built_at = built_at or datetime.now(timezone.utc)
     return {
         "version": LEDGER_VERSION,
         "built_at": built_at.astimezone(timezone.utc).isoformat(),
         "source_entries": int(source_entries),
+        # 構築時に使ったランキング有効ギルド一覧（未同期なら None）。
+        # 許可リストが変わったら鮮度内でも再構築するための記録
+        "ranking_guild_ids": (
+            sorted(str(g) for g in ranking_guild_ids)
+            if ranking_guild_ids is not None else None),
         "rows": rows,
     }
 
 
-def save_ledger(path, ledger):
+def save_json_atomic(path, data):
     """同一ディレクトリ内の一時ファイル経由で atomic に書く。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,7 +306,7 @@ def save_ledger(path, ledger):
         dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(ledger, f, ensure_ascii=False)
+            json.dump(data, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, path)
@@ -276,6 +316,10 @@ def save_ledger(path, ledger):
         except OSError:
             pass
         raise
+
+
+def save_ledger(path, ledger):
+    save_json_atomic(path, ledger)
 
 
 def load_ledger(path):
@@ -341,3 +385,175 @@ def load_song_ids(assets_dir):
                 and isinstance(song.get("id"), int):
             ids.setdefault(song["title"], song["id"])
     return ids
+
+
+# ---- ランキング有効ギルド許可リスト ----
+# 正は bot 側の設定（新曲チャレンジ ranking.enabled）。
+# bot が内部APIで同期し、dashboard は永続化して再構築時の
+# フィルタに使う。未同期の間は None（台帳を空に保つ安全側）。
+
+def _is_id(value):
+    return isinstance(value, str) and value.isdigit() and len(value) <= 32
+
+
+def normalize_ranking_guilds(raw):
+    """同期ペイロードを検証して正規化する。不正なら None。"""
+    if not isinstance(raw, list) or len(raw) > 16:
+        return None
+    guilds = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        guild_id = str(item.get("guild_id") or "")
+        if not _is_id(guild_id) or guild_id in seen:
+            return None
+        seen.add(guild_id)
+        channel_id = item.get("result_channel_id")
+        if channel_id is not None:
+            channel_id = str(channel_id)
+            if not _is_id(channel_id):
+                return None
+        guilds.append({
+            "guild_id": guild_id,
+            "result_channel_id": channel_id,
+        })
+    guilds.sort(key=lambda g: g["guild_id"])
+    return guilds
+
+
+def load_ranking_guilds(path):
+    """許可リストを読む。無い・壊れている場合は None（未同期扱い）。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return normalize_ranking_guilds(data.get("guilds"))
+
+
+def save_ranking_guilds(path, guilds, now=None):
+    now = now or datetime.now(timezone.utc)
+    save_json_atomic(path, {
+        "version": 1,
+        "updated_at": now.astimezone(timezone.utc).isoformat(),
+        "guilds": guilds,
+    })
+
+
+# ---- ユーザー一覧（ディレクトリ） ----
+# 台帳行はユーザーIDだけを持ち、表示名はここで別に管理する。
+# bot がランキング有効ギルドのメンバー一覧を定期同期し、
+# 同期で見えなくなったユーザーは present=False（行は消さない）。
+
+DIRECTORY_VERSION = 1
+
+
+def fallback_display_name(user_id):
+    """脱退済み・未知ユーザーの表示名。IDから安定して決まる
+    短いハッシュ付き（ID末尾そのままは使わない）。
+    bot 側 logic.js の fallbackDisplayName と一致させる。"""
+    digest = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()
+    return f"セカイの住人#{digest[:4]}"
+
+
+def empty_directory():
+    return {"version": DIRECTORY_VERSION, "guilds": {}}
+
+
+def load_directory(path):
+    """ユーザー一覧を読む。無い・壊れている場合は空
+    （次のメンバー同期で復旧する）。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return empty_directory()
+    if not isinstance(data, dict) \
+            or data.get("version") != DIRECTORY_VERSION \
+            or not isinstance(data.get("guilds"), dict):
+        return empty_directory()
+    return data
+
+
+def save_directory(path, directory):
+    save_json_atomic(path, directory)
+
+
+def normalize_members(raw):
+    """メンバー同期ペイロードを検証して正規化する。不正なら None。
+    空リストは全員脱退と誤認しないよう不正として扱う。"""
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 20000:
+        return None
+    members = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        user_id = str(item.get("user_id") or "")
+        if not _is_id(user_id) or user_id in seen:
+            return None
+        seen.add(user_id)
+        names = {}
+        for key in ("display_name", "username"):
+            value = item.get(key)
+            if value is not None and (
+                    not isinstance(value, str) or len(value) > 100):
+                return None
+            names[key] = value or None
+        members.append({"user_id": user_id, **names})
+    return members
+
+
+def apply_member_sync(directory, guild_id, members, now=None):
+    """メンバー全一覧を反映する。載っている人は present=True で
+    名前を更新し、載っていない既存ユーザーは present=False にする
+    （行は消さない）。members は normalize_members 済み前提。
+    戻り値は (present数, 脱退数)。"""
+    now = now or datetime.now(timezone.utc)
+    now_iso = now.astimezone(timezone.utc).isoformat()
+    guilds = directory.setdefault("guilds", {})
+    guild = guilds.setdefault(str(guild_id), {"members": {}})
+    stored = guild.setdefault("members", {})
+    seen = set()
+    for member in members:
+        user_id = member["user_id"]
+        seen.add(user_id)
+        stored[user_id] = {
+            "display_name": member.get("display_name"),
+            "username": member.get("username"),
+            "present": True,
+            "last_seen_at": now_iso,
+        }
+    departed = 0
+    for user_id, record in stored.items():
+        if user_id not in seen:
+            record["present"] = False
+            departed += 1
+    guild["synced_at"] = now_iso
+    return len(seen), departed
+
+
+def resolve_display(directory, guild_id, user_id):
+    """(表示名, 在籍中か) を返す。在籍中は現在の表示名、
+    脱退済み・ディレクトリに無い場合はセカイの住人表示。"""
+    record = ((directory or {}).get("guilds") or {}) \
+        .get(str(guild_id), {}).get("members", {}) \
+        .get(str(user_id))
+    if isinstance(record, dict) and record.get("present"):
+        name = record.get("display_name") or record.get("username")
+        if name:
+            return name, True
+    return fallback_display_name(user_id), False
+
+
+def join_display_names(rows, directory, guild_id):
+    """台帳行へ表示名と在籍状態を join したコピーを返す。"""
+    joined = []
+    for row in rows:
+        name, present = resolve_display(
+            directory, guild_id, row.get("user_id"))
+        joined.append({**row, "display_name": name, "present": present})
+    return joined
