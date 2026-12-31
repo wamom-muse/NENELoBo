@@ -12,6 +12,7 @@ import {
   rarityLabel,
 } from './bump-gacha.js';
 import { emojiForRarity, formatEndAtJst } from './gacha-catalog.js';
+import { bigEmojiRows } from './gacha-reveal.js';
 import {
   performSimpleGachaDraw,
   performGacha10,
@@ -68,28 +69,26 @@ const FALLBACK_NOTES = {
   'draw-failed': '（このガチャは排出構成が読めないため、固定配分の簡易ガチャで引いたよ）',
 };
 
-function emojiRows(cards) {
+// 10連1チャンク分の表示材料。絵文字行は見出し記法で大きくし、
+// 10連の開示演出（commands.js）でも同じ材料を使えるよう分けて返す。
+function chunkParts(cards, bonusEvents = []) {
   const emojis = cards.map((card) => emojiForRarity(card.rarity));
-  const rows = [];
-  for (let i = 0; i < emojis.length; i += 5) {
-    rows.push(emojis.slice(i, i + 5).join(' '));
-  }
-  return rows;
-}
-
-function chunkText(cards, bonusEvents = []) {
-  const lines = emojiRows(cards);
+  const detailLines = [];
   for (const card of cards) {
     if (card.rarity === 'rarity_4' || card.rarity === 'rarity_birthday') {
-      lines.push(`${formatCardName(card)}${card.isPickup ? '（PU）' : ''}`);
+      detailLines.push(`${formatCardName(card)}${card.isPickup ? '（PU）' : ''}`);
     }
   }
   for (const event of bonusEvents) {
-    lines.push(event.kind === 'pickup'
+    detailLines.push(event.kind === 'pickup'
       ? '🎁 ガチャボーナス100P到達！ピックアップ確定'
       : '🎁 ガチャボーナス50P到達！星4確定');
   }
-  return lines.join('\n');
+  return {
+    emojis,
+    detailLines,
+    text: [...bigEmojiRows(emojis), ...detailLines].join('\n'),
+  };
 }
 
 function linkedSummary(allCards, { bonusEligible, bonusPoints, pulls }) {
@@ -118,10 +117,11 @@ function runLinked({ catalog, entry, pulls, random }) {
   let bonusPoints = 0;
   let bonusEligible = false;
 
+  let reveal = null;
   if (pulls === 1) {
     const card = drawOne({ catalog, gacha, random });
     if (!card) return null;
-    chunks.push(chunkText([card]));
+    chunks.push(chunkParts([card]).text);
     allCards.push(card);
   } else {
     const tens = pulls / 10;
@@ -130,8 +130,13 @@ function runLinked({ catalog, entry, pulls, random }) {
       if (!draw) return null;
       bonusPoints = draw.bonusPoints;
       bonusEligible = draw.bonusEligible;
-      chunks.push(chunkText(draw.results, draw.bonusEvents));
+      const parts = chunkParts(draw.results, draw.bonusEvents);
+      chunks.push(parts.text);
       allCards.push(...draw.results);
+      // 10連だけ1枚ずつ開示する材料を渡す（100連は編集が多すぎるため無し）。
+      if (pulls === 10) {
+        reveal = { emojis: parts.emojis, restLines: parts.detailLines };
+      }
     }
   }
 
@@ -143,6 +148,7 @@ function runLinked({ catalog, entry, pulls, random }) {
       `-# ${formatTopRate(gacha)}・${formatEndAtJst(gacha.endAt)}まで`,
     ],
     chunkTexts: chunks,
+    reveal,
     summaryLines: linkedSummary(allCards, { bonusEligible, bonusPoints, pulls }),
   };
 }
@@ -156,7 +162,8 @@ function runFallback({ pulls, reason }) {
       mode: 'fallback',
       reason,
       headerLines,
-      chunkTexts: results.map((chunk) => chunk.join(' ')),
+      chunkTexts: results.map((chunk) => bigEmojiRows(chunk).join('\n')),
+      reveal: null,
       summaryLines: [
         `> 星2..............${star2}枚`,
         `> 星3..............${star3}枚`,
@@ -184,7 +191,8 @@ function runFallback({ pulls, reason }) {
       mode: 'fallback',
       reason,
       headerLines,
-      chunkTexts: [`${results.slice(0, 5).join(' ')}\n${results.slice(5).join(' ')}`],
+      chunkTexts: [bigEmojiRows(results).join('\n')],
+      reveal: { emojis: results, restLines: [] },
       summaryLines,
     };
   }
@@ -196,7 +204,8 @@ function runFallback({ pulls, reason }) {
     mode: 'fallback',
     reason,
     headerLines,
-    chunkTexts: [results.join(' ')],
+    chunkTexts: [bigEmojiRows(results).join('\n')],
+    reveal: null,
     summaryLines,
   };
 }

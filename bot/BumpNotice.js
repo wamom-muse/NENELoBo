@@ -27,6 +27,7 @@ import {
   emojiForRarity,
   formatEndAtJst,
 } from './gacha-catalog.js';
+import { bigEmojiRows, sendWithReveal } from './gacha-reveal.js';
 
 // 状態は共有データボリューム（/app/data）に置く。コンテナを再作成しても
 // ここが残るので、再起動時はこの状態から監視・通知を復元する。
@@ -567,44 +568,6 @@ function formatSettlementLines(events) {
   return lines;
 }
 
-// 1投稿にまとめて送り、カード絵文字を左上から1枚ずつ編集で開示する。
-// 編集間隔はDiscordのレートリミットに配慮して既定950ms/枚。
-// 編集に失敗しても最終形が必ず届くよう、失敗時は最終内容を送り直す。
-async function sendWithReveal(mainChannel, { headerLines, emojis, restLines, revealIntervalMs, sleep }) {
-  const maskedRows = (revealedCount) => {
-    const masked = process.env.EMOJI_MASKED || '❓';
-    const cells = emojis.map((emoji, i) => (i < revealedCount ? emoji : masked));
-    // カード絵文字の行は見出し記法で大きく表示する。
-    return [`# ${cells.slice(0, 5).join(' ')}`, `# ${cells.slice(5).join(' ')}`];
-  };
-  const finalContent = [
-    ...headerLines,
-    ...maskedRows(emojis.length),
-    ...restLines,
-  ].join('\n');
-
-  if (!mainChannel) return null;
-  if (!(revealIntervalMs > 0) || emojis.length === 0) {
-    return mainChannel.send(finalContent);
-  }
-
-  let message;
-  try {
-    message = await mainChannel.send([...headerLines, ...maskedRows(0)].join('\n'));
-    for (let revealed = 1; revealed <= emojis.length; revealed++) {
-      await sleep(revealIntervalMs);
-      const content = revealed === emojis.length
-        ? finalContent
-        : [...headerLines, ...maskedRows(revealed)].join('\n');
-      await message.edit(content);
-    }
-    return message;
-  } catch (err) {
-    console.error('❌ ガチャ結果の開示編集に失敗したため、最終形を送り直します:', err);
-    return mainChannel.send(finalContent);
-  }
-}
-
 export async function runLinkedBumpGacha(mainChannel, {
   nowMs = Date.now(),
   random = Math.random,
@@ -759,18 +722,18 @@ export async function runLinkedBumpGacha(mainChannel, {
   );
 
   const restLines = [...detailLines, ...summaryLines];
+  if (!mainChannel) return null;
   if (gacha && draw) {
     // 連動時は1投稿＋編集で1枚ずつ開示する。
-    return sendWithReveal(mainChannel, {
+    return sendWithReveal({
+      send: (content) => mainChannel.send(content),
       headerLines, emojis, restLines, revealIntervalMs, sleep,
     });
   }
   // フォールバックは開示演出なしで1投稿にまとめる。
-  if (mainChannel) {
-    const rows = [`# ${emojis.slice(0, 5).join(' ')}`, `# ${emojis.slice(5).join(' ')}`];
-    return mainChannel.send([...headerLines, ...rows, ...restLines].join('\n'));
-  }
-  return null;
+  return mainChannel.send(
+    [...headerLines, ...bigEmojiRows(emojis), ...restLines].join('\n'),
+  );
 }
 
 let bumpHandlerRegistered = false;
