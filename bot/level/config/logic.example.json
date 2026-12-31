@@ -23,5 +23,9 @@
   },
   "pomodoroXp": {
     "xpPerFocusMinute": 0
+  },
+  "newSongXp": {
+    "xpPerDifficulty": 0,
+    "allDifficultiesBonusXp": 0
   }
 }
