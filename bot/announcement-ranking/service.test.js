@@ -518,6 +518,42 @@ test('リマインドは集約され、終了時は各ボードが最終結果�
   assert.equal(finalPayloads.length, 2);
 });
 
+test('終了時にEXP獲得を1回だけ知らせ、獲得者なしの曲では投稿しない', async (t) => {
+  const ctx = await setupTwoSongs(t, {
+    levelService: {
+      grantNewSongXp: async () => ({ enabled: true, grants: [] }),
+      newSongXpSummary: ({ rankingId }) => (
+        rankingId.includes('201')
+          ? [
+            { userId: 'user-1', xp: 1000, difficultyCount: 5, bonus: true },
+            { userId: 'user-2', xp: 300, difficultyCount: 3, bonus: false },
+          ]
+          : []),
+    },
+  });
+  await ctx.service.tick();
+  const sent = ctx.channels['ranking-ch'].sent;
+  const rankings = Object.values(ctx.store.state.rankings);
+  const endMs = rankings[0].endMs;
+
+  ctx.setNow(endMs + 60 * 1000);
+  await ctx.service.tick();
+  const notices = sent.filter((m) => /EXP獲得/.test(m.content));
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].content, /🎵 新曲チャレンジEXP獲得「曲A」/);
+  assert.match(notices[0].content, /<@user-1> \*\*1,000EXP\*\*（全難易度ボーナス込み）/);
+  assert.match(notices[0].content, /<@user-2> \*\*300EXP\*\*（3難易度分）/);
+  assert.deepEqual(
+    notices[0].payload.allowedMentions, { users: ['user-1', 'user-2'] });
+  assert.ok(rankings.every((r) => r.phase === 'final' && r.xpNoticePostedAt));
+
+  // 終了処理を再実行しても二重投稿しない
+  const sentCount = sent.length;
+  ctx.setNow(endMs + 10 * 60 * 1000);
+  await ctx.service.tick();
+  assert.equal(sent.length, sentCount);
+});
+
 test('描画失敗時はテキスト版ボードへフォールバックする', async (t) => {
   const ctx = await setupTwoSongs(t, {
     fetchBoardImageFn: async () => null,
