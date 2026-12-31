@@ -1355,3 +1355,155 @@ test('脱退確定はセカイの住人、一時失敗は前回表示名を使�
   assert.match(names.get('never-seen'), /^セカイの住人#[0-9a-f]{4}$/);
   assert.notEqual(names.get('gone-1'), names.get('never-seen'));
 });
+
+test('復刻は最後の新曲追加+7日で開始し、二重開始しない', async (t) => {
+  const channels = {
+    'announce-ch': fakeChannel('announce-ch'),
+    'result-ch': fakeChannel('result-ch'),
+    'board-ch': fakeChannel('board-ch'),
+  };
+  const day = 24 * 60 * 60 * 1000;
+  const lastNewMs = Date.UTC(2027, 0, 5, 6, 0, 0); // 1/5 15:00 JST
+  let now = lastNewMs + 6 * day;
+  const index = buildSongIndex(
+    [
+      { id: 1, title: '既存曲A', publishedAt: lastNewMs - 365 * day },
+      { id: 2, title: '既存曲B', publishedAt: lastNewMs - 300 * day },
+      { id: 3, title: '最後の新曲', publishedAt: lastNewMs },
+      { id: 4, title: '未来の曲', publishedAt: lastNewMs + 30 * day },
+    ],
+    [1, 2, 3, 4].map((musicId) => ({
+      musicId, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100,
+    })),
+  );
+  const boardPayloads = [];
+  const { service, store } = makeService(t, {
+    env: ENV,
+    channels,
+    deps: {
+      nowFn: () => now,
+      randomFn: () => 0,
+      loadSongIndexFn: async () => index,
+      fetchRankingEntriesFn: async () => [],
+      fetchBestLedgerFn: async () => [{
+        guild_id: 'g1',
+        channel_id: 'old-ch',
+        song_title: '既存曲A',
+        user_id: 'user-2',
+        difficulty: 'MASTER',
+        perfect: 100, great: 0, good: 0, bad: 0, miss: 0,
+        posted_at: new Date(lastNewMs - 100 * day).toISOString(),
+        image_name: 'past.png',
+        entry_key: 'img:past.png',
+      }],
+      fetchBoardImageFn: async (payload) => {
+        boardPayloads.push(payload);
+        return { name: 'ranking-board.png' };
+      },
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.resultChannelId = 'result-ch';
+    s.ranking.boardChannelId = 'board-ch';
+    s.ranking.enabled = true;
+    s.revival.enabled = true;
+  });
+
+  // 追加+6日ではまだ始まらない
+  await service.tick();
+  assert.equal(Object.keys(store.state.rankings).length, 0);
+
+  // 追加+7日（1/12）で開始。完全ランダムで既存曲Aが選ばれ、
+  // 過去ベストのuser-2が初期順位に入る
+  now = lastNewMs + 7 * day;
+  await service.tick();
+  const rankings = Object.values(store.state.rankings);
+  assert.equal(rankings.length, 1);
+  assert.equal(rankings[0].kind, 'revival');
+  assert.equal(rankings[0].songTitle, '既存曲A');
+  assert.equal(rankings[0].slotMs, lastNewMs + 7 * day);
+  assert.equal(channels['board-ch'].sent.length, 1);
+  assert.match(channels['board-ch'].sent[0].content, /復刻チャレンジ「既存曲A」/);
+  const payload = boardPayloads.at(-1);
+  assert.equal(payload.event_name, '復刻チャレンジ');
+  assert.equal(payload.songs[0].kind, 'revival');
+  assert.equal(payload.songs[0].participants, 1);
+  assert.equal(payload.songs[0].rows[0].name, 'ゲスト');
+
+  // 再起動相当（tick再実行）でも同じ枠を二重開始しない
+  await service.tick();
+  assert.equal(Object.keys(store.state.rankings).length, 1);
+  assert.equal(channels['board-ch'].sent.length, 1);
+
+  // 7日後に次の復刻が始まる
+  now = lastNewMs + 14 * day;
+  await service.tick();
+  assert.equal(Object.keys(store.state.rankings).length, 2);
+});
+
+test('復刻開催中に新曲が来たら並行開催し、台帳失敗でもボードは出る', async (t) => {
+  const channels = {
+    'announce-ch': fakeChannel('announce-ch'),
+    'result-ch': fakeChannel('result-ch'),
+    'board-ch': fakeChannel('board-ch'),
+  };
+  const day = 24 * 60 * 60 * 1000;
+  const lastNewMs = Date.UTC(2027, 0, 5, 6, 0, 0);
+  let now = lastNewMs + 7 * day;
+  let index = buildSongIndex(
+    [
+      { id: 1, title: '既存曲A', publishedAt: lastNewMs - 365 * day },
+      { id: 3, title: '最後の新曲', publishedAt: lastNewMs },
+    ],
+    [1, 3].map((musicId) => ({
+      musicId, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100,
+    })),
+  );
+  const { service, store } = makeService(t, {
+    env: ENV,
+    channels,
+    deps: {
+      nowFn: () => now,
+      randomFn: () => 0,
+      loadSongIndexFn: async () => index,
+      fetchRankingEntriesFn: async () => [],
+      fetchBestLedgerFn: async () => null, // 台帳取得失敗
+    },
+  });
+  store.load({ initialCursorMs: 0 });
+  store.updateGuildSettings('g1', (s) => {
+    s.ranking.resultChannelId = 'result-ch';
+    s.ranking.boardChannelId = 'board-ch';
+    s.ranking.enabled = true;
+    s.revival.enabled = true;
+  });
+  await service.tick();
+  assert.equal(Object.keys(store.state.rankings).length, 1);
+  assert.equal(channels['board-ch'].sent.length, 1);
+
+  // 復刻開催中に新曲追加。並行して新曲チャレンジも始まる
+  now = lastNewMs + 9 * day;
+  index = buildSongIndex(
+    [
+      { id: 1, title: '既存曲A', publishedAt: lastNewMs - 365 * day },
+      { id: 3, title: '最後の新曲', publishedAt: lastNewMs },
+      { id: 5, title: '並行新曲', publishedAt: now },
+    ],
+    [1, 3, 5].map((musicId) => ({
+      musicId, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100,
+    })),
+  );
+  await service.handleAnnouncement({
+    id: 'song-parallel',
+    title: '楽曲「並行新曲」追加！',
+    startAt: now,
+    browseType: 'internal',
+    path: '',
+  });
+  await service.tick();
+  const kinds = Object.values(store.state.rankings)
+    .map((r) => r.kind).sort();
+  assert.deepEqual(kinds, ['new', 'revival']);
+  assert.equal(channels['board-ch'].sent.length, 2);
+});
