@@ -20,13 +20,16 @@ from state import (
     AUDIT_LOG_PATH, CLAIM_TTL_SECONDS, DISCARDED_DIR, IMAGE_EXTS,
     IMAGES_DIR, JST, MEDIUM_DIR, MUSICS_JSON, REPLAY_MAX, RESULT_CALC_URL,
     SKIP_TTL_SECONDS, THUMBS_DIR, _boxes_queue_cache, _claims,
-    _evaluate_cache, _skipped, _state_lock, _thumb_lock, _tier_cache,
+    _evaluate_cache, _image_size_cache, _ranking_cache, _skipped,
+    _state_lock, _thumb_inflight, _thumb_lock, _thumb_semaphore,
+    _tier_cache, _titles_cache,
 )
 from store import (
     _cached_list_images, _purge_claims_locked, append_audit, boxes_draft_path,
     boxes_path, boxes_version, label_version, list_images, load_json_file,
-    load_not_result, load_prediction, prediction_path, release_claim,
-    safe_image_path, save_not_result, sidecar_path, total_notes_map,
+    load_name_hashes, load_not_result, load_prediction, prediction_path,
+    release_claim, safe_image_path, save_not_result, sidecar_path,
+    total_notes_map,
 )
 from templates import INDEX_HTML
 
@@ -100,14 +103,19 @@ def _queue_tier(prediction):
     return 2, "整合性OK"
 
 
-def _queue_tier_cached(name):
+def _queue_tier_cached(name, ocr_at_hint=None):
+    cached = _tier_cache.get(name)
+    # 一覧走査で得た予測mtimeと一致すれば stat し直さない
+    # （未入力全件分のstatがキュー取得のたびにHDDを叩いていた）
+    if cached and ocr_at_hint is not None and cached[0] is not None \
+            and cached[0][0] == ocr_at_hint:
+        return cached[1], cached[2], cached[3]
     p = prediction_path(name)
     try:
         stat = p.stat()
         key = (stat.st_mtime, stat.st_size)
     except OSError:
         key = None
-    cached = _tier_cache.get(name)
     if cached and cached[0] == key:
         return cached[1], cached[2], cached[3]
     tier, reason = _queue_tier(load_prediction(name))
@@ -134,14 +142,7 @@ def api_queue():
         skipped = set(_skipped.get(uid, {}))
     # 入力済み画像と同一ハッシュの重複（別チャンネル投稿等）は
     # 未入力として出さない
-    hash_cache = {}
-    try:
-        with open(IMAGES_DIR / ".hash-cache.json", encoding="utf-8") as f:
-            hash_cache = json.load(f)
-    except Exception:
-        hash_cache = {}
-    name_hash = {n: e.get("hash") for n, e in hash_cache.items()
-                 if isinstance(e, dict)}
+    name_hash = load_name_hashes()
     tiers = {0: [], 1: [], 2: []}
     total_unlabeled = 0
     total_images = 0
@@ -165,7 +166,7 @@ def api_queue():
         claim = claims.get(name)
         if claim and claim["user_id"] != uid:
             continue
-        tier, reason, ocr_at = _queue_tier_cached(name)
+        tier, reason, ocr_at = _queue_tier_cached(name, item.get("ocr_at"))
         tiers[tier].append({
             "name": name, "tier": tier, "reason": reason,
             "ocr_at": ocr_at,
@@ -313,6 +314,14 @@ def api_not_result_clear(name):
 
 def api_ranking():
     """貢献ランキング（監査ログのラベル保存件数から集計）。"""
+    # 監査ログ全読みは初期表示のたびに走るため、mtime+sizeでキャッシュ
+    try:
+        st = AUDIT_LOG_PATH.stat()
+        key = (st.st_mtime, st.st_size)
+    except OSError:
+        key = None
+    if _ranking_cache["key"] == key and _ranking_cache["result"] is not None:
+        return jsonify(_ranking_cache["result"])
     per_user = {}
     try:
         lines = AUDIT_LOG_PATH.read_text(encoding="utf-8").splitlines()
@@ -338,7 +347,9 @@ def api_ranking():
     ranking = sorted(
         ({**e, "images": len(e["images"])} for e in per_user.values()),
         key=lambda e: (-e["images"], -e["saves"], e["username"]))
-    return jsonify({"ranking": ranking})
+    result = {"ranking": ranking}
+    _ranking_cache.update(key=key, result=result)
+    return jsonify(result)
 
 
 def serve_image(name):
@@ -364,17 +375,25 @@ def _resized_path(name, out_dir, max_dim, quality):
             return out
     except OSError:
         pass
+    # 生成は名前別ロックで1件に寄せ、同時生成は2件までに制限する。
+    # 全体ロックだと未生成サムネイル1件が一覧全体を塞いでいた。
+    import threading
     with _thumb_lock:
+        name_lock = _thumb_inflight.setdefault(
+            (str(out_dir), name), threading.Lock())
+    with name_lock:
         try:
             if out.is_file() and out.stat().st_mtime >= src.stat().st_mtime:
                 return out
-            from PIL import Image
-            with Image.open(src) as im:
-                im = im.convert("RGB")
-                im.thumbnail((max_dim, max_dim))
-                tmp = out.with_name(out.name + f".tmp-{os.getpid()}")
-                im.save(tmp, "JPEG", quality=quality)
-                os.replace(tmp, out)
+            with _thumb_semaphore:
+                from PIL import Image
+                with Image.open(src) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((max_dim, max_dim))
+                    tmp = out.with_name(
+                        out.name + f".tmp-{os.getpid()}-{threading.get_ident()}")
+                    im.save(tmp, "JPEG", quality=quality)
+                    os.replace(tmp, out)
             return out
         except Exception:
             return src
@@ -400,8 +419,23 @@ def serve_medium(name):
     return resp
 
 
+def _file_key(path):
+    try:
+        st = path.stat()
+        return (st.st_mtime, st.st_size)
+    except OSError:
+        return None
+
+
 def api_titles():
     # 曲名と読み（ひらがな）を返す。読みは song-pronu 生成データから。
+    # マスターJSONの再読込はmtime+sizeが変わるまでしない。
+    pron_path = MUSICS_JSON.parent / "song_pronunciation.json"
+    key = (_file_key(MUSICS_JSON), _file_key(pron_path))
+    if _titles_cache["key"] == key and _titles_cache["result"] is not None:
+        resp = jsonify(_titles_cache["result"])
+        resp.headers["Cache-Control"] = "private, max-age=3600"
+        return resp
     titles = []
     try:
         with open(MUSICS_JSON, encoding="utf-8") as f:
@@ -411,7 +445,6 @@ def api_titles():
         titles = []
     readings = {}
     try:
-        pron_path = MUSICS_JSON.parent / "song_pronunciation.json"
         with open(pron_path, encoding="utf-8") as f:
             for song in json.load(f):
                 if song.get("title") and song.get("songPronunciation"):
@@ -419,11 +452,13 @@ def api_titles():
     except Exception:
         readings = {}
     notes = total_notes_map()
-    resp = jsonify({"titles": [
+    result = {"titles": [
         {"title": title, "reading": readings.get(title, ""),
          "notes": notes.get(title, {})}
         for title in titles
-    ]})
+    ]}
+    _titles_cache.update(key=key, result=result)
+    resp = jsonify(result)
     # 曲マスターは日単位でしか変わらない。初回読み込みを軽くするため
     # ブラウザに1時間キャッシュさせる（新曲は最大1時間遅れて候補に出る）
     resp.headers["Cache-Control"] = "private, max-age=3600"
@@ -446,15 +481,20 @@ def _image_size(name):
 
     下書きが切り抜き基準座標のときの変換にだけ使う。
     """
+    cached = _image_size_cache.get(name)
+    if cached is not None:
+        return cached
     p = safe_image_path(name)
     if p is None:
         return None, None
     try:
         from PIL import Image
         with Image.open(p) as im:
-            return im.size
+            size = im.size
     except Exception:
         return None, None
+    _image_size_cache[name] = size
+    return size
 
 
 def get_boxes(name):
@@ -528,15 +568,11 @@ def _boxes_queue_item(item):
     """
     name = item["name"]
 
-    def stamp(path):
-        try:
-            st = path.stat()
-            return (st.st_mtime, st.st_size)
-        except OSError:
-            return None
-
-    key = (stamp(sidecar_path(name)), stamp(prediction_path(name)),
-           stamp(boxes_draft_path(name)), stamp(IMAGES_DIR / name))
+    # 指紋は一覧走査で得た値から作る。項目ごとに4ファイルstatすると
+    # 2000件で8000回のstatになり、キャッシュ命中でも重かった。
+    key = (item.get("labeled"), item.get("label_mtime"),
+           item.get("ocr_at"), item.get("has_draft"),
+           item.get("draft_mtime"), item.get("has_prediction"))
     cached = _boxes_queue_cache.get(name)
     if cached and cached[0] == key:
         return cached[1]
@@ -900,19 +936,25 @@ def api_evaluate():
     # 保存済みの予測（投稿時点の OCR 結果）とラベルの突き合わせ。
     # 初回表示のたびに全ラベル・予測を読み直さないよう、
     # ファイル数と最新更新時刻が変わらない間は結果を再利用する。
-    try:
-        stats = [
-            (p.name, p.stat().st_mtime)
-            for p in IMAGES_DIR.iterdir()
-            if p.name.endswith((".json",))
-        ]
-        key = (len(stats), max((m for _, m in stats), default=0))
-    except OSError:
-        key = None
+    # キー確認自体も全JSONのstatになるため、確認は60秒に1回まで。
+    # 精度表示は最大60秒古くなるが、初期表示を塞がない方を優先する。
+    now = time.monotonic()
+    if _evaluate_cache["result"] is not None and \
+            now - _evaluate_cache["checked_at"] < 60:
+        return jsonify(_evaluate_cache["result"])
+    # キーは一覧キャッシュの指紋から作る（全JSONのstat走査をしない）
+    items = _cached_list_images()
+    key = (
+        len(items),
+        sum(1 for i in items if i["labeled"]),
+        max((i.get("label_mtime") or 0 for i in items), default=0),
+        max((i.get("ocr_at") or 0 for i in items), default=0),
+    )
     if key is not None and _evaluate_cache["key"] == key:
+        _evaluate_cache["checked_at"] = now
         return jsonify(_evaluate_cache["result"])
     result = evaluate_pairs(load_pairs(IMAGES_DIR, total_notes_map()))
-    _evaluate_cache.update(key=key, result=result)
+    _evaluate_cache.update(key=key, result=result, checked_at=now)
     return jsonify(result)
 
 
