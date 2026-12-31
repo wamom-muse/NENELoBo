@@ -50,10 +50,22 @@ const {
   notifyTtsBump,
   setupNextBumpOnStartup,
   stopBumpCountdown,
+  shouldUseLinkedBumpGacha,
   runLinkedBumpGacha
 } = await import('./BumpNotice.js');
 
 const stateFile = path.join(dataDir, 'Nextbump.json');
+const stubIsHoliday = async () => false;
+
+async function waitFor(predicate, { timeoutMs = 2000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
 
 function writeState(state) {
   fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
@@ -168,9 +180,9 @@ test('再起動復元: 通知済みの過去状態では送信・名前変更・
   const before = fs.readFileSync(stateFile, 'utf-8');
 
   const client = fakeClient();
-  await setupNextBumpOnStartup(client);
+  await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
   // もう一度「再起動」しても同じ
-  await setupNextBumpOnStartup(client);
+  await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
 
   assert.equal(client.sent.length, 0);
   assert.equal(client.renamed.length, 0);
@@ -185,7 +197,7 @@ test('再起動復元: 停止中に過ぎた未通知は1回だけ通知し、�
   });
 
   const client = fakeClient();
-  await setupNextBumpOnStartup(client);
+  await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
   assert.equal(client.sent.length, 1);
   assert.equal(client.sent[0].channelId, 'thread-channel');
   assert.equal(client.sent[0].payload.content, '@here');
@@ -193,8 +205,8 @@ test('再起動復元: 停止中に過ぎた未通知は1回だけ通知し、�
   assert.equal(client.renamed.length, 1);
 
   // 再起動を繰り返しても再通知しない
-  await setupNextBumpOnStartup(client);
-  await setupNextBumpOnStartup(client);
+  await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
+  await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
   assert.equal(client.sent.length, 1);
   assert.equal(client.renamed.length, 1);
 });
@@ -211,16 +223,19 @@ test('再起動復元: 未来の状態は既存カウントダウンメッセー
     notified: false
   });
 
-  await setupNextBumpOnStartup(client);
-  // 新しいメッセージは投稿されず、既存メッセージが編集される
-  assert.equal(client.sent.length, 0);
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.ok(existing.edits.length >= 1);
+  try {
+    await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
+    // 新しいメッセージは投稿されず、既存メッセージが編集される
+    assert.equal(client.sent.length, 0);
+    await waitFor(() => existing.edits.length >= 1);
+    assert.ok(existing.edits.length >= 1);
 
-  // 再起動しても増えない
-  await setupNextBumpOnStartup(client);
-  assert.equal(client.sent.length, 0);
-  stopBumpCountdown();
+    // 再起動しても増えない
+    await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
+    assert.equal(client.sent.length, 0);
+  } finally {
+    stopBumpCountdown();
+  }
 });
 
 test('再起動復元: カウントダウンメッセージが無ければ1回だけ投稿してIDを保存する', async () => {
@@ -231,16 +246,19 @@ test('再起動復元: カウントダウンメッセージが無ければ1回�
   });
 
   const client = fakeClient();
-  await setupNextBumpOnStartup(client);
-  assert.equal(client.sent.length, 1);
-  assert.equal(client.sent[0].channelId, 'main-channel');
-  assert.equal(readState().countdownMessageId, client.sent[0].message.id);
-  assert.equal(readState().countdownChannelId, 'main-channel');
+  try {
+    await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
+    assert.equal(client.sent.length, 1);
+    assert.equal(client.sent[0].channelId, 'main-channel');
+    assert.equal(readState().countdownMessageId, client.sent[0].message.id);
+    assert.equal(readState().countdownChannelId, 'main-channel');
 
-  // 次の再起動では保存したメッセージを引き継ぐ
-  await setupNextBumpOnStartup(client);
-  assert.equal(client.sent.length, 1);
-  stopBumpCountdown();
+    // 次の再起動では保存したメッセージを引き継ぐ
+    await setupNextBumpOnStartup(client, { isHolidayImpl: stubIsHoliday });
+    assert.equal(client.sent.length, 1);
+  } finally {
+    stopBumpCountdown();
+  }
 });
 
 // BumpServer への通知。認証ヘッダーが付かないと受信側で弾かれる
@@ -301,9 +319,13 @@ test('notifyTtsBump: 宛先未設定なら送信しない', async () => {
   assert.equal(called, false);
 });
 
+test('shouldUseLinkedBumpGacha: JST 2027年0時から連動ガチャに切り替わる', () => {
+  assert.equal(shouldUseLinkedBumpGacha(Date.UTC(2026, 11, 31, 14, 59, 59)), false);
+  assert.equal(shouldUseLinkedBumpGacha(Date.UTC(2026, 11, 31, 15, 0, 0)), true);
+});
+
 test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通る', async () => {
-  const jstYear = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' })).getFullYear();
-  const gachaStateFile = path.join(dataDir, `bumpGachaCount${jstYear}.json`);
+  const gachaStateFile = path.join(dataDir, 'bumpGachaCount2027.json');
   // 終了済み限定ガチャのシール300枚（天井交換待ち）を仕込む
   fs.writeFileSync(gachaStateFile, JSON.stringify({
     version: 2,
@@ -332,7 +354,7 @@ test('連動Bumpガチャ: 精算→抽選→シール付与→保存まで通�
     },
   };
   await runLinkedBumpGacha(channel, {
-    nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 1,
+    nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 1, sleep: async () => {},
   });
 
   // 1投稿にまとまり、編集で1枚ずつ開示されて最終形になる
@@ -404,7 +426,7 @@ test('連動Bumpガチャ: 開示編集が失敗しても最終形が送り直�
     },
   };
   await runLinkedBumpGacha(channel, {
-    nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 1,
+    nowMs: LINKED_NOW, random: () => 0, revealIntervalMs: 1, sleep: async () => {},
   });
   assert.equal(sent.length, 2);
   assert.match(sent[1], /Bumpガチャ累計/);
