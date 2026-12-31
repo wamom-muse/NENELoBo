@@ -73,17 +73,22 @@ def fetch_current_user(access_token):
     return body
 
 
-def fetch_message_author(channel_id, message_id, bot_tokens):
-    """メッセージの投稿者を特定する。
+def fetch_message_author_detailed(channel_id, message_id, bot_tokens):
+    """メッセージの投稿者を特定する（確定情報付き）。
 
-    bot の返信メッセージの場合は referenced_message（元の投稿）の投稿者を、
-    元投稿そのものの場合はその投稿者を返す。
-    戻り値: {author_id, posted_at, guild_id} または None（取得できない）。
-    bot_tokens は順に試す（bot 本体 → bot-mini）。
+    戻り値: (結果 dict または None, definitive)。
+    definitive=True は「これ以上引いても分からない」ことが確定した
+    場合（全トークンで404＝削除済みメッセージ／チャンネル、または
+    bot自身のメッセージしか見えず帰属不明）。429・5xx・通信失敗・
+    401/403 は一時的失敗として definitive=False を返し、呼び出し側は
+    後で再試行してよい。
     """
+    saw_definitive = False
+    saw_transient = False
     for token in bot_tokens:
         if not token:
             continue
+        status = body = None
         for attempt in range(2):
             status, body = _request(
                 "GET",
@@ -95,20 +100,77 @@ def fetch_message_author(channel_id, message_id, bot_tokens):
                 time.sleep(min(wait, 5))
                 continue
             break
+        if status == 404:
+            # Unknown Message / Unknown Channel。別トークンでも
+            # 見える可能性はあるので全トークン分を確認する
+            saw_definitive = True
+            continue
         if status != 200 or not isinstance(body, dict):
+            saw_transient = True
             continue
         ref = body.get("referenced_message")
         source = ref if isinstance(ref, dict) and ref.get("author") else body
         author = source.get("author") or {}
         if author.get("bot"):
             # 返信参照が取れず bot 自身のメッセージしか見えない場合は帰属不明
+            saw_definitive = True
             continue
         return {
             "author_id": str(author["id"]) if author.get("id") else None,
             "posted_at": source.get("timestamp"),
             "guild_id": str(body["guild_id"]) if body.get("guild_id") else None,
-        }
-    return None
+        }, True
+    return None, saw_definitive and not saw_transient
+
+
+def fetch_message_author(channel_id, message_id, bot_tokens):
+    """メッセージの投稿者を特定する。
+
+    bot の返信メッセージの場合は referenced_message（元の投稿）の投稿者を、
+    元投稿そのものの場合はその投稿者を返す。
+    戻り値: {author_id, posted_at, guild_id} または None（取得できない）。
+    bot_tokens は順に試す（bot 本体 → bot-mini）。
+    """
+    result, _definitive = fetch_message_author_detailed(
+        channel_id, message_id, bot_tokens)
+    return result
+
+
+def fetch_channel_guild(channel_id, bot_tokens):
+    """チャンネルが属するギルドを特定する。
+
+    戻り値: (guild_id または None, definitive)。
+    200で guild_id があればそのギルド、無ければDM等でギルドなし
+    （どちらも definitive=True）。全トークンで404なら削除済み
+    チャンネルとして definitive=True。429・5xx・通信失敗・401/403は
+    一時的失敗として definitive=False。
+    bot_tokens は順に試す（bot 本体 → bot-mini）。
+    """
+    saw_definitive = False
+    saw_transient = False
+    for token in bot_tokens:
+        if not token:
+            continue
+        status = body = None
+        for attempt in range(2):
+            status, body = _request(
+                "GET",
+                f"{API_BASE}/channels/{channel_id}",
+                headers={"Authorization": f"Bot {token}"},
+            )
+            if status == 429 and attempt == 0 and isinstance(body, dict):
+                wait = float(body.get("retry_after", 1) or 1)
+                time.sleep(min(wait, 5))
+                continue
+            break
+        if status == 200 and isinstance(body, dict):
+            guild_id = body.get("guild_id")
+            return (str(guild_id) if guild_id else None), True
+        if status == 404:
+            saw_definitive = True
+            continue
+        saw_transient = True
+    return None, saw_definitive and not saw_transient
 
 
 def fetch_guild_member(guild_id, user_id, bot_tokens):
