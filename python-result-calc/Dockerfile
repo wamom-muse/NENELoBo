@@ -7,18 +7,16 @@ FROM python:3.14-slim
 # tesseract-ocr 本体と、実行に必要な依存ライブラリをインストールします。
 # slim イメージで apt-get を実行する際は、常に update/cleanup をセットで行い、
 # --no-install-recommends を使用して不要なパッケージを削減します。
+# libtesseract5 / libleptonica（実行用）は tesseract-ocr の依存で入る。
+# 以前入れていた libleptonica-dev はヘッダ・静的ライブラリを含む開発用で、
+# 実行には不要なため外した（イメージ軽量化）。
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         tesseract-ocr \
-        libtesseract5 \
         # カード描画で M PLUS 1 に無い記号（♣・★・♪等）の
         # フォールバック用 DejaVu Sans / Bold（約2.3MB）。
         # card_render.py が欠落グリフだけこのフォントで描く。
         fonts-dejavu-core \
-        # tesseractが依存する可能性のある主要なライブラリ (状況に応じて調整)
-        libleptonica-dev \
-        # numpy/torchがビルドを必要とする場合（通常は不要だが、エラーが出る場合のみ追加）
-        # build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # リザルト画像カード（/render-card）の日本語描画用フォント M PLUS 1。
@@ -55,7 +53,14 @@ RUN pip install --no-cache-dir numpy==2.5.5 && \
     pip install --no-cache-dir \
         torch==2.15.0+cpu torchvision==0.29.2+cpu \
         --extra-index-url https://download.pytorch.org/whl/cpu && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements.txt && \
+    # 実行に不要な同梱物（C++ヘッダ・テスト・静的ライブラリ）を同じ
+    # レイヤー内で落とす。後段レイヤーで消してもイメージは小さくならない。
+    SITE_PACKAGES="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
+    rm -rf "$SITE_PACKAGES/torch/include" \
+           "$SITE_PACKAGES/torch/test" \
+           "$SITE_PACKAGES/torchvision/include" && \
+    find "$SITE_PACKAGES" -name '*.a' -delete
 
 # 3. アプリケーションコードのコピー
 # 列挙ではなくディレクトリ全体をコピーする（custom_chart_marker.py 等の
