@@ -467,6 +467,44 @@ class RenderCardTest(unittest.TestCase):
                 render_card({"type": "single", "players": [SAMPLE],
                              "event": bad})
 
+    def test_revival_board_and_event_card_badge(self):
+        song = {
+            "title": "既存曲A", "kind": "revival",
+            "deadline": "2027/01/18 23:59 JST", "remaining": "あと7日",
+            "phase": "active", "participants": 1, "all_ap_count": 0,
+            "max_points": 41.08, "jacket": None, "omitted_rows": 0,
+            "rows": [{
+                "rank": 1, "name": "過去の人", "points": 41.08,
+                "ap_count": 1, "fc_count": 0, "size": "large",
+                "segments": [{
+                    "difficulty": "MASTER", "points": 41.08, "cap": 41.08,
+                    "status": "ap", "rate": 101.0}],
+            }],
+        }
+        png = render_card({
+            "type": "ranking-board", "mode": "board",
+            "event_name": "復刻チャレンジ", "songs": [song]})
+        img = Image.open(BytesIO(png)).convert("RGB")
+        # 復刻バッジ（オレンジ）が描かれている
+        colors = img.getcolors(maxcolors=1000000)
+        self.assertIn((0xF2, 0x99, 0x4A), {c for _n, c in colors})
+        # イベントカード側も kind=revival で描ける
+        event = {"name": "復刻チャレンジ", "songs": [{
+            "title": "既存曲A", "kind": "revival", "rank": 1,
+            "points": 41.08, "ap_count": 1, "fc_count": 0,
+            "max_points": 41.08, "segments": song["rows"][0]["segments"],
+            "missing": [], "improved": [], "provisional": False,
+            "deadline": "2027/01/18 23:59 JST", "remaining": "あと7日",
+        }]}
+        card = Image.open(BytesIO(render_card(
+            {"type": "single", "players": [SAMPLE], "event": event})))
+        colors = card.convert("RGB").getcolors(maxcolors=1000000)
+        self.assertIn((0xF2, 0x99, 0x4A), {c for _n, c in colors})
+        # 不正な kind は弾く
+        with self.assertRaises(ValueError):
+            render_card({"type": "ranking-board",
+                         "songs": [{**song, "kind": "unknown"}]})
+
     def test_ranking_board_invalid_payloads(self):
         bad_payloads = [
             {"type": "ranking-board", "songs": {}},
