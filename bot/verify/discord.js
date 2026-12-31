@@ -90,6 +90,45 @@ export function createVerifyActions(client, config, db) {
 }
 
 /**
+ * 参加から一定時間経過しても未認証なユーザーへの定期チェック1回分。
+ * 脱退済み（ギルドメンバーでない）ユーザーは、退出イベントを取りこぼしても
+ * ここでDBレコードを消して対象から外す。消さないと5分おきに
+ * Unknown Member で失敗し続ける（2026-12-31 本番ログで28回）。
+ * 認証済み・非認証化済みの場合も従来通りレコードを消す。
+ */
+export async function runVerifyTimeoutCheck(config, db, actions, logger = console) {
+  const hours = config.joinTimeoutHours;
+  const cutoff = Date.now() - hours * 60 * 60 * 1000;
+  const targets = db.getPendingOlderThan(cutoff);
+
+  for (const row of targets) {
+    try {
+      const state = await actions.getMemberState(row.discord_id);
+      if (!state.isMember) {
+        db.deleteMember(row.discord_id);
+        logger.log(`[verify] ${row.discord_id} は脱退済みのためDBから削除しました`);
+        continue;
+      }
+      if (state.hasVerified) {
+        db.deleteMember(row.discord_id);
+        continue;
+      }
+      await actions.grantUnverifiedRole(row.discord_id);
+      db.deleteMember(row.discord_id);
+      logger.log(`[verify] ${row.discord_id} を${hours}h超過のため非認証化しDBから削除しました`);
+    } catch (e) {
+      // 状態確認とロール付与の間に退出した場合も脱退済みとして片付ける
+      if (e && e.code === 10007) {
+        db.deleteMember(row.discord_id);
+        logger.log(`[verify] ${row.discord_id} は脱退済みのためDBから削除しました`);
+        continue;
+      }
+      logger.error(`[verify] ${row.discord_id} の処理に失敗:`, e.message);
+    }
+  }
+}
+
+/**
  * 参加/退出イベントと、参加から一定時間（VERIFY_JOIN_TIMEOUT_HOURS、既定24時間）
  * 経過しても未認証なユーザーへ非認証ロールを付与する定期チェック（5分おき）を登録する。
  */
@@ -129,27 +168,8 @@ export function registerVerifyEvents(client, config, db, actions) {
   let timeoutTask = null;
   function startTimeoutChecker() {
     if (timeoutTask) return;
-    const hours = config.joinTimeoutHours;
-
-    timeoutTask = cron.schedule('*/5 * * * *', async () => {
-      const cutoff = Date.now() - hours * 60 * 60 * 1000;
-      const targets = db.getPendingOlderThan(cutoff);
-
-      for (const row of targets) {
-        try {
-          const alreadyVerified = await actions.hasVerifiedRole(row.discord_id);
-          if (alreadyVerified) {
-            db.deleteMember(row.discord_id);
-            continue;
-          }
-          await actions.grantUnverifiedRole(row.discord_id);
-          db.deleteMember(row.discord_id);
-          console.log(`[verify] ${row.discord_id} を${hours}h超過のため非認証化しDBから削除しました`);
-        } catch (e) {
-          console.error(`[verify] ${row.discord_id} の処理に失敗:`, e.message);
-        }
-      }
-    });
+    timeoutTask = cron.schedule('*/5 * * * *', () =>
+      runVerifyTimeoutCheck(config, db, actions));
   }
 
   // 本体 client のログイン前後どちらで呼ばれても開始できるようにする
