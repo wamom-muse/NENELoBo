@@ -7,4 +7,4 @@ COPY app.py auth.py config.py entry_service.py internal_api.py ledger_service.py
 
 EXPOSE 53751
 # SQLite の状態DBを扱うためワーカーは1つに固定する
-CMD ["gunicorn", "--bind", "0.0.0.0:53751", "--workers", "1", "--threads", "4", "app:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:53751", "--workers", "1", "--threads", "8", "app:app"]

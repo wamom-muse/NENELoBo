@@ -45,10 +45,27 @@ _claims = {}   # image name -> {user_id, username, expires_at(monotonic)}
 _skipped = {}  # user_id -> {image name: expires_at(monotonic)}
 
 _source_cache = {}  # name -> (mtime, source)
-_tier_cache = {}    # name -> (mtime, size, tier, reason)
-_boxes_queue_cache = {}  # name -> (stamp, item) 座標キューの優先度判定
+_tier_cache = {}    # name -> ((mtime, size), tier, reason, ocr_at)
+_boxes_queue_cache = {}  # name -> (fingerprint, item) 座標キューの優先度判定
+_image_size_cache = {}  # name -> (width, height) 原画像は不変
 
-_list_cache = {"at": 0.0, "items": None}
+# 画像一覧キャッシュ。データはHDD上にあり全件走査が重いため、
+# stale-while-revalidate で返す（古い結果を即返し、裏で更新する）。
+# patches は走査中に起きた書き込みを完了時に再適用するための記録。
+_list_cache = {"at": 0.0, "items": None, "dirty": False, "patches": {}}
+_list_lock = threading.Lock()       # 走査の single-flight 用
+_list_refreshing = threading.Lock()  # 裏更新が走っている間だけ掴む
+LIST_CACHE_TTL = float(os.environ.get("LABELING_LIST_CACHE_TTL", "30"))
+
+# ファイル内容キャッシュ（mtime+size が変わるまで再読込しない）
+_hash_cache_file = {"key": None, "name_hash": {}}
+_ranking_cache = {"key": None, "result": None}
+_titles_cache = {"key": None, "result": None}
+
 _thumb_lock = threading.Lock()
-_evaluate_cache = {"key": None, "result": None}
+# リサイズ生成はHDD+CPU競合を避けるため同時2件まで。
+# 同じ画像への同時生成は名前別ロックで1件に寄せる。
+_thumb_semaphore = threading.BoundedSemaphore(2)
+_thumb_inflight = {}  # (dir, name) -> Lock
+_evaluate_cache = {"key": None, "result": None, "checked_at": 0.0}
 _promote_state = {}

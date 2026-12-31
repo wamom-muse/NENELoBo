@@ -318,6 +318,35 @@ class LabelingAppTest(unittest.TestCase):
         self.assertEqual(d["unknown_truth"], 1)
         self.assertEqual(d["coverage"]["total"], 3)
 
+    def test_list_cache_patch_and_stale_while_revalidate(self):
+        # 保存直後の再取得で古い未入力状態が見えないこと（パッチ即時反映）
+        # と、キャッシュがある間は走査を待たずに返ること。
+        import store
+        import state
+        self.write_image("a.png", prediction={"results": []})
+        labeling_app._invalidate_list_cache()
+        data = self.client.get("/api/images").get_json()
+        self.assertEqual(data["labeled"], 0)
+        resp = self.client.post("/api/labels/a.png", json={
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+            "source": "manual",
+        })
+        self.assertEqual(resp.status_code, 200)
+        data = self.client.get("/api/images").get_json()
+        self.assertEqual(data["labeled"], 1)
+        # 走査が例外でもキャッシュがあれば即返る（SWR）
+        with mock.patch.object(store, "list_images",
+                               side_effect=RuntimeError("scan failed")):
+            items = store._cached_list_images()
+        self.assertEqual([i["name"] for i in items], ["a.png"])
+        self.assertTrue(items[0]["labeled"])
+        # 一覧項目に座標キューの指紋材料が含まれる
+        item = store.list_images()[0]
+        for field in ("has_draft", "label_mtime", "draft_mtime", "ocr_at"):
+            self.assertIn(field, item)
+        self.assertIsNotNone(state._list_cache["items"])
+
 
 class CommunityLabelingTest(unittest.TestCase):
     """コミュニティ公開（署名・権限・キュー・申告・ランキング）のテスト。"""
