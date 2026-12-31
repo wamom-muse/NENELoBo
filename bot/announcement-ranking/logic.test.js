@@ -666,3 +666,19 @@ test('復刻ボードとカードpayloadに種別と復刻名が付く', () => {
   assert.equal(decoration.kind, 'revival');
   assert.equal(decoration.rank, 1);
 });
+
+test('postedDifficultiesは期間内投稿だけを数え、台帳の過去ベストを含めない', () => {
+  const ranking = { ...makeRanking(), kind: 'revival', startMs: 100000, endMs: 200000 };
+  const ledger = ALL.map((d, i) => ledgerRow('past-ap', d, AP, 1000 + i));
+  const entries = [
+    entry('past-ap', 'MASTER', AP, 100500),
+    entry('new-user', 'EASY', AP, 100600),
+    entry('new-user', 'EASY', AP, 100700),
+  ];
+  const rows = aggregateRanking(entries, ranking, null, ledger);
+  const pastAp = rows.find((r) => r.userId === 'past-ap');
+  const newUser = rows.find((r) => r.userId === 'new-user');
+  // 過去に全難易度APでも、期間内投稿はMASTERだけ
+  assert.deepEqual(pastAp.postedDifficulties, ['MASTER']);
+  assert.deepEqual(newUser.postedDifficulties, ['EASY']);
+});
