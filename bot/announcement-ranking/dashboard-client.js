@@ -55,6 +55,23 @@ export async function fetchRankingEntries(params, deps = {}) {
 }
 
 /**
+ * 自己ベスト台帳から対象曲の過去ベストを引く（復刻の初期順位用）。
+ * 旧リザルトチャンネル分も含めるためチャンネルでは絞らず、
+ * ギルド単位で引く。失敗時は null（呼び出し側は期間内集計だけで
+ * ボードを出し、次回再試行する）。
+ */
+export async function fetchBestLedger(params, deps = {}) {
+  const data = await postInternal('/internal/best-ledger', {
+    guild_id: String(params.guildId),
+    // 台帳の song_id は曲名から引いた値で同名曲ではずれ得るため、
+    // 曲名だけで引く
+    song_title: params.songTitle,
+  }, deps);
+  if (!data || !Array.isArray(data.rows)) return null;
+  return data.rows;
+}
+
+/**
  * ランキング有効ギルド一覧を dashboard へ同期する。
  * 自己ベスト台帳はこのギルドのデータだけを持つ。
  * 成功したら true。失敗時は次回 tick で再試行する。
