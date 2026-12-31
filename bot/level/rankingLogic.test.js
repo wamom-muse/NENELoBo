@@ -2,9 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   aggregateLabelingRanking,
+  aggregateNewSongRanking,
   aggregateRanking,
   buildRankingEmbed,
   isYearlyRanking,
+  rankingPeriodKind,
   cronMatchesJst,
   jstParts,
   labelingWindowDays,
@@ -248,4 +250,70 @@ test('buildRankingEmbed: 豪華版で該当者なしでも壊れない', () => {
   }, [], { deluxe: true, announcedAt: new Date('2026-12-31T14:55:00Z') });
   assert.match(embed.description, /MVP ［該当者なし］/);
   assert.match(embed.description, /参加 0人/);
+});
+
+test('rankingPeriodKind: 月間・年間だけ新曲部門の対象になる', () => {
+  assert.equal(rankingPeriodKind({ id: 'daily', table: 'daily_cache' }), 'daily');
+  assert.equal(rankingPeriodKind({ id: 'weekly', table: 'weekly_cache' }), 'weekly');
+  assert.equal(rankingPeriodKind({ id: 'monthly', table: 'monthly_cache' }), 'monthly');
+  assert.equal(rankingPeriodKind({ id: 'yearly', table: 'yearly_cache' }), 'yearly');
+  assert.equal(rankingPeriodKind({ title: '月間増加量ランキング' }), 'monthly');
+  assert.equal(rankingPeriodKind(null), null);
+});
+
+test('aggregateNewSongRanking: 付与記録をユーザーごとに合計する', () => {
+  const top = aggregateNewSongRanking([
+    { user_id: 'u1', xp: 10 },
+    { user_id: 'u1', xp: 50 },
+    { user_id: 'u2', xp: 30 },
+    { user_id: 'u3', xp: 0 },
+    { user_id: '', xp: 99 },
+  ]);
+  assert.deepEqual(top, [
+    { user_id: 'u1', xp: 60 },
+    { user_id: 'u2', xp: 30 },
+  ]);
+});
+
+test('buildRankingEmbed: 新曲チャレンジ部門は渡されたときだけ出る', () => {
+  const data = aggregateRanking(
+    [{ user_id: 'u1', t_xp: 100, v_xp: 0 }], []);
+  const withDept = buildRankingEmbed('月間', data, [], {
+    newSongTop: [{ user_id: 'u1', xp: 60 }],
+  });
+  const dept = withDept.fields.find((f) => f.name.includes('新曲チャレンジ'));
+  assert.ok(dept);
+  assert.match(dept.value, /<@u1> : \*\*\+60 XP\*\*/);
+  const without = buildRankingEmbed('週間', data, [], { newSongTop: null });
+  assert.equal(
+    without.fields.some((f) => f.name.includes('新曲チャレンジ')), false);
+  // 年間豪華版ではメダル形式・10名でも文字数制限内
+  const current = [];
+  for (let i = 1; i <= 12; i += 1) {
+    current.push({
+      user_id: `1000000000000000${String(i).padStart(2, '0')}`,
+      t_xp: i * 12345, v_xp: i * 6789,
+    });
+  }
+  const deluxeData = aggregateRanking(current, [], { limit: 10 });
+  const newSongTop = Array.from({ length: 10 }, (_, i) => ({
+    user_id: `1000000000000000${String(12 - i).padStart(2, '0')}`,
+    xp: (10 - i) * 111,
+  }));
+  const embed = buildRankingEmbed('年間増加量ランキング', deluxeData, [], {
+    deluxe: true,
+    announcedAt: new Date('2026-12-31T14:55:00Z'),
+    newSongTop,
+  });
+  const deluxeDept = embed.fields.find(
+    (f) => f.name.includes('新曲チャレンジ'));
+  assert.equal(deluxeDept.value.split('\n').length, 10);
+  assert.ok(deluxeDept.value.startsWith('🥇 '));
+  for (const field of embed.fields) {
+    assert.ok(field.value.length <= 1024, `${field.name}: ${field.value.length}`);
+  }
+  const totalChars = embed.title.length + embed.description.length
+    + embed.footer.text.length
+    + embed.fields.reduce((sum, f) => sum + f.name.length + f.value.length, 0);
+  assert.ok(totalChars <= 6000, `total ${totalChars}`);
 });
