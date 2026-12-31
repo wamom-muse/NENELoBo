@@ -21,10 +21,19 @@ async function postInternal(path, body, deps = {}) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(deps.timeoutMs || 15000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      // 失敗のたびに全スタックを出すとログが埋まるため1行だけ残す
+      // （2026-12-31、dashboard詰まりの15秒タイムアウトで12回分）。
+      // 再試行は呼び出し側のtickが担うので間隔は変えない。
+      console.error(
+        `[announcement-ranking] dashboard内部API ${path} が HTTP ${res.status} を返しました`);
+      return null;
+    }
     return await res.json().catch(() => null);
   } catch (e) {
-    console.error('[announcement-ranking] dashboard 内部APIへの接続に失敗:', e);
+    console.error(
+      `[announcement-ranking] dashboard内部API ${path} への接続に失敗: `
+      + `${e?.name || 'Error'}: ${e?.message || e}`);
     return null;
   }
 }
