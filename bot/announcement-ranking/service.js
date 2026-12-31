@@ -72,6 +72,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   const fetchResultCardAttachmentFn = deps.fetchResultCardAttachmentFn
     || ((payload) => fetchCardAttachment(config.ocrApiUrl, payload));
   const saveCardStateFn = deps.saveCardStateFn || saveCardState;
+  // 新曲チャレンジEXPの付与口（level機能）。未接続なら付与なし。
+  const levelService = deps.levelService ?? null;
 
   function initialCursorMs() {
     const now = nowFn();
@@ -136,6 +138,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     cardStateDir,
     fetchResultCardAttachmentFn,
     saveCardStateFn,
+    levelService,
     ensureLoaded,
     targetGuildIds,
     fetchChannel,
