@@ -342,3 +342,38 @@ JSONLは1画像1行で、`{"trace": {...}, "label": {...}}` envelope。
 
 精度計測の難易度はプレイヤー単位で数える。真値 null は分母から外して
 カバー率を併記し、予測 null は不正解として数える。
+
+## 座標入力（PERFECT / MISS 矩形）
+
+ヘッダーの「座標入力」でモードを切り替えると、キューが座標未入力優先
+（オーナーは予測とラベルの不一致・例外レイアウト先行、鯖民は下書き確認で
+済むもの先行）になり、画像上に矩形をドラッグで指定できる。
+移動・リサイズ（右下の丸）・削除・クラス変更（矩形をクリックしてから
+PERFECT / MISS ボタン）に対応。スマホ幅では判定数フォームを畳む。
+
+保存先はラベル JSON とは別のサイドカー `<画像名>.boxes.json`
+（ラベル保存の上書きで座標が消えないため）。座標は原画像基準の
+正規化値（0〜1）で、`coordinate_space: "original_image_normalized"` を
+明示する。学習前処理（5:3 中央切り抜き→1800×1080）基準への変換は
+`boxes.to_center_crop_box` が担う。
+
+```json
+{
+  "image": "....png",
+  "coordinate_space": "original_image_normalized",
+  "boxes": [
+    {"class": "PERFECT", "x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.25,
+     "source": "manual"}
+  ],
+  "source": "manual",
+  "updated_at": "...",
+  "updated_by": {"id": "...", "username": "..."}
+}
+```
+
+自動生成座標の下書きは `<画像名>.boxes-draft.json`（同じ形式。
+`coordinate_space: "center_crop_5_3_normalized"` なら表示時に原画像基準へ
+変換）か、予測サイドカー内の `label_boxes` /
+`perfect_label_boxes` + `miss_label_boxes` から読む。下書きをそのまま
+保存すると `source: "auto-confirmed"`、少しでも動かすと `"manual"` になる。
+矩形 0 件の保存は「ラベルなし確認」として扱う。
