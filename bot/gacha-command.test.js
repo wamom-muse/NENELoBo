@@ -139,8 +139,11 @@ test('連動10連: 指定ガチャのヘッダー・絵文字・PU名・内訳�
   assert.match(result.headerLines[0], /\[フェス限定\] カラフルフェスティバルガチャ/);
   assert.match(result.headerLines[1], /星4率6%・1\/5 12:00まで/);
   assert.equal(result.chunkTexts.length, 1);
-  // env未設定でもテキスト絵文字で表示される
-  assert.match(result.chunkTexts[0], /★2/);
+  // 絵文字行は見出し記法で大きく、env未設定でもテキスト絵文字で表示される
+  assert.match(result.chunkTexts[0], /^# ★2( ★2){4}\n# /);
+  // 10連は開示演出の材料（絵文字10枚＋詳細行）が付く
+  assert.equal(result.reveal.emojis.length, 10);
+  assert.ok(result.reveal.restLines.some((l) => /PU0 星乃一歌/.test(l)));
   // ラスト枠は星4確定枠でPUが出る
   assert.match(result.chunkTexts[0], /\[★4\] PU0 星乃一歌（PU）/);
   assert.match(result.summaryLines[0], /内訳: ★2×9 ★4×1（PU 1枚）/);
@@ -161,6 +164,9 @@ test('連動1回: 単発表示で内訳が出る', () => {
   assert.equal(result.mode, 'linked');
   assert.equal(result.entry.gacha.id, 201);
   assert.equal(result.chunkTexts.length, 1);
+  // 1連も絵文字行は大きく、開示演出は無し
+  assert.match(result.chunkTexts[0], /^# ★2$/);
+  assert.equal(result.reveal, null);
   assert.match(result.summaryLines[0], /内訳: ★2×1（PU 0枚）/);
 });
 
@@ -174,6 +180,13 @@ test('連動100連: 10連×10チャンク、ボーナスはコマンド内で引
   });
   assert.equal(result.mode, 'linked');
   assert.equal(result.chunkTexts.length, 10);
+  // 100連は開示演出なし、chunkの絵文字行だけ大きくする
+  assert.equal(result.reveal, null);
+  for (const text of result.chunkTexts) {
+    const emojiLines = text.split('\n').filter((l) => l.includes('★'));
+    assert.ok(emojiLines.length >= 2);
+    assert.ok(emojiLines.slice(0, 2).every((l) => l.startsWith('# ')));
+  }
   // 100回×0.5Pで50P到達枠が1回出る
   const bonusLines = result.chunkTexts.filter((t) => t.includes('ガチャボーナス50P到達'));
   assert.equal(bonusLines.length, 1);
@@ -188,6 +201,10 @@ test('フォールバック: 鮮度切れカタログでは簡易ガチャ＋注
   assert.equal(result.reason, 'catalog-unusable');
   assert.match(result.headerLines[1], /カタログが使えないため/);
   assert.ok(result.summaryLines.some((l) => /組み合わせが出る確率/.test(l)));
+  // フォールバック10連も大きい絵文字行＋開示材料
+  assert.match(result.chunkTexts[0], /^# .+\n# /);
+  assert.equal(result.reveal.emojis.length, 10);
+  assert.deepEqual(result.reveal.restLines, []);
 });
 
 test('フォールバック: 開催中でない指定・カタログ無し100連', () => {
@@ -202,4 +219,12 @@ test('フォールバック: 開催中でない指定・カタログ無し100連
   assert.equal(noCatalog.mode, 'fallback');
   assert.equal(noCatalog.chunkTexts.length, 10);
   assert.match(noCatalog.summaryLines[0], /星2/);
+  // フォールバック100連もchunkの絵文字行は大きく、開示演出は無し
+  assert.equal(noCatalog.reveal, null);
+  for (const text of noCatalog.chunkTexts) {
+    assert.match(text, /^# .+\n# /);
+  }
+  // フォールバック1連も大きい行だけ
+  assert.match(notActive.chunkTexts[0], /^# /);
+  assert.equal(notActive.reveal, null);
 });

@@ -2,6 +2,7 @@ import { REST, Routes, SlashCommandBuilder, EmbedBuilder, PermissionsBitField, A
 import { promises as fs } from 'fs';
 import { loadGachaCatalog } from './gacha-catalog.js';
 import { buildGachaChoices, runGachaCommand } from './gacha-command.js';
+import { sendWithReveal } from './gacha-reveal.js';
 import { resetSpoilerRoleAndChannel, setMysekaiChannel } from './events.js';
 import { token, clientId, guildIds, dashboardUrl } from './config.js';
 import {
@@ -204,8 +205,9 @@ async function buildSongpickReply(conditions, count, userId) {
   };
 }
 
-// コマンド実行時の処理
-export async function handleInteraction(client, interaction) {  console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
+// コマンド実行時の処理。deps はテスト用の差し替え口
+// （ガチャ開示の sleep / 間隔）。
+export async function handleInteraction(client, interaction, deps = {}) {  console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
   // /songpick のコラボ候補。今選べる曲が1曲以上あるコラボだけを出す。
   if (interaction.isAutocomplete()) {
     const focused = interaction.options.getFocused(true);
@@ -377,6 +379,30 @@ export async function handleInteraction(client, interaction) {  console.log('�
           .setTimestamp();
 
         await embedMsg.edit({ embeds: [resultEmbed] });
+      } else if (result.reveal) {
+        // 10連はBumpガチャと同じく、伏せた状態から1枚ずつ開示する。
+        // 編集に失敗したら最終形を followUp で送り直す。
+        await sendWithReveal({
+          send: async (content) => {
+            await interaction.reply(content);
+            return interaction.fetchReply();
+          },
+          resend: async (content) => {
+            try {
+              return await interaction.followUp(content);
+            } catch {
+              return interaction.reply(content);
+            }
+          },
+          headerLines: result.headerLines,
+          emojis: result.reveal.emojis,
+          restLines: result.reveal.restLines,
+          revealIntervalMs: deps.gachaRevealIntervalMs,
+          sleep: deps.sleep,
+        });
+        if (result.summaryLines.length > 0) {
+          await interaction.followUp(result.summaryLines.join('\n'));
+        }
       } else {
         await interaction.reply(
           [...result.headerLines, ...result.chunkTexts].join('\n'),
