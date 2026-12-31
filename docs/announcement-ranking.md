@@ -218,6 +218,12 @@
   反映は最大で鮮度分だけ遅れる。マスターデータが読めない間は
   既存台帳を空で上書きせず再構築を中止する。
   `BEST_LEDGER_AUTOBUILD=0` で自動再構築を止められる。
+  再構築では投稿者特定のための Discord API 取得をしない
+  （全履歴対象だと未知 author 分の取得が数十秒かかり通常
+  リクエストを詰まらせるため。2026-12-31 実測）。author 不明の
+  エントリはその回の台帳に入らず、通常経路で author キャッシュに
+  入った後の次回再構築で収録される。再構築ログに未収録件数を出す。
+  `/internal/ranking-entries` も同じ理由でキャッシュのみ使う。
 - 参照は内部API `POST /internal/best-ledger`
   （`guild_id` / `channel_id` / `song_title` または `song_id` /
   任意 `limit`）。各行にはユーザー一覧から join した
