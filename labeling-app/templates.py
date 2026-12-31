@@ -200,6 +200,43 @@ INDEX_HTML = r"""<!DOCTYPE html>
     font-weight: bold;
   }
   #overlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  /* 座標入力: 画像の表示矩形に重ねるレイヤー。矩形は%配置なので
+     表示サイズが変わっても正規化座標のままズレない */
+  #boxLayer {
+    position: absolute; display: none; touch-action: none;
+    cursor: crosshair; z-index: 3;
+  }
+  #boxLayer.open { display: block; }
+  .labelBox {
+    position: absolute; border: 2px solid; border-radius: 2px;
+    cursor: move; touch-action: none;
+  }
+  .labelBox.perfect { border-color: #ffb020; background: rgba(255,176,32,.14); }
+  .labelBox.miss { border-color: #ff5c7a; background: rgba(255,92,122,.14); }
+  .labelBox.selected { outline: 2px solid #fff; outline-offset: 1px; }
+  .labelBox .boxTag {
+    position: absolute; left: -2px; top: -18px; font-size: 10px;
+    font-weight: bold; color: #fff; padding: 1px 5px; border-radius: 3px;
+    pointer-events: none; white-space: nowrap;
+  }
+  .labelBox.perfect .boxTag { background: #b97a00; }
+  .labelBox.miss .boxTag { background: #c22e4a; }
+  .labelBox .boxHandle {
+    position: absolute; right: -9px; bottom: -9px; width: 18px; height: 18px;
+    border-radius: 50%; background: #fff; border: 2px solid var(--accent);
+    cursor: nwse-resize; touch-action: none;
+  }
+  #boxPanel {
+    display: none; margin-top: 10px; padding: 8px 10px;
+    background: var(--surface-2); border-radius: 8px;
+  }
+  #boxPanel.open { display: block; }
+  #boxPanel .row { align-items: center; }
+  #boxPanel button { min-height: 40px; }
+  .boxClassBtn.active-perfect { background: #b97a00; color: #fff; }
+  .boxClassBtn.active-miss { background: #c22e4a; color: #fff; }
+  #boxStatus { font-size: 12px; color: var(--muted); }
+  #saveBoxes { background: var(--accent); color: #fff; }
   @media (max-width: 760px) {
     .layout { flex-direction: column; padding: 6px; gap: 6px; }
     /* 作業画面を先に出し、キュー・ランキングは下へ回す */
@@ -248,6 +285,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
     #players td input[type=number] { -moz-appearance: textfield; }
     button { padding: 10px 14px; }
+    /* 座標入力中は判定数フォームを畳んで画像を大きくする */
+    body.box-mode #form > .row { display: none; }
+    body.box-mode #imageWrap { min-height: 44dvh; }
   }
   /* スマホ横画面: 高さが足りず画像が潰れるため、全体をスクロール可能に */
   @media (orientation: landscape) and (max-height: 560px) {
@@ -270,6 +310,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="whoami" style="font-size:12px;color:var(--muted)"></div>
   <button class="sub" id="themeToggle" type="button">テーマ</button>
   <button class="sub" id="bulkReportBtn" type="button">一括申告</button>
+  <button class="sub" id="boxModeBtn" type="button">座標入力</button>
   <button class="sub" id="orderToggle" type="button">新しい順で進める</button>
   <button class="sub" id="statsToggle" type="button">精度</button>
   <button class="sub" id="statsCopy" type="button">精度をコピー</button>
@@ -305,6 +346,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div id="editor" style="display:none">
       <div id="imageWrap">
         <img id="view" alt="">
+        <div id="boxLayer"></div>
         <div id="fname"></div>
         <div id="zoomHint">クリックで拡大</div>
         <button id="rotateBtn" type="button" title="画像を90度回転">⟳ 回転</button>
@@ -345,6 +387,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <span id="hint" style="display:none"></span>
           <span id="msg"></span>
         </div>
+        <div id="boxPanel">
+          <div class="row">
+            <b style="font-size:13px">PERFECT / MISS の範囲</b>
+            <button class="sub boxClassBtn" id="boxClassPerfect" type="button">PERFECT</button>
+            <button class="sub boxClassBtn" id="boxClassMiss" type="button">MISS</button>
+            <button class="sub" id="boxDelete" type="button">選択を削除</button>
+            <button id="saveBoxes" type="button">座標を保存して次へ</button>
+            <span id="boxStatus"></span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-top:4px">
+            画像をドラッグで範囲指定。矩形はドラッグで移動、右下の丸でサイズ変更。
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -375,6 +430,7 @@ document.getElementById('themeToggle').onclick = () => {
   try { localStorage.setItem('labeling-theme', root.dataset.theme); } catch (e) {}
 };
 let rotation = 0;
+let boxScale = 1;
 function applyRotation() {
   const view = document.getElementById('view');
   const wrap = document.getElementById('imageWrap');
@@ -385,7 +441,11 @@ function applyRotation() {
     scale = Math.min(1, wrapRatio / ratio, ratio / wrapRatio) ** 0.5;
     scale = Math.min(1, scale * 1.4);
   }
+  boxScale = scale;
   view.style.transform = `rotate(${rotation}deg) scale(${scale})`;
+  // 矩形レイヤーも画像と一緒に回す（座標は原画像基準のまま）
+  const layer = document.getElementById('boxLayer');
+  if (layer) layer.style.transform = view.style.transform;
   document.getElementById('overlayImg').style.transform =
     `rotate(${rotation}deg)`;
 }
@@ -399,7 +459,17 @@ let baseVersion = null;
 let myRole = 'owner';
 let queueItems = [];
 let queueOrder = localStorage.getItem('labelingQueueOrder') || 'default';
+// 座標入力モード: キューが座標未入力優先（不一致・例外レイアウト先行）に
+// 切り替わり、画像上に矩形レイヤーが出る。通常ラベリングとは独立。
+let boxMode = false;
+let labelBoxes = [];        // 編集中の矩形（原画像正規化座標）
+let boxBaseVersion = null;
+let boxDraft = null;        // 自動生成の下書き（あれば）
+let boxSavedSource = null;  // 保存済みの source
+let selectedBox = -1;
+let drawClass = 'PERFECT';
 function queueUrl() {
+  if (boxMode) return '/api/boxes-queue?limit=100';
   return '/api/queue?limit=100' +
     (queueOrder === 'newest' ? '&order=newest' : '');
 }
@@ -434,6 +504,11 @@ function displayDate(name) {
   return m ? `${m[1]}/${m[2]}/${m[3]} ${m[4]}:${m[5]}` : name;
 }
 function badge(i) {
+  if (boxMode && Array.isArray(i.reasons)) {
+    const tags = i.reasons.concat(i.has_draft ? ['下書きあり'] : []);
+    return tags.map(t => `<span class="badge pred">${t}</span>`).join(' ');
+  }
+  if (i.has_boxes) return '<span class="badge conf">座標済</span>';
   if (i.labeled && i.source === 'ocr-confirmed') return '<span class="badge conf">予測で確定</span>';
   if (!i.labeled && i.has_prediction) return '<span class="badge pred">予測あり</span>';
   return '';
@@ -581,8 +656,13 @@ async function refresh(opts = {}) {
     // member は優先キュー中心。オーナー専用一覧・評価は出さない
     const data = await (await api(queueUrl())).json();
     queueItems = data.queue || [];
-    setProgress(data.labeled || 0, data.total || 0,
-      ` / 未入力 ${data.total_unlabeled} 件`);
+    if (boxMode) {
+      setProgress(data.boxes_done || 0, data.total || 0,
+        ` / 座標未入力 ${data.queue_total} 件`);
+    } else {
+      setProgress(data.labeled || 0, data.total || 0,
+        ` / 未入力 ${data.total_unlabeled} 件`);
+    }
     // リストは非表示（開いたら先頭画像を即表示）なので描画しない。
     // サムネイル100件分の取得を初回から省ける
     return data;
@@ -591,7 +671,12 @@ async function refresh(opts = {}) {
     (await api('/api/images')).json(),
     (await api(queueUrl())).json(),
   ]);
-  setProgress(data.labeled, data.total);
+  if (boxMode) {
+    setProgress(queueData.boxes_done || 0, queueData.total || data.total,
+      ` / 座標未入力 ${queueData.queue_total} 件`);
+  } else {
+    setProgress(data.labeled, data.total);
+  }
   queueItems = queueData.queue || [];
   const mk = (items) => items.map(i => `
     <div class="thumb ${i.name===current?'selected':''}" data-name="${i.name}" title="${i.name}">
@@ -602,9 +687,11 @@ async function refresh(opts = {}) {
   // 入力済みは直近30件だけ表示する
   const byName = Object.fromEntries(data.images.map(i => [i.name, i]));
   const pendingItems = (queueData.queue || [])
-    .map(q => ({ ...(byName[q.name] || {}), ...q, labeled: false }));
-  document.getElementById('pendingTitle').textContent =
-    `未入力（優先キュー ${pendingItems.length} / ${queueData.queue_total} 件）`;
+    .map(q => ({ ...(byName[q.name] || {}), ...q,
+                 labeled: boxMode ? !!q.labeled : false }));
+  document.getElementById('pendingTitle').textContent = boxMode
+    ? `座標未入力（優先キュー ${pendingItems.length} / ${queueData.queue_total} 件）`
+    : `未入力（優先キュー ${pendingItems.length} / ${queueData.queue_total} 件）`;
   document.getElementById('pending').innerHTML = mk(pendingItems);
   const doneItems = data.images.filter(i => i.labeled)
     .sort((a, b) => b.name.localeCompare(a.name)).slice(0, 30);
@@ -668,6 +755,222 @@ function addPlayerRow(values = {}) {
 function renumber() {
   document.querySelectorAll('#players tbody tr').forEach((tr, i) => tr.cells[0].textContent = 'P' + (i+1));
 }
+// ---- 座標入力（PERFECT / MISS 矩形） ----
+function syncBoxLayer() {
+  const view = document.getElementById('view');
+  const layer = document.getElementById('boxLayer');
+  // img 要素の表示矩形にレイヤーを重ねる。矩形は%配置なので
+  // ウィンドウサイズが変わっても正規化座標のまま追従する
+  layer.style.left = view.offsetLeft + 'px';
+  layer.style.top = view.offsetTop + 'px';
+  layer.style.width = view.offsetWidth + 'px';
+  layer.style.height = view.offsetHeight + 'px';
+}
+function boxStatusText() {
+  const counts = { PERFECT: 0, MISS: 0 };
+  labelBoxes.forEach(b => { counts[b.class] = (counts[b.class] || 0) + 1; });
+  let state = '座標未入力';
+  if (boxSavedSource) {
+    state = boxSavedSource === 'auto-confirmed'
+      ? '保存済み（下書き確定）' : '保存済み';
+  } else if (boxDraft) {
+    state = '自動生成の下書きを表示中（確認して保存）';
+  }
+  document.getElementById('boxStatus').textContent =
+    `${state} / PERFECT ${counts.PERFECT}・MISS ${counts.MISS}`;
+}
+function renderBoxes() {
+  const layer = document.getElementById('boxLayer');
+  layer.innerHTML = labelBoxes.map((b, i) => `
+    <div class="labelBox ${b.class.toLowerCase()} ${i === selectedBox ? 'selected' : ''}"
+         data-box="${i}"
+         style="left:${b.x0 * 100}%;top:${b.y0 * 100}%;
+                width:${(b.x1 - b.x0) * 100}%;height:${(b.y1 - b.y0) * 100}%">
+      <span class="boxTag">${b.class}</span>
+      <span class="boxHandle" data-handle="${i}"></span>
+    </div>`).join('');
+  syncBoxLayer();
+  boxStatusText();
+  document.getElementById('boxClassPerfect').className =
+    'sub boxClassBtn' + (drawClass === 'PERFECT' ? ' active-perfect' : '');
+  document.getElementById('boxClassMiss').className =
+    'sub boxClassBtn' + (drawClass === 'MISS' ? ' active-miss' : '');
+}
+async function loadBoxes(name) {
+  labelBoxes = [];
+  boxBaseVersion = null;
+  boxDraft = null;
+  boxSavedSource = null;
+  selectedBox = -1;
+  try {
+    const data = await (await api('/api/boxes/' + encodeURIComponent(name))).json();
+    if (current !== name) return;
+    boxBaseVersion = data.version ?? null;
+    boxDraft = data.draft || null;
+    if (data.saved && Array.isArray(data.saved.boxes)) {
+      labelBoxes = data.saved.boxes;
+      boxSavedSource = data.saved.source || 'manual';
+    } else if (boxDraft && Array.isArray(boxDraft.boxes)) {
+      labelBoxes = boxDraft.boxes.map(b => ({ ...b }));
+    }
+  } catch (e) { /* 座標取得失敗時は空から入力できる */ }
+  renderBoxes();
+}
+function pointerToNormalized(ev) {
+  const layer = document.getElementById('boxLayer');
+  const rect = layer.getBoundingClientRect();
+  // 回転・拡大が掛かっていても中心からの逆回転で原画像座標に戻す
+  let dx = ev.clientX - (rect.left + rect.width / 2);
+  let dy = ev.clientY - (rect.top + rect.height / 2);
+  const rad = -rotation * Math.PI / 180;
+  const rx = dx * Math.cos(rad) - dy * Math.sin(rad);
+  const ry = dx * Math.sin(rad) + dy * Math.cos(rad);
+  const w = Math.max(1, layer.offsetWidth * boxScale);
+  const h = Math.max(1, layer.offsetHeight * boxScale);
+  return {
+    x: Math.min(1, Math.max(0, 0.5 + rx / w)),
+    y: Math.min(1, Math.max(0, 0.5 + ry / h)),
+  };
+}
+let boxDrag = null;
+let boxSelectedViaClick = false;
+function setupBoxLayer() {
+  const layer = document.getElementById('boxLayer');
+  layer.addEventListener('pointerdown', (ev) => {
+    if (!boxMode || !current) return;
+    ev.preventDefault();
+    layer.setPointerCapture(ev.pointerId);
+    const p = pointerToNormalized(ev);
+    const handle = ev.target.closest('[data-handle]');
+    const boxEl = ev.target.closest('[data-box]');
+    if (handle) {
+      selectedBox = Number(handle.dataset.handle);
+      boxSelectedViaClick = true;
+      boxDrag = { mode: 'resize', index: selectedBox };
+    } else if (boxEl) {
+      selectedBox = Number(boxEl.dataset.box);
+      boxSelectedViaClick = true;
+      const b = labelBoxes[selectedBox];
+      boxDrag = { mode: 'move', index: selectedBox,
+                  dx: p.x - b.x0, dy: p.y - b.y0,
+                  w: b.x1 - b.x0, h: b.y1 - b.y0 };
+      drawClass = b.class;
+    } else {
+      labelBoxes.push({ class: drawClass, x0: p.x, y0: p.y, x1: p.x, y1: p.y });
+      selectedBox = labelBoxes.length - 1;
+      boxSelectedViaClick = false;
+      boxDrag = { mode: 'draw', index: selectedBox, sx: p.x, sy: p.y };
+    }
+    renderBoxes();
+  });
+  layer.addEventListener('pointermove', (ev) => {
+    if (!boxDrag) return;
+    const p = pointerToNormalized(ev);
+    const b = labelBoxes[boxDrag.index];
+    if (!b) return;
+    if (boxDrag.mode === 'draw') {
+      b.x0 = Math.min(boxDrag.sx, p.x); b.x1 = Math.max(boxDrag.sx, p.x);
+      b.y0 = Math.min(boxDrag.sy, p.y); b.y1 = Math.max(boxDrag.sy, p.y);
+    } else if (boxDrag.mode === 'move') {
+      b.x0 = Math.min(1 - boxDrag.w, Math.max(0, p.x - boxDrag.dx));
+      b.y0 = Math.min(1 - boxDrag.h, Math.max(0, p.y - boxDrag.dy));
+      b.x1 = b.x0 + boxDrag.w; b.y1 = b.y0 + boxDrag.h;
+    } else if (boxDrag.mode === 'resize') {
+      b.x1 = Math.max(b.x0 + 0.002, p.x);
+      b.y1 = Math.max(b.y0 + 0.002, p.y);
+    }
+    renderBoxes();
+  });
+  const finish = () => {
+    if (!boxDrag) return;
+    const b = labelBoxes[boxDrag.index];
+    // クリックだけの極小矩形は捨てる
+    if (b && (b.x1 - b.x0 < 0.004 || b.y1 - b.y0 < 0.004)) {
+      labelBoxes.splice(boxDrag.index, 1);
+      selectedBox = -1;
+    }
+    boxDrag = null;
+    renderBoxes();
+  };
+  layer.addEventListener('pointerup', finish);
+  layer.addEventListener('pointercancel', finish);
+  document.getElementById('view').addEventListener('load', () => {
+    syncBoxLayer();
+    applyRotation();
+  });
+  window.addEventListener('resize', syncBoxLayer);
+}
+function setDrawClass(cls) {
+  drawClass = cls;
+  // 既存矩形をクリックして選んだ直後だけ、その矩形のクラス変更として扱う。
+  // 描いた直後のクラス切替は「次に描く矩形」の指定（描いた分は変えない）
+  if (boxSelectedViaClick && selectedBox >= 0 && labelBoxes[selectedBox]) {
+    labelBoxes[selectedBox].class = cls;
+  }
+  renderBoxes();
+}
+async function saveBoxes() {
+  if (!current) return;
+  if (!labelBoxes.length
+      && !confirm('矩形が0件だよ。「ラベルなし」として保存していい？')) return;
+  const r = await api('/api/boxes/' + encodeURIComponent(current), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ boxes: labelBoxes, base_version: boxBaseVersion }),
+  });
+  const j = await r.json();
+  if (!r.ok) {
+    document.getElementById('msg').textContent =
+      'エラー: ' + (j.error || r.status);
+    if (r.status === 409) await loadBoxes(current);
+    return;
+  }
+  boxBaseVersion = j.version ?? boxBaseVersion;
+  boxSavedSource = j.saved.source;
+  document.getElementById('msg').textContent =
+    j.saved.source === 'auto-confirmed'
+      ? '下書きのまま座標を確定したよ' : '座標を保存したよ';
+  renderBoxes();
+  await goNext();
+}
+document.getElementById('boxClassPerfect').onclick = () => setDrawClass('PERFECT');
+document.getElementById('boxClassMiss').onclick = () => setDrawClass('MISS');
+document.getElementById('boxDelete').onclick = () => {
+  if (selectedBox >= 0) {
+    labelBoxes.splice(selectedBox, 1);
+    selectedBox = -1;
+    renderBoxes();
+  }
+};
+document.getElementById('saveBoxes').onclick = () => withBusy(saveBoxes);
+document.addEventListener('keydown', (ev) => {
+  if (!boxMode || (ev.key !== 'Delete' && ev.key !== 'Backspace')) return;
+  if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  if (selectedBox >= 0) {
+    labelBoxes.splice(selectedBox, 1);
+    selectedBox = -1;
+    renderBoxes();
+  }
+});
+document.getElementById('boxModeBtn').onclick = () => withBusy(async () => {
+  boxMode = !boxMode;
+  document.body.classList.toggle('box-mode', boxMode);
+  document.getElementById('boxModeBtn').textContent =
+    boxMode ? '通常入力に戻る' : '座標入力';
+  document.getElementById('boxPanel').classList.toggle('open', boxMode);
+  document.getElementById('boxLayer').classList.toggle('open', boxMode);
+  document.getElementById('zoomHint').textContent =
+    boxMode ? 'ドラッグで範囲指定' : 'クリックで拡大';
+  await refresh({ light: true });
+  if (queueItems.length > 0
+      && !queueItems.some(i => i.name === current)) {
+    await select(queueItems[0].name);
+  } else if (current) {
+    await loadBoxes(current);
+  }
+  renderBoxes();
+});
+setupBoxLayer();
+
 async function select(name, opts = {}) {
   current = name;
   // 担当ロック（他の人が作業中なら知らせる。表示自体は止めない）
@@ -684,7 +987,7 @@ async function select(name, opts = {}) {
   document.getElementById('empty').style.display = 'none';
   document.getElementById('editor').style.display = 'flex';
   rotation = 0;
-  document.getElementById('view').style.transform = '';
+  applyRotation();
   document.getElementById('view').src = BASE + 'medium/' + encodeURIComponent(name);
   document.getElementById('fname').textContent = name;
   document.getElementById('msg').textContent = '';
@@ -728,6 +1031,7 @@ async function select(name, opts = {}) {
       addPlayerRow();
     }
   }
+  if (boxMode) await loadBoxes(name);
   // 一覧の再取得はしない（サムネイル再読み込みの原因になる）
 }
 let autoRefreshCount = 0;
@@ -747,6 +1051,7 @@ document.getElementById('addPlayer').onclick = () => addPlayerRow();
 // 画像クリックで全画面拡大（細部確認用）、もう一度クリックで戻る
 const overlay = document.getElementById('overlay');
 document.getElementById('view').onclick = () => {
+  if (boxMode) return;  // 座標入力中は拡大しない（ドラッグと競合するため）
   document.getElementById('overlayImg').src = BASE + 'images/' + encodeURIComponent(current);
   overlay.style.display = 'flex';
 };

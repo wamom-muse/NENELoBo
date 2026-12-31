@@ -91,6 +91,7 @@ def list_images():
             item = {
                 "name": p.name,
                 "labeled": sidecar.exists(),
+                "has_boxes": boxes_path(p.name).exists(),
                 "has_prediction": prediction_path(p.name).exists(),
                 "size": p.stat().st_size,
                 "cached": (MEDIUM_DIR / (p.name + ".jpg")).is_file(),
@@ -127,6 +128,35 @@ def sidecar_path(name: str) -> Path:
 def prediction_path(name: str) -> Path:
     # bot が OCR 結果を保存するサイドカー（<画像名>.ocr.json）
     return IMAGES_DIR / (name + ".ocr.json")
+
+
+def boxes_path(name: str) -> Path:
+    # PERFECT/MISS 矩形のサイドカー（<画像名>.boxes.json）。
+    # ラベル JSON と分けることで、ラベル保存（上書き）で座標が消えず、
+    # ラベル入力前後どちらでも座標だけ先に入力できる。
+    return IMAGES_DIR / (name + ".boxes.json")
+
+
+def boxes_draft_path(name: str) -> Path:
+    # 自動生成座標の下書き（<画像名>.boxes-draft.json）。書き手は PR-A。
+    return IMAGES_DIR / (name + ".boxes-draft.json")
+
+
+def boxes_version(name):
+    """座標サイドカーの版（楽観的競合チェック用）。無ければ None。"""
+    p = boxes_path(name)
+    if not p.exists():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def load_json_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def load_prediction(name: str):
