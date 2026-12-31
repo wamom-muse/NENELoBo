@@ -571,3 +571,98 @@ test('既存エントリーは保存済みデータから新方式で再計算�
   assert.ok(Math.abs(rows[0].points - expected) < 1e-6);
   assert.ok(rows[0].points < maxPoints(ranking));
 });
+
+import {
+  REVIVAL_INTERVAL_MS,
+  revivalDueMs,
+} from './logic.js';
+
+test('復刻の開始予定は最後の新曲追加+7日、以後は前回復刻+7日', () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(revivalDueMs({ lastNewSongMs: 1000 }), 1000 + 7 * day);
+  assert.equal(
+    revivalDueMs({ lastNewSongMs: 1000, lastRevivalStartMs: 1000 + 7 * day }),
+    1000 + 14 * day);
+  // 復刻開始後に新曲が来たら基準は新曲追加へ戻る
+  assert.equal(
+    revivalDueMs({
+      lastNewSongMs: 1000 + 8 * day,
+      lastRevivalStartMs: 1000 + 7 * day,
+    }),
+    1000 + 15 * day);
+  assert.equal(revivalDueMs({}), null);
+  assert.equal(REVIVAL_INTERVAL_MS, 7 * day);
+});
+
+function ledgerRow(userId, difficulty, counts, postedMs, overrides = {}) {
+  return {
+    guild_id: 'g1',
+    channel_id: 'old-ch',
+    song_title: 'テスト曲',
+    user_id: userId,
+    difficulty,
+    ...counts,
+    posted_at: new Date(postedMs).toISOString(),
+    entry_key: `img:ledger-${userId}-${difficulty}.png`,
+    image_name: `ledger-${userId}-${difficulty}.png`,
+    original_message_id: `lm-${userId}-${difficulty}`,
+    message_id: `lr-${userId}-${difficulty}`,
+    ...overrides,
+  };
+}
+
+test('復刻は過去ベストが初期順位に入り、期間中投稿で更新される', () => {
+  const ranking = { ...makeRanking(), kind: 'revival', startMs: 100000, endMs: 200000 };
+  const weak = { perfect: 90, great: 10, good: 0, bad: 0, miss: 0 };
+  const ledger = [
+    // 何年も前に全APした人（投稿なしで1位）
+    ...ALL.map((d, i) => ledgerRow('past-ap', d, AP, 1000 + i)),
+    ledgerRow('past-weak', 'MASTER', weak, 2000),
+    // 期間開始後の台帳行は通常集計が正なので初期順位へ入れない
+    ledgerRow('during', 'MASTER', AP, 100001),
+    // 他ギルド・判定合計NGは入らない
+    ledgerRow('other-guild', 'MASTER', AP, 3000, { guild_id: 'g2' }),
+    ledgerRow('bad-total', 'MASTER', { ...AP, perfect: 99 }, 3000),
+  ];
+  const entries = [
+    // past-weak が期間中にMASTER APへ更新
+    entry('past-weak', 'MASTER', AP, 100500),
+    // past-ap の悪い記録では下がらない
+    entry('past-ap', 'MASTER', weak, 100600),
+  ];
+  const rows = aggregateRanking(entries, ranking, null, ledger);
+  assert.deepEqual(
+    rows.map((r) => [r.rank, r.userId]),
+    [[1, 'past-ap'], [2, 'past-weak']],
+  );
+  assert.equal(rows[0].apCount, 6);
+  assert.equal(rows[1].best.MASTER.ap, true);
+});
+
+test('復刻の同点は過去の達成日時順に並ぶ', () => {
+  const ranking = { ...makeRanking(), kind: 'revival', startMs: 100000, endMs: 200000 };
+  const ledger = [
+    ledgerRow('later', 'MASTER', AP, 5000),
+    ledgerRow('earlier', 'MASTER', AP, 3000),
+  ];
+  const rows = aggregateRanking([], ranking, null, ledger);
+  assert.deepEqual(rows.map((r) => r.userId), ['earlier', 'later']);
+  assert.equal(rows[0].rank, 1);
+  assert.equal(rows[1].rank, 1);
+});
+
+test('復刻ボードとカードpayloadに種別と復刻名が付く', () => {
+  const ranking = { ...makeRanking(), kind: 'revival' };
+  const rows = aggregateRanking(
+    [], ranking, null, [ledgerRow('u1', 'MASTER', AP, 500)]);
+  const payload = buildBoardPayload(
+    [{ ranking, rows }], new Map([['u1', '名前']]), { nowMs: 2000 });
+  assert.equal(payload.event_name, '復刻チャレンジ');
+  assert.equal(payload.songs[0].kind, 'revival');
+  assert.equal(payload.songs[0].participants, 1);
+  assert.match(formatSongBoardContent(ranking), /復刻チャレンジ「テスト曲」/);
+  assert.match(formatSongBoardContent(ranking), /過去の自己ベスト/);
+  const decoration = buildEventSongDecoration(ranking, rows[0], { nowMs: 2000 });
+  assert.equal(decoration.kind, 'revival');
+  assert.equal(decoration.rank, 1);
+});
