@@ -1,16 +1,30 @@
 [
   {
+    "id": "daily",
+    "title": "日間",
+    "table": "daily_cache",
+    "cron": "1 8 * * *",
+    "update_db": true
+  },
+  {
     "id": "weekly",
     "title": "週間",
     "table": "weekly_cache",
-    "cron": "0 0 * * 1",
+    "cron": "1 17 * * 5",
     "update_db": true
   },
   {
     "id": "monthly",
     "title": "月間",
     "table": "monthly_cache",
-    "cron": "0 0 1 * *",
+    "cron": "2 8 1 * *",
+    "update_db": true
+  },
+  {
+    "id": "yearly",
+    "title": "年間",
+    "table": "yearly_cache",
+    "cron": "55 23 31 12 *",
     "update_db": true
   }
 ]
