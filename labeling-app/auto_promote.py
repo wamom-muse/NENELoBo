@@ -6,7 +6,7 @@ from pathlib import Path
 
 import promote_backfill
 from state import DISCARDED_DIR, IMAGES_DIR, MEDIUM_DIR, THUMBS_DIR, _promote_state
-from store import _cached_list_images, _invalidate_list_cache, load_not_result
+from store import _cached_list_images, _mark_list_dirty, load_not_result
 from views import _queue_tier_cached, _resized_path
 
 # --- バックフィル自動昇格 -------------------------------------------------
@@ -25,14 +25,14 @@ def _auto_promote_once(sources=None, dest=None, limit=None):
     selected, _remaining = promote_backfill.auto_promote_once(
         sources, dest, DISCARDED_DIR, limit, _promote_state, fingerprint)
     if selected:
-        _invalidate_list_cache()
+        _mark_list_dirty()
     # キュー先頭（tier順・OCRした古い順）の中サイズとサムネイルを
     # 先に作っておく。昇格した分ではなく、次に表示される順に合わせる
     for name in _queue_head_names(20):
         _resized_path(name, MEDIUM_DIR, 1440, 82)
         _resized_path(name, THUMBS_DIR, 320, 70)
     if selected:
-        _invalidate_list_cache()
+        _mark_list_dirty()
     return len(selected)
 
 
@@ -53,7 +53,7 @@ def _queue_head_names(limit=20):
     for item in _cached_list_images():
         if item["labeled"] or item["name"] in not_result:
             continue
-        tier, _reason, ocr_at = _queue_tier_cached(item["name"])
+        tier, _reason, ocr_at = _queue_tier_cached(item["name"], item.get("ocr_at"))
         rows.append((tier, ocr_at if ocr_at is not None else float("inf"),
                      item["name"]))
     rows.sort()
