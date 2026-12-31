@@ -49,3 +49,24 @@ test('内部APIのHTTPエラーも1行で残る', async () => {
   assert.ok(lines[0].includes('/internal/user-directory/sync'));
   assert.ok(lines[0].includes('503'));
 });
+
+import { fetchBestLedger } from './dashboard-client.js';
+
+test('台帳参照はチャンネルで絞らずギルド単位で引く', async () => {
+  let body = null;
+  const rows = await fetchBestLedger(
+    { guildId: 'g1', songTitle: 'テスト曲' },
+    {
+      env: ENV,
+      fetchImpl: async (url, options) => {
+        assert.ok(url.endsWith('/internal/best-ledger'));
+        body = JSON.parse(options.body);
+        return {
+          ok: true,
+          json: async () => ({ rows: [{ user_id: 'u1' }] }),
+        };
+      },
+    });
+  assert.deepEqual(body, { guild_id: 'g1', song_title: 'テスト曲' });
+  assert.equal(rows.length, 1);
+});
