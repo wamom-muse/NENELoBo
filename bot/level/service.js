@@ -1568,6 +1568,31 @@ logger.info(
     return { enabled: true, grants };
   }
 
+  /**
+   * 1ランキング分の獲得集計（終了時のお知らせ用）。
+   * 金額設定を後から0へ戻しても、付与済み記録の分は知らせる。
+   * 戻り値 [{ userId, xp, difficultyCount, bonus }]（獲得EXP降順）。
+   */
+  function newSongXpSummary({ guildId: targetGuildId, rankingId } = {}) {
+    if (!started || !db || !rankingId
+      || String(targetGuildId) !== String(guildId)) {
+      return [];
+    }
+    const byUser = new Map();
+    for (const grant of db.getNewSongXpGrantsForRanking(rankingId)) {
+      const userId = String(grant.user_id);
+      const row = byUser.get(userId)
+        ?? { userId, xp: 0, difficultyCount: 0, bonus: false };
+      row.xp += grant.xp;
+      if (grant.kind === 'difficulty') row.difficultyCount += 1;
+      if (grant.kind === 'bonus') row.bonus = true;
+      byUser.set(userId, row);
+    }
+    return [...byUser.values()]
+      .filter((row) => row.xp >= 1)
+      .sort((a, b) => b.xp - a.xp || a.userId.localeCompare(b.userId));
+  }
+
   return {
     start,
     stop,
@@ -1576,6 +1601,7 @@ logger.info(
     grantPomodoroXp,
     isNewSongXpEnabled,
     grantNewSongXp,
+    newSongXpSummary,
     // テスト・確認用
     flushDbQueue,
     activeVoiceUsers,
