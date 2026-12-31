@@ -803,6 +803,39 @@ export function formatReminderNotice(entries, boardUrl = null) {
   return lines.join('\n');
 }
 
+/**
+ * 終了時にまとめて出すEXP獲得お知らせ。獲得者がいなければ空配列。
+ * Discord の2000文字制限を超える場合は分割し、各投稿で
+ * メンションするユーザーIDも一緒に返す。
+ * summary: [{ userId, xp, difficultyCount, bonus }]（獲得EXP降順）
+ */
+export function formatNewSongXpNotice(ranking, summary) {
+  const rows = (summary ?? []).filter((row) => row?.xp >= 1);
+  if (!rows.length) return [];
+  const header = `🎵 ${eventNameOf(ranking)}EXP獲得「${ranking.songTitle}」`;
+  const chunks = [];
+  let lines = [header];
+  let userIds = [];
+  const flush = () => {
+    chunks.push({ content: lines.join('\n'), userIds });
+    lines = [];
+    userIds = [];
+  };
+  for (const row of rows) {
+    const detail = row.bonus
+      ? '全難易度ボーナス込み'
+      : `${row.difficultyCount}難易度分`;
+    const line = `<@${row.userId}> **${row.xp.toLocaleString()}EXP**（${detail}）`;
+    if ([...lines, line].join('\n').length > 1950 && userIds.length) {
+      flush();
+    }
+    lines.push(line);
+    userIds.push(String(row.userId));
+  }
+  if (userIds.length) flush();
+  return chunks;
+}
+
 /** 「自分の順位」ボタンへの本人だけの返信。 */
 export function formatMyRank(items, userId) {
   const sorted = [...(items ?? [])]
