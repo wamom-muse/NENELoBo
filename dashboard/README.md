@@ -68,6 +68,9 @@
 | `BEST_LEDGER_MAX_AGE_SECONDS` | 台帳の鮮度（既定3600。過ぎたら裏で全走査再構築） |
 | `BEST_LEDGER_AUTOBUILD` | `0` で台帳の自動再構築を止める |
 | `BEST_LEDGER_AUTOBUILD_DELAY_SECONDS` | 起動から初回再構築までの待ち（既定60） |
+| `BEST_LEDGER_CULTIVATION_BATCH` | 帰属キャッシュ育成の1バッチ件数（既定20。投稿者不明・旧チャンネルのギルド不明を裏で少しずつ特定する） |
+| `BEST_LEDGER_CULTIVATION_INTERVAL_SECONDS` | 育成バッチの間隔秒（既定30） |
+| `BEST_LEDGER_CULTIVATION_CALL_DELAY_SECONDS` | 育成のAPI呼び出し間隔秒（既定0.5） |
 | `RANKING_GUILDS_PATH` | ランキング有効ギルド許可リストの保存先（既定は状態DBと同じディレクトリの `ranking-guilds.json`。bot が同期する） |
 | `USER_DIRECTORY_PATH` | ユーザー一覧（表示名・在籍状態）の保存先（既定は状態DBと同じディレクトリの `user-directory.json`。bot が同期する） |
 
