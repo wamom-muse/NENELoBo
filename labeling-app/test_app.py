@@ -318,6 +318,52 @@ class LabelingAppTest(unittest.TestCase):
         self.assertEqual(d["unknown_truth"], 1)
         self.assertEqual(d["coverage"]["total"], 3)
 
+    def test_ranking_and_evaluate_cached_long_ttl(self):
+        # ランキングは1日、精度表示は1時間キャッシュし、
+        # 保存で監査ログが伸びても再集計しない
+        import state
+        self.assertEqual(state.RANKING_CACHE_TTL, 86400)
+        self.assertEqual(state.EVALUATE_CACHE_TTL, 3600)
+        self.write_image(
+            "a.png",
+            label={"song_title": "Calc.",
+                   "players": [dict(counts(1295), difficulty="MASTER")],
+                   "source": "manual"},
+            prediction={"results": [dict(
+                counts(1295), song_title="Calc.",
+                song_difficulty="MASTER")]})
+        first_ranking = self.client.get("/api/ranking").get_json()
+        first_eval = self.client.get("/api/evaluate").get_json()
+        # 監査ログとラベルを増やしてもTTL内は同じ結果を返す
+        with open(labeling_app.AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "action": "label_save", "user_id": "999",
+                "username": "late", "image": "a.png"}) + "\n")
+        self.write_image(
+            "b.png",
+            label={"song_title": "Calc.",
+                   "players": [dict(counts(1126), difficulty="EXPERT")],
+                   "source": "manual"},
+            prediction={"results": [dict(
+                counts(1126), song_title="Calc.",
+                song_difficulty="EXPERT")]})
+        labeling_app._invalidate_list_cache()
+        # 明示リセットはキャッシュも消すので、TTL内状態を戻して確認
+        state._ranking_cache.update(result=first_ranking)
+        import time as _time
+        state._ranking_cache["checked_at"] = _time.monotonic()
+        state._evaluate_cache.update(result=first_eval)
+        state._evaluate_cache["checked_at"] = _time.monotonic()
+        self.assertEqual(
+            self.client.get("/api/ranking").get_json(), first_ranking)
+        self.assertEqual(
+            self.client.get("/api/evaluate").get_json(), first_eval)
+        # 自動更新は5分間隔・非表示タブでは止まる
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("document.hidden", html)
+        self.assertIn("5 * 60 * 1000", html)
+        self.assertIn("貢献ランキング（1日1回更新）", html)
+
     def test_list_cache_patch_and_stale_while_revalidate(self):
         # 保存直後の再取得で古い未入力状態が見えないこと（パッチ即時反映）
         # と、キャッシュがある間は走査を待たずに返ること。
