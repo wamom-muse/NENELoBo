@@ -25,6 +25,19 @@ CREATE TABLE IF NOT EXISTS users (
   v_xp INTEGER DEFAULT 0,
   v_lvl INTEGER DEFAULT 1,
   last_message_at TEXT
+);
+-- 新曲チャレンジEXPの付与記録（二重付与防止と部門集計の正）。
+-- kind='difficulty' は難易度ごとの初投稿、kind='bonus' は
+-- 全難易度投稿ボーナス（difficulty は空文字）で、主キーで
+-- ランキング×ユーザー×種別×難易度につき1回だけに固定する。
+CREATE TABLE IF NOT EXISTS new_song_xp_grants (
+  ranking_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  difficulty TEXT NOT NULL DEFAULT '',
+  xp INTEGER NOT NULL,
+  granted_at INTEGER NOT NULL,
+  PRIMARY KEY (ranking_id, user_id, kind, difficulty)
 )
 `;
 
@@ -143,6 +156,43 @@ export function createLevelDatabase(dbPath) {
 
     getAllUsers() {
       return db.prepare('SELECT * FROM users').all();
+    },
+
+    /**
+     * 新曲チャレンジEXPの付与を記録する。既に同じ
+     * ランキング×ユーザー×種別×難易度で記録済みなら false
+     * （二重付与しない）。記録できた場合だけ true。
+     */
+    recordNewSongXpGrant({ rankingId, userId, kind, difficulty = '', xp, grantedAt }) {
+      const res = db.prepare(`
+        INSERT OR IGNORE INTO new_song_xp_grants
+          (ranking_id, user_id, kind, difficulty, xp, granted_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        String(rankingId), String(userId), String(kind),
+        String(difficulty ?? ''), xp, grantedAt,
+      );
+      return res.changes > 0;
+    },
+
+    // 1ランキング分の付与記録。終了時の獲得お知らせ用。
+    getNewSongXpGrantsForRanking(rankingId) {
+      return db.prepare(`
+        SELECT ranking_id, user_id, kind, difficulty, xp, granted_at
+        FROM new_song_xp_grants
+        WHERE ranking_id = ?
+        ORDER BY granted_at ASC
+      `).all(String(rankingId));
+    },
+
+    // 期間内（sinceMs より後、untilMs 以前）の付与記録。部門集計用。
+    getNewSongXpGrants(sinceMs, untilMs) {
+      return db.prepare(`
+        SELECT ranking_id, user_id, kind, difficulty, xp, granted_at
+        FROM new_song_xp_grants
+        WHERE granted_at > ? AND granted_at <= ?
+        ORDER BY granted_at ASC
+      `).all(sinceMs, untilMs);
     },
 
     deleteUser(userId) {

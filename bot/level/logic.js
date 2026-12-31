@@ -50,6 +50,13 @@ const DEFAULT_CONFIG = {
   pomodoroXp: {
     xpPerFocusMinute: 0,
   },
+  // 新曲チャレンジEXP（対象曲リザルトの難易度ごとの初投稿と、
+  // 全難易度投稿ボーナス）。既定0で無効。本番の値は
+  // config/logic.json 側でだけ設定する（pomodoroXp と同じ方針）。
+  newSongXp: {
+    xpPerDifficulty: 0,
+    allDifficultiesBonusXp: 0,
+  },
 };
 
 function isFiniteNumber(v) {
@@ -191,12 +198,24 @@ export function createLogic(configPath) {
     return Math.floor((focusSeconds / 60) * rate);
   }
 
+  // 新曲チャレンジEXPの金額。未設定・0・負数は無効として扱う。
+  function newSongXpRates() {
+    const per = config.newSongXp?.xpPerDifficulty;
+    const bonus = config.newSongXp?.allDifficultiesBonusXp;
+    return {
+      xpPerDifficulty: isFiniteNumber(per) && per > 0 ? per : 0,
+      allDifficultiesBonusXp:
+        isFiniteNumber(bonus) && bonus > 0 ? bonus : 0,
+    };
+  }
+
   return {
     calcLevelInfo,
     calculateTextXp,
     calculateVoiceXpRate,
     pomodoroXpPerFocusMinute,
     calculatePomodoroXp,
+    newSongXpRates,
     reloadConfig,
   };
 }

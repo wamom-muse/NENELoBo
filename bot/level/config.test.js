@@ -299,3 +299,150 @@ test('grantPomodoroXp: レート設定時はボイスXPへ、対象外ギルド�
     fs.rmSync(dataDir2, { recursive: true, force: true });
   }
 });
+
+test('grantNewSongXp: 難易度ごと1回＋全難易度ボーナス、二重付与なし、金額0で無効', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'level-test-'));
+  fs.mkdirSync(path.join(dataDir, 'config'), { recursive: true });
+  // ダミーの金額で付与経路だけを検証する（本番係数ではない）
+  fs.writeFileSync(
+    path.join(dataDir, 'config', 'logic.json'),
+    JSON.stringify({
+      newSongXp: { xpPerDifficulty: 10, allDifficultiesBonusXp: 50 },
+    }),
+  );
+  const client = mockClient();
+  const member = {
+    id: '999',
+    displayName: 'tester',
+    user: { tag: 'tester#0001', username: 'tester', bot: false },
+    roles: { cache: new Map() },
+  };
+  client.guilds.cache.set('222', {
+    id: '222',
+    members: {
+      cache: new Map([['999', member]]),
+      fetch: async () => member,
+    },
+  });
+  const result = await initLevel(
+    client,
+    {
+      LEVEL_GUILD_ID: '222',
+      DISCORD_TOKEN: 'dummy',
+      CLIENT_ID: '111',
+      LEVEL_DATA_DIR: dataDir,
+    },
+    { registerCommands: async () => {} },
+  );
+  const difficulties = ['EASY', 'NORMAL', 'MASTER'];
+  try {
+    assert.equal(result.service.isNewSongXpEnabled('222'), true);
+    assert.equal(result.service.isNewSongXpEnabled('other-guild'), false);
+
+    // 2難易度分だけ付与される
+    const first = await result.service.grantNewSongXp({
+      guildId: '222',
+      rankingId: 'r1',
+      difficulties,
+      entries: [{ userId: '999', postedDifficulties: ['EASY', 'MASTER'] }],
+    });
+    assert.deepEqual(first.grants, [
+      { userId: '999', displayName: 'tester', xp: 20 },
+    ]);
+
+    // 再集計（同じ投稿）では増えない。残り1難易度＋ボーナスだけ付く
+    const second = await result.service.grantNewSongXp({
+      guildId: '222',
+      rankingId: 'r1',
+      difficulties,
+      entries: [{
+        userId: '999',
+        postedDifficulties: ['EASY', 'NORMAL', 'MASTER'],
+      }],
+    });
+    assert.deepEqual(second.grants, [
+      { userId: '999', displayName: 'tester', xp: 60 },
+    ]);
+
+    // 全難易度そろった後の再集計でも二重付与しない
+    const third = await result.service.grantNewSongXp({
+      guildId: '222',
+      rankingId: 'r1',
+      difficulties,
+      entries: [{
+        userId: '999',
+        postedDifficulties: ['EASY', 'NORMAL', 'MASTER'],
+      }],
+    });
+    assert.deepEqual(third.grants, []);
+
+    // テキストXPへ入り、付与記録から部門集計できる
+    const user = result.service.db.getUser('999');
+    assert.equal(user.t_xp, 80);
+    assert.equal(user.v_xp, 0);
+    const grants = result.service.db.getNewSongXpGrants(0, Date.now());
+    assert.equal(grants.length, 4);
+    assert.equal(grants.reduce((sum, g) => sum + g.xp, 0), 80);
+
+    // 終了時お知らせ用の集計（別ギルド・別ランキングでは空）
+    assert.deepEqual(
+      result.service.newSongXpSummary({ guildId: '222', rankingId: 'r1' }),
+      [{ userId: '999', xp: 80, difficultyCount: 3, bonus: true }]);
+    assert.deepEqual(
+      result.service.newSongXpSummary({ guildId: 'other', rankingId: 'r1' }),
+      []);
+    assert.deepEqual(
+      result.service.newSongXpSummary({ guildId: '222', rankingId: 'none' }),
+      []);
+
+    // 別ランキングでは改めて付与される
+    const other = await result.service.grantNewSongXp({
+      guildId: '222',
+      rankingId: 'r2',
+      difficulties,
+      entries: [{ userId: '999', postedDifficulties: ['EASY'] }],
+    });
+    assert.deepEqual(other.grants, [
+      { userId: '999', displayName: 'tester', xp: 10 },
+    ]);
+  } finally {
+    result.service?.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+
+  // 金額未設定（既定0）では無効で、付与記録も残らない
+  const dataDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'level-test-'));
+  const client2 = mockClient();
+  client2.guilds.cache.set('222', {
+    id: '222',
+    members: {
+      cache: new Map([['999', member]]),
+      fetch: async () => member,
+    },
+  });
+  const result2 = await initLevel(
+    client2,
+    {
+      LEVEL_GUILD_ID: '222',
+      DISCORD_TOKEN: 'dummy',
+      CLIENT_ID: '111',
+      LEVEL_DATA_DIR: dataDir2,
+    },
+    { registerCommands: async () => {} },
+  );
+  try {
+    assert.equal(result2.service.isNewSongXpEnabled('222'), false);
+    const rejected = await result2.service.grantNewSongXp({
+      guildId: '222',
+      rankingId: 'r1',
+      difficulties,
+      entries: [{ userId: '999', postedDifficulties: difficulties }],
+    });
+    assert.deepEqual(rejected, { enabled: false, grants: [] });
+    assert.equal(
+      result2.service.db.getNewSongXpGrants(0, Date.now()).length, 0);
+  } finally {
+    result2.service?.stop();
+    fs.rmSync(dataDir2, { recursive: true, force: true });
+  }
+});

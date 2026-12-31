@@ -91,10 +91,18 @@ Promise.all([levelReady, tempChannelsReady])
 
 // お知らせ連動・新曲チャレンジ機能。連動アクションはサーバーごとに
 // /announce settings で設定し、状態はデータボリュームへ保存する。
-// 初期化失敗でも本体は落とさない（initAnnouncementRanking 内で握る）。
-initAnnouncementRanking(client).catch((e) => {
-  console.error('[announcement-ranking] 初期化で予期しないエラー:', e);
-});
+// 新曲チャレンジEXPはレベル機能の service 経由で付与する
+// （無効時はEXPなし）。初期化失敗でも本体は落とさない
+// （initAnnouncementRanking 内で握る）。
+levelReady
+  .then((level) =>
+    initAnnouncementRanking(client, process.env, {
+      levelService: level?.service ?? null,
+    }),
+  )
+  .catch((e) => {
+    console.error('[announcement-ranking] 初期化で予期しないエラー:', e);
+  });
 
 // 自動モデレーション（automod、検知専用）機能。AUTOMOD_LOG_CHANNEL_ID
 // 未設定なら無効化されて従来通り起動する。処罰はせずログへ流すだけ。
