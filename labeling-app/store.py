@@ -1,6 +1,8 @@
 """監査ログ・対象外リスト・クレーム・画像一覧などのデータアクセス。"""
 import hashlib
 import json
+import os
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -11,12 +13,29 @@ import label_format
 from auth import actor
 from state import (
     AUDIT_LOG_PATH, DATA_DIR, DIFFICULTIES_JSON, IMAGE_EXTS, IMAGES_DIR,
-    JST, MEDIUM_DIR, MUSICS_JSON, NOT_RESULT_PATH, _claims, _list_cache,
-    _skipped, _source_cache, _state_lock,
+    JST, LIST_CACHE_TTL, MEDIUM_DIR, MUSICS_JSON, NOT_RESULT_PATH, _claims,
+    _evaluate_cache, _hash_cache_file, _list_cache, _list_lock,
+    _list_refreshing, _ranking_cache, _skipped, _source_cache, _state_lock,
+    _titles_cache,
 )
 
+# 監査アクション -> 一覧キャッシュへ即時反映するパッチ。
+# 保存直後の再取得で古い状態が見えないよう、該当項目だけ書き換える。
+_AUDIT_PATCHES = {
+    "label_save": lambda new: {
+        "labeled": True,
+        "source": (new or {}).get("source", "manual"),
+    },
+    "label_delete": lambda new: {"labeled": False},
+    "boxes_save": lambda new: {"has_boxes": True},
+    "discard": lambda new: None,  # None は項目削除
+}
+
 def append_audit(action, image, old=None, new=None, discord_edit=None):
-    _invalidate_list_cache()
+    if action in _AUDIT_PATCHES:
+        _patch_list_cache(image, _AUDIT_PATCHES[action](new))
+    else:
+        _mark_list_dirty()
     """監査ログへ追記のみで記録する（失敗しても本処理は止めない）。"""
     a = actor()
     record = {
@@ -83,42 +102,91 @@ def release_claim(name, user_id=None):
             del _claims[name]
 
 
+def _entry_mtime(entry):
+    try:
+        return entry.stat().st_mtime
+    except OSError:
+        return None
+
+
 def list_images():
+    # データはHDD上にある。画像ごとに exists/stat を繰り返すと
+    # 2000件で約1.8万回のstatになり、コールドHDDでは100秒を超える。
+    # scandir 1回でファイル名集合を作り、存在確認は集合引きにする。
+    # stat は予測mtime（キュー順）とラベルmtime（source判定）に絞る。
+    try:
+        entries = {e.name: e for e in os.scandir(IMAGES_DIR)}
+    except OSError:
+        return []
+    try:
+        medium_names = {e.name for e in os.scandir(MEDIUM_DIR)}
+    except OSError:
+        medium_names = set()
     items = []
-    for p in sorted(IMAGES_DIR.iterdir()):
-        if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
-            sidecar = p.with_suffix(p.suffix + ".json")
-            item = {
-                "name": p.name,
-                "labeled": sidecar.exists(),
-                "has_boxes": boxes_path(p.name).exists(),
-                "has_prediction": prediction_path(p.name).exists(),
-                "size": p.stat().st_size,
-                "cached": (MEDIUM_DIR / (p.name + ".jpg")).is_file(),
-            }
-            try:
-                item["ocr_at"] = prediction_path(p.name).stat().st_mtime
-            except OSError:
-                item["ocr_at"] = None
-            if item["labeled"]:
-                # 保存のたびに全ラベル JSON を読み直さないよう mtime でキャッシュ
+    for name in sorted(entries):
+        if Path(name).suffix.lower() not in IMAGE_EXTS:
+            continue
+        try:
+            if not entries[name].is_file():
+                continue
+        except OSError:
+            continue
+        labeled = (name + ".json") in entries
+        has_prediction = (name + ".ocr.json") in entries
+        has_draft = (name + ".boxes-draft.json") in entries
+        item = {
+            "name": name,
+            "labeled": labeled,
+            "has_boxes": (name + ".boxes.json") in entries,
+            "has_prediction": has_prediction,
+            "has_draft": has_draft,
+            "cached": (name + ".jpg") in medium_names,
+            "ocr_at": (_entry_mtime(entries[name + ".ocr.json"])
+                       if has_prediction else None),
+            "label_mtime": (_entry_mtime(entries[name + ".json"])
+                            if labeled else None),
+            "draft_mtime": (_entry_mtime(entries[name + ".boxes-draft.json"])
+                            if has_draft else None),
+        }
+        if labeled:
+            # 保存のたびに全ラベル JSON を読み直さないよう mtime でキャッシュ
+            mtime = item["label_mtime"]
+            cached = _source_cache.get(name)
+            if cached and cached[0] == mtime:
+                item["source"] = cached[1]
+            else:
                 try:
-                    mtime = sidecar.stat().st_mtime
-                except OSError:
-                    mtime = None
-                cached = _source_cache.get(p.name)
-                if cached and cached[0] == mtime:
-                    item["source"] = cached[1]
-                else:
-                    try:
-                        with open(sidecar, encoding="utf-8") as f:
-                            item["source"] = json.load(f).get(
-                                "source", "manual")
-                    except Exception:
-                        item["source"] = "manual"
-                    _source_cache[p.name] = (mtime, item["source"])
-            items.append(item)
+                    with open(IMAGES_DIR / (name + ".json"),
+                              encoding="utf-8") as f:
+                        item["source"] = json.load(f).get("source", "manual")
+                except Exception:
+                    item["source"] = "manual"
+                _source_cache[name] = (mtime, item["source"])
+        items.append(item)
     return items
+
+
+def load_name_hashes():
+    """.hash-cache.json の name->hash。mtime+size が変わるまで再読込しない。"""
+    path = IMAGES_DIR / ".hash-cache.json"
+    try:
+        st = path.stat()
+        key = (st.st_mtime, st.st_size)
+    except OSError:
+        key = None
+    if _hash_cache_file["key"] == key:
+        return _hash_cache_file["name_hash"]
+    name_hash = {}
+    if key is not None:
+        try:
+            with open(path, encoding="utf-8") as f:
+                hash_cache = json.load(f)
+            name_hash = {n: e.get("hash") for n, e in hash_cache.items()
+                         if isinstance(e, dict)}
+        except Exception:
+            name_hash = {}
+    _hash_cache_file.update(key=key, name_hash=name_hash)
+    return name_hash
 
 
 def sidecar_path(name: str) -> Path:
@@ -186,16 +254,84 @@ def safe_image_path(name: str) -> Path | None:
     return p
 
 
-def _cached_list_images():
-    # データはHDD上にあり全件走査が重いため、短時間だけ結果を再利用する。
-    # 書き込み系エンドポイントで無効化する。
-    now = time.time()
-    if _list_cache["items"] is not None and now - _list_cache["at"] < 30:
+def _apply_patches(items, patches):
+    if not patches:
+        return items
+    by_name = {i["name"]: i for i in items}
+    for name, fields in patches.items():
+        if fields is None:
+            by_name.pop(name, None)
+        elif name in by_name:
+            by_name[name] = {**by_name[name], **fields}
+    return [by_name[i["name"]] for i in items if i["name"] in by_name]
+
+
+def _refresh_list_cache(only_if_empty=False):
+    """一覧を走査してキャッシュへ入れる。走査中の書き込みパッチは再適用。"""
+    with _list_lock:
+        if only_if_empty and _list_cache["items"] is not None:
+            return _list_cache["items"]
+        items = list_images()
+        with _state_lock:
+            patches = dict(_list_cache["patches"])
+            _list_cache["patches"] = {}
+            _list_cache["dirty"] = False
+            _list_cache.update(at=time.time(),
+                               items=_apply_patches(items, patches))
         return _list_cache["items"]
-    items = list_images()
-    _list_cache.update(at=now, items=items)
-    return items
+
+
+def _refresh_list_cache_bg():
+    if not _list_refreshing.acquire(blocking=False):
+        return
+    def run():
+        try:
+            _refresh_list_cache()
+        except Exception:
+            pass
+        finally:
+            _list_refreshing.release()
+    threading.Thread(target=run, daemon=True,
+                     name="labeling-list-refresh").start()
+
+
+def _cached_list_images():
+    # stale-while-revalidate: キャッシュがあれば古くても即返し、
+    # 裏で更新する。リクエストがHDD全走査を待つのは初回だけ。
+    items = _list_cache["items"]
+    if items is not None:
+        if _list_cache["dirty"] or \
+                time.time() - _list_cache["at"] >= LIST_CACHE_TTL:
+            _refresh_list_cache_bg()
+        return items
+    return _refresh_list_cache(only_if_empty=True)
+
+
+def _mark_list_dirty():
+    with _state_lock:
+        _list_cache["dirty"] = True
+    if _list_cache["items"] is not None:
+        _refresh_list_cache_bg()
+
+
+def _patch_list_cache(name, fields):
+    """書き込みを一覧キャッシュへ即時反映し、裏更新も仕掛ける。"""
+    with _state_lock:
+        _list_cache["patches"][name] = fields
+        if _list_cache["items"] is not None:
+            _list_cache["items"] = _apply_patches(
+                _list_cache["items"], {name: fields})
+        _list_cache["dirty"] = True
+    if _list_cache["items"] is not None:
+        _refresh_list_cache_bg()
 
 
 def _invalidate_list_cache():
-    _list_cache.update(at=0.0, items=None)
+    # 完全破棄（テスト・明示リセット用）。通常の書き込みは
+    # _patch_list_cache / _mark_list_dirty を使う。
+    with _state_lock:
+        _list_cache.update(at=0.0, items=None, dirty=False, patches={})
+    _hash_cache_file.update(key=None, name_hash={})
+    _ranking_cache.update(key=None, result=None)
+    _titles_cache.update(key=None, result=None)
+    _evaluate_cache.update(key=None, result=None, checked_at=0.0)
