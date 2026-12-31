@@ -6,6 +6,78 @@
  * 定期ランキングタスクの「差分抽出」と Discord 投稿用 Embed の構築を担う。
  * ==============================================================================
  */
+/**
+ * ランキングcronは Asia/Tokyo（JST）基準で照合する。
+ * 旧レベルBotはJSTのホストで動いていたが、NENELoBoのコンテナは
+ * TZ未指定でUTCのため、ローカル時刻で照合すると投稿が9時間ずれる。
+ * 日本に夏時間は無いので UTC+9 の固定オフセットで正確に表せる。
+ * コンテナ全体のTZは他機能への影響が読めないため変更しない。
+ */
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** Date を JST の年月日時分曜日へ分解する（month 1-12、dayOfWeek 0=日）。 */
+export function jstParts(date) {
+  const shifted = new Date(date.getTime() + JST_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    date: shifted.getUTCDate(),
+    dayOfWeek: shifted.getUTCDay(),
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes(),
+  };
+}
+
+function cronFieldMatches(value, actual) {
+  return value === '*' || value === actual;
+}
+
+/** parseCron 済み設定が、指定時刻のJSTで一致するか。 */
+export function cronMatchesJst(parsedCron, date) {
+  if (!parsedCron) return false;
+  const p = jstParts(date);
+  return cronFieldMatches(parsedCron.minute, p.minute)
+    && cronFieldMatches(parsedCron.hour, p.hour)
+    && cronFieldMatches(parsedCron.day, p.date)
+    && cronFieldMatches(parsedCron.month, p.month)
+    && cronFieldMatches(parsedCron.dayOfWeek, p.dayOfWeek);
+}
+
+/**
+ * 次にcronへ一致する時刻（from より後、分単位）を返す。
+ * 年1回でも見つかるよう400日先まで日単位で探す。一致しなければ null。
+ */
+export function nextCronRunJst(parsedCron, from) {
+  if (!parsedCron) return null;
+  const startMinuteMs = Math.floor(from.getTime() / 60000) * 60000 + 60000;
+  for (let dayOffset = 0; dayOffset <= 400; dayOffset += 1) {
+    const dayStartMs = startMinuteMs + dayOffset * 24 * 60 * 60 * 1000;
+    // その日のJST日付が day/month/dayOfWeek に合うか先に見る
+    const dayParts = jstParts(new Date(dayStartMs));
+    // 日をまたぐ候補は翌日側の周回で拾うため、ここでは開始日の
+    // 日付で判定し、時刻候補は同日JSTの範囲に限る
+    const jstMidnightMs = Date.UTC(
+      dayParts.year, dayParts.month - 1, dayParts.date) - JST_OFFSET_MS;
+    const probe = jstParts(new Date(jstMidnightMs));
+    if (!cronFieldMatches(parsedCron.day, probe.date)
+        || !cronFieldMatches(parsedCron.month, probe.month)
+        || !cronFieldMatches(parsedCron.dayOfWeek, probe.dayOfWeek)) {
+      continue;
+    }
+    for (let minuteOfDay = 0; minuteOfDay < 24 * 60; minuteOfDay += 1) {
+      const hour = Math.floor(minuteOfDay / 60);
+      const minute = minuteOfDay % 60;
+      if (!cronFieldMatches(parsedCron.hour, hour)
+          || !cronFieldMatches(parsedCron.minute, minute)) {
+        continue;
+      }
+      const candidateMs = jstMidnightMs + minuteOfDay * 60000;
+      if (candidateMs >= startMinuteMs) return new Date(candidateMs);
+    }
+  }
+  return null;
+}
+
 export function aggregateRanking(currentSnap, lastCache) {
   // 1. 前回値を高速に検索するためのMap化
   const lastMap = new Map();
