@@ -6,6 +6,7 @@ labeling データ（教師データ画像・ラベル）とは混ぜない。
 - sekai_tokens: ユーザーごとの SEKAI rec 連携トークン（暗号化して保存）
 - entry_states: リザルトエントリ単位の確定・送信状態
 - author_cache: 過去投稿の投稿者特定（Discord API）のキャッシュ
+- channel_guild_cache: チャンネル→ギルド解決（Discord API）のキャッシュ
 """
 import hashlib
 import json
@@ -102,8 +103,24 @@ class Store:
                     fetched_at TEXT NOT NULL,
                     PRIMARY KEY (channel_id, message_id)
                 );
+                CREATE TABLE IF NOT EXISTS channel_guild_cache (
+                    channel_id TEXT PRIMARY KEY,
+                    guild_id TEXT,
+                    found INTEGER NOT NULL,
+                    definitive INTEGER NOT NULL DEFAULT 0,
+                    fetched_at TEXT NOT NULL
+                );
                 """
             )
+            # definitive（削除済み等で再試行不要か）は後付け列。
+            # 既存DBには無いので、無ければ足す
+            columns = {
+                row["name"] for row in conn.execute(
+                    "PRAGMA table_info(author_cache)")}
+            if "definitive" not in columns:
+                conn.execute(
+                    "ALTER TABLE author_cache ADD COLUMN "
+                    "definitive INTEGER NOT NULL DEFAULT 0")
 
     # ---- 連携トークン ----
     def set_token(self, user_id, token):
@@ -213,17 +230,42 @@ class Store:
                 for row in rows}
 
     def set_author_cache(self, channel_id, message_id, author_id, posted_at,
-                         guild_id, found):
+                         guild_id, found, definitive=False):
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO author_cache(channel_id, message_id, author_id, "
-                "posted_at, guild_id, found, fetched_at) VALUES(?,?,?,?,?,?,?) "
+                "posted_at, guild_id, found, definitive, fetched_at) "
+                "VALUES(?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(channel_id, message_id) DO UPDATE SET "
                 "author_id=excluded.author_id, posted_at=excluded.posted_at, "
                 "guild_id=excluded.guild_id, found=excluded.found, "
+                "definitive=excluded.definitive, "
                 "fetched_at=excluded.fetched_at",
                 (str(channel_id), str(message_id), author_id, posted_at,
-                 guild_id, 1 if found else 0, _now_iso()),
+                 guild_id, 1 if found else 0,
+                 1 if definitive else 0, _now_iso()),
+            )
+
+    # ---- チャンネル→ギルドキャッシュ ----
+    def get_channel_guild_cache_map(self):
+        """channel_guild_cache 全件を {channel_id: row} で返す。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM channel_guild_cache").fetchall()
+        return {row["channel_id"]: dict(row) for row in rows}
+
+    def set_channel_guild_cache(self, channel_id, guild_id, found,
+                                definitive=False):
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO channel_guild_cache(channel_id, guild_id, "
+                "found, definitive, fetched_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(channel_id) DO UPDATE SET "
+                "guild_id=excluded.guild_id, found=excluded.found, "
+                "definitive=excluded.definitive, "
+                "fetched_at=excluded.fetched_at",
+                (str(channel_id), guild_id, 1 if found else 0,
+                 1 if definitive else 0, _now_iso()),
             )
 
 
