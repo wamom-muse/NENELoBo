@@ -175,6 +175,16 @@ export function createLevelDatabase(dbPath) {
       return res.changes > 0;
     },
 
+    // 1ランキング分の付与記録。終了時の獲得お知らせ用。
+    getNewSongXpGrantsForRanking(rankingId) {
+      return db.prepare(`
+        SELECT ranking_id, user_id, kind, difficulty, xp, granted_at
+        FROM new_song_xp_grants
+        WHERE ranking_id = ?
+        ORDER BY granted_at ASC
+      `).all(String(rankingId));
+    },
+
     // 期間内（sinceMs より後、untilMs 以前）の付与記録。部門集計用。
     getNewSongXpGrants(sinceMs, untilMs) {
       return db.prepare(`
