@@ -30,11 +30,22 @@ import {
 const DATA_DIR = process.env.BUMP_DATA_DIR || '/app/data';
 const NEXT_BUMP_FILE = path.join(DATA_DIR, 'Nextbump.json');
 
+function getJstYear(nowMs = Date.now()) {
+  return Number(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Tokyo',
+    year: 'numeric',
+  }).format(new Date(nowMs)));
+}
+
+// 2027年シーズンからは実プロセカ連動ガチャ、2026年以前は現行方式。
+export function shouldUseLinkedBumpGacha(nowMs = Date.now()) {
+  return getJstYear(nowMs) >= 2027;
+}
+
 // ガチャ回数は年ごとにファイルが分かれる。年は起動時ではなく
 // 書き込むたびに判定する（年越しで起動しっぱなしでも切り替わる）。
-function bumpGachaCountFile() {
-  const jstNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
-  return path.join(DATA_DIR, `bumpGachaCount${jstNow.getFullYear()}.json`);
+function bumpGachaCountFile(nowMs = Date.now()) {
+  return path.join(DATA_DIR, `bumpGachaCount${getJstYear(nowMs)}.json`);
 }
 
 // スレッドIDの形式: 'チャンネルID/スレッドID' ではなく、スレッド自体のIDを記述（DiscordからスレッドIDを直接取得）
@@ -335,8 +346,7 @@ async function handleBumpSuccess(message, bumpFromMain, bumpTime, guildId) {
   }
 
   // ④ ガチャ。2027年シーズンからは実プロセカ連動、2026年以前は現行方式。
-  const jstYear = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' })).getFullYear();
-  if (jstYear >= 2027) {
+  if (shouldUseLinkedBumpGacha()) {
     await runLinkedBumpGacha(mainChannel);
   } else {
     await runLegacyBumpGacha(mainChannel);
@@ -643,7 +653,7 @@ export async function runLinkedBumpGacha(mainChannel, {
   revealIntervalMs = 950,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
-  const filePath = bumpGachaCountFile();
+  const filePath = bumpGachaCountFile(nowMs);
   const isNewYearFile = !fs.existsSync(filePath);
   const state = normalizeSeasonState(readJsonFile(filePath));
   state.count += 1;
@@ -896,7 +906,7 @@ export function setupBumpNoticeHandler(client) {
 
 // 起動時に保存済みの次回Bump状態を復元する。再起動しても
 // 監視・通知がリセットされないよう、判断は decideBumpRestore に寄せる。
-export async function setupNextBumpOnStartup(client) {
+export async function setupNextBumpOnStartup(client, { isHolidayImpl = isHoliday } = {}) {
   const state = readJsonFile(NEXT_BUMP_FILE);
   const action = decideBumpRestore(state);
 
@@ -913,7 +923,7 @@ export async function setupNextBumpOnStartup(client) {
   if (action === 'notify-now') {
     // 停止中にBump可能時刻を過ぎていた。未通知なので1回だけ通知する。
     console.log(`🟢 Bump可能時刻を停止中に過ぎていたため通知します（${state.nextBumpTime}）`);
-    await sendNextBumpNotification(client, nextBumpTime, process.env.MAIN_BUMP_CHANNEL_ID, guildId);
+    await sendNextBumpNotification(client, nextBumpTime, process.env.MAIN_BUMP_CHANNEL_ID, guildId, { isHolidayImpl });
     await deleteSavedCountdownMessage(client, state);
     return;
   }
@@ -946,7 +956,7 @@ export async function setupNextBumpOnStartup(client) {
     }
 
     console.log(`🟢 Bumpカウントダウンを復元しました（次回 ${state.nextBumpTime}）`);
-    updateCountdown(countdownMessage, Boolean(state.bumpFromMain), nextBumpTime, guildId, client);
+    updateCountdown(countdownMessage, Boolean(state.bumpFromMain), nextBumpTime, guildId, client, { isHolidayImpl });
   } catch (err) {
     console.error('❗ Bumpカウントダウンの復元に失敗しました:', err);
   }
@@ -980,7 +990,7 @@ export function stopBumpCountdown() {
 }
 
 // カウントダウン更新処理を分離
-function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, client) {
+function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, client, { isHolidayImpl = isHoliday } = {}) {
   stopBumpCountdown();
   const generation = countdownGeneration;
   let lastDisplayed = '';
@@ -1015,7 +1025,7 @@ function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, clie
     if (remaining <= 0) {
       if (!state.notified) {
         const nbGuildId = state.guildId || guildId || process.env.BUMP_SURVEIL_GUILD;
-        await sendNextBumpNotification(client, bumpTime, process.env.MAIN_BUMP_CHANNEL_ID, nbGuildId);
+        await sendNextBumpNotification(client, bumpTime, process.env.MAIN_BUMP_CHANNEL_ID, nbGuildId, { isHolidayImpl });
       }
       try {
         if (typeof countdownMessage.delete === 'function') {
@@ -1045,7 +1055,7 @@ function updateCountdown(countdownMessage, bumpFromMain, bumpTime, guildId, clie
     const jstDateForLink = new Date(bumpTime.toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
     const bumpHourForLink = jstDateForLink.getHours();
     const bumpDayForLink = jstDateForLink.getDay();
-    const isHolidayModeForLink = bumpDayForLink === 0 || bumpDayForLink === 6 || await isHoliday(jstDateForLink);
+    const isHolidayModeForLink = bumpDayForLink === 0 || bumpDayForLink === 6 || await isHolidayImpl(jstDateForLink);
     const timeKeyForLink = getTimeSlotKey(bumpHourForLink);
     const targetIdForLink = (isHolidayModeForLink ? THREAD_MAP.holiday : THREAD_MAP.weekday)[timeKeyForLink];
 
@@ -1147,7 +1157,7 @@ let notifyingBumpTime = null;
 // 通知済み（notified）の状態や、より新しいBumpに置き換わった
 // 状態では何もしない。再起動やタイマーの二重起動で @here や
 // チャンネル名変更が繰り返されないための要。
-export async function sendNextBumpNotification(client, bumpTime, channel, guildId) {
+export async function sendNextBumpNotification(client, bumpTime, channel, guildId, { isHolidayImpl = isHoliday } = {}) {
   const bumpTimeIso = bumpTime.toISOString();
   const state = readJsonFile(NEXT_BUMP_FILE);
   if (state.nextBumpTime && state.nextBumpTime !== bumpTimeIso) {
@@ -1168,7 +1178,7 @@ export async function sendNextBumpNotification(client, bumpTime, channel, guildI
     const jstDate = new Date(bumpTime.toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
     const bumpHour = jstDate.getHours();
     const bumpDay = jstDate.getDay();
-    const isHolidayMode = bumpDay === 0 || bumpDay === 6 || await isHoliday(jstDate);
+    const isHolidayMode = bumpDay === 0 || bumpDay === 6 || await isHolidayImpl(jstDate);
     const timeKey = getTimeSlotKey(bumpHour);
     const targetId = (isHolidayMode ? THREAD_MAP.holiday : THREAD_MAP.weekday)[timeKey];
 
