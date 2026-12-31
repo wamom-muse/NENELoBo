@@ -162,6 +162,44 @@
   `bot/announcement-ranking/logic.js` の `EVENT_NAME` 定数が正で、
   ボード画像・開始通知・設定UI・イベント仕様カードへ渡る。
 
+## 自己ベスト台帳
+
+将来の復刻チャレンジ（新曲追加が途切れたら既存曲をランダムに
+ピックして開催し、過去ベストを初期順位へ入れる構想）のために、
+全楽曲の自己ベストを dashboard 側で常時保管する。復刻の開始
+ロジック自体はまだ無い。
+
+- 台帳は「ギルド × チャンネル × 曲 × ユーザー × 難易度」ごとの
+  自己ベスト判定数と由来情報（投稿日時・メッセージID等）を持つ。
+  点数は保存せず、参照側が新曲チャレンジと同じ式で計算する。
+  自己ベスト判定も同じ点数基準（低達成率FCが高達成率クリアに
+  勝つ）で、同点は先に達成した方を残す。
+- 正は labeling 側データ（統一エントリ、修正反映済み）で、
+  台帳はその集約キャッシュ。対象条件はランキングと揃える
+  （ソロ／メドレー内のソロ／対戦のみ、マルチ・bot-mini・
+  創作譜面は除外、判定合計＝総ノーツ数、同じ画像の再投稿は
+  チャンネル内で最も早い投稿だけ）。
+- 保存先は状態DBと同じディレクトリの `best-ledger.json`
+  （`BEST_LEDGER_PATH` で変更可）。書き込みは同一ディレクトリ内の
+  一時ファイル経由で atomic。壊れていても dashboard は落ちず、
+  再構築で復旧する。
+- 更新は差分ではなく全走査再構築。起動60秒後
+  （`BEST_LEDGER_AUTOBUILD_DELAY_SECONDS`）に台帳が無い・古い
+  場合に裏スレッドで走り、以後は鮮度（既定1時間、
+  `BEST_LEDGER_MAX_AGE_SECONDS`）を過ぎたら10分ごとの確認で
+  再構築する。初回流し込み（既存の labeling データ約4900件）も
+  この起動時再構築で自動的に行われるため、手作業は要らない。
+  修正・削除は再構築で必ず反映され古い行は残らない代わりに、
+  反映は最大で鮮度分だけ遅れる。マスターデータが読めない間は
+  既存台帳を空で上書きせず再構築を中止する。
+  `BEST_LEDGER_AUTOBUILD=0` で自動再構築を止められる。
+- 参照は内部API `POST /internal/best-ledger`
+  （`guild_id` / `channel_id` / `song_title` または `song_id` /
+  任意 `limit`）。台帳が無い・古い場合は裏で再構築を始め、
+  手元の内容を `stale` / `building` フラグ付きで返す。
+  手動再構築は `POST /internal/best-ledger/rebuild`
+  （既定は非同期で202、`wait: true` で完了まで待つ）。
+
 ## 反映サービス
 
 この機能の変更は `bot`、`announce-fetcher`、`dashboard`、
@@ -193,6 +231,13 @@ bash ./update.sh bot labeling-app
 
 ```bash
 bash ./update.sh bot python-result-calc
+```
+
+自己ベスト台帳は `dashboard` のみの変更。反映後、起動60秒ほどで
+初回再構築（既存データの流し込み）が裏で走る。
+
+```bash
+bash ./update.sh dashboard
 ```
 
 集計は dashboard の内部APIを使うため、dashboard が
