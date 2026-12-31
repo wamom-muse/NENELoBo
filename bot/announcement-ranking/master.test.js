@@ -40,3 +40,40 @@ test('APPENDが無い曲は難易度が欠けたまま解決する', () => {
   assert.equal(song.difficulties.APPEND, undefined);
   assert.equal(song.difficulties.MASTER.totalNotes, 900);
 });
+
+import { latestPublishedAt, revivalSongPool } from './master.js';
+
+test('復刻母集団は公開済み・プレイ可能曲だけ（限定期間外と削除曲を除外）', () => {
+  const now = 100000;
+  const index = buildSongIndex(
+    [
+      { id: 1, title: '既存曲', publishedAt: 1000 },
+      { id: 2, title: '未公開曲', publishedAt: now + 1000 },
+      { id: 3, title: '限定曲', publishedAt: 1000 },
+      { id: 4, title: '限定開催中', publishedAt: 1000 },
+      { id: 5, title: '削除曲', publishedAt: 1000 },
+      { id: 6, title: 'レベル不明曲', publishedAt: 1000 },
+    ],
+    [
+      { musicId: 1, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100 },
+      { musicId: 2, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100 },
+      { musicId: 3, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100 },
+      { musicId: 4, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100 },
+      { musicId: 5, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 100 },
+      { musicId: 6, musicDifficulty: 'master', playLevel: null, totalNoteCount: 100 },
+    ],
+    {
+      limitedTimeMusics: [
+        { musicId: 3, startAt: 0, endAt: 50000 },
+        { musicId: 4, startAt: 0, endAt: 200000 },
+      ],
+      musicSkip: [5],
+    },
+  );
+  assert.deepEqual(
+    revivalSongPool(index, now).map((s) => s.title),
+    ['既存曲', '限定開催中'],
+  );
+  assert.equal(latestPublishedAt(index, now), 1000);
+  assert.equal(latestPublishedAt(buildSongIndex([], []), now), null);
+});
