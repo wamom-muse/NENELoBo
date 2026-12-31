@@ -97,6 +97,11 @@ export function buildSettingsPanel(settings, selectedTarget = null, note = null)
         value: `リザルトチャンネル ${channelText(settings.ranking.resultChannelId)}\n`
           + `ボードチャンネル ${channelText(settings.ranking.boardChannelId)}`,
       },
+      {
+        name: `${ACTION_LABELS.revival}: ${onOff(settings.revival?.enabled)}`,
+        value: '最後の新曲追加から7日後に既存曲を完全ランダムで1曲選び、'
+          + '過去の自己ベストを初期順位に入れて開催する',
+      },
     );
 
   const toggleSelect = new StringSelectMenuBuilder()

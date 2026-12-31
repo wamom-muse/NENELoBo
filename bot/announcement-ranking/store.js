@@ -22,6 +22,8 @@ export function defaultGuildSettings() {
     },
     mysekai: { enabled: false, channelId: null },
     ranking: { enabled: false, resultChannelId: null, boardChannelId: null },
+    // 復刻チャレンジ。新曲チャレンジのチャンネル設定を共有する
+    revival: { enabled: false },
     updatedBy: null,
     updatedAt: null,
   };
@@ -126,7 +128,7 @@ export function emptyState() {
 function normalizeGuildSettings(raw) {
   const base = defaultGuildSettings();
   if (!raw || typeof raw !== 'object') return base;
-  for (const key of ['announcement', 'dm', 'broadcast', 'spoiler', 'mysekai', 'ranking']) {
+  for (const key of ['announcement', 'dm', 'broadcast', 'spoiler', 'mysekai', 'ranking', 'revival']) {
     if (raw[key] && typeof raw[key] === 'object') {
       base[key] = { ...base[key], ...raw[key] };
       base[key].enabled = base[key].enabled === true;
@@ -142,6 +144,11 @@ function normalizeGuildSettings(raw) {
   base.ranking.boardChannelId = cleanId(base.ranking.boardChannelId)
     ?? legacyRankingChannelId;
   delete base.ranking.channelId;
+  // 復刻設定が無い旧stateは、新曲チャレンジONのギルドでONへ移行する。
+  // 開始判定は最後の新曲追加から引くため、移行直後に勝手には始まらない
+  if (!raw.revival || typeof raw.revival !== 'object') {
+    base.revival.enabled = base.ranking.enabled === true;
+  }
   base.updatedBy = raw.updatedBy ?? null;
   base.updatedAt = raw.updatedAt ?? null;
   return base;
@@ -168,6 +175,17 @@ export function canEnableAction(settings, action) {
       return settings.mysekai.channelId
         ? { ok: true }
         : { ok: false, reason: 'マイセカイ投稿先チャンネルが未設定だよ' };
+    case 'revival': {
+      if (!settings.ranking.enabled) {
+        return { ok: false, reason: '先に新曲チャレンジをONにしてね' };
+      }
+      const missing = [];
+      if (!settings.ranking.resultChannelId) missing.push('リザルトチャンネル');
+      if (!settings.ranking.boardChannelId) missing.push('ボードチャンネル');
+      return missing.length
+        ? { ok: false, reason: `${missing.join('と')}が未設定だよ` }
+        : { ok: true };
+    }
     case 'ranking': {
       const missing = [];
       if (!settings.ranking.resultChannelId) missing.push('リザルトチャンネル');

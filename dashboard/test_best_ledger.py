@@ -177,6 +177,13 @@ class BuildRowsTest(unittest.TestCase):
         found = best_ledger.query_rows(
             ledger, GUILD, "777777777777777777", "テスト曲")
         self.assertEqual(len(found), 1)
+        # チャンネル無しはギルド単位（旧チャンネル分含む）。
+        # guild_id 欠落行は他ギルド混入防止のため返さない
+        found = best_ledger.query_rows(ledger, GUILD, None, "テスト曲")
+        self.assertEqual(len(found), 2)
+        self.assertEqual(
+            {r["channel_id"] for r in found},
+            {CHANNEL, "777777777777777777"})
 
 
 class LedgerFileTest(unittest.TestCase):
@@ -745,7 +752,11 @@ class InternalApiTest(unittest.TestCase):
                     "fetch_message_author": lambda *a: None,
                     "bot_tokens": ["dummy"],
                 })
-                time.sleep(1)
+                # 再構築中は育成が10秒待つため、ログが出るまで待つ
+                for _ in range(40):
+                    if any("対象なし" in line for line in captured.output):
+                        break
+                    time.sleep(0.5)
             messages = "\n".join(captured.output)
             self.assertIn(
                 "台帳帰属キャッシュ育成: 対象なし"
@@ -777,6 +788,10 @@ class InternalApiTest(unittest.TestCase):
         row = resp.get_json()["rows"][0]
         self.assertEqual(row["display_name"], "わも")
         self.assertTrue(row["present"])
+        # channel_id 無しでもギルド単位で引ける（復刻の初期順位用）
+        resp = self.internal("/internal/best-ledger", {
+            "guild_id": GUILD, "song_title": "テスト曲"})
+        self.assertEqual(len(resp.get_json()["rows"]), 1)
         # 空ペイロードは弾かれて present が落ちない
         resp = self.internal("/internal/user-directory/sync", {
             "guild_id": GUILD, "members": []})

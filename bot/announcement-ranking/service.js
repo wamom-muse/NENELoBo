@@ -23,6 +23,7 @@ import { resetSpoilerRoleAndChannel, setMysekaiChannel } from '../events.js';
 import { registerGuildCommandProvider } from '../guild-commands.js';
 import { buildAnnouncementCommands } from './commands.js';
 import {
+  fetchBestLedger,
   fetchRankingEntries,
   syncRankingGuilds,
   syncUserDirectory,
@@ -34,6 +35,7 @@ import {
 import {
   ACTION_LABELS,
   EVENT_NAME,
+  REVIVAL_EVENT_NAME,
   aggregateRanking,
   applyEventCandidates,
   buildEventSongDecoration,
@@ -53,9 +55,16 @@ import {
   parseMysekaiTitle,
   parseSongAnnouncementTitle,
   plainAnnouncementTitle,
+  rankingKind,
   rankingPeriod,
+  revivalDueMs,
 } from './logic.js';
-import { loadSongIndex, resolveSong } from './master.js';
+import {
+  latestPublishedAt,
+  loadSongIndex,
+  resolveSong,
+  revivalSongPool,
+} from './master.js';
 import {
   fetchCardAttachment,
   ocrApiKeyHeaders,
@@ -95,6 +104,8 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
   const loadSongIndexFn = deps.loadSongIndexFn
     || (() => loadSongIndex(config.assetsDir));
   const fetchRankingEntriesFn = deps.fetchRankingEntriesFn || fetchRankingEntries;
+  const fetchBestLedgerFn = deps.fetchBestLedgerFn || fetchBestLedger;
+  const randomFn = deps.randomFn || Math.random;
   const syncRankingGuildsFn = deps.syncRankingGuildsFn || syncRankingGuilds;
   const syncUserDirectoryFn = deps.syncUserDirectoryFn || syncUserDirectory;
   const registerGuildCommandsFn = deps.registerGuildCommandsFn
@@ -847,6 +858,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         guildId,
         resultChannelId: settings.ranking.resultChannelId,
         boardChannelId: settings.ranking.boardChannelId,
+        kind: 'new',
         announcementId: pending.announcementId,
         songId: song.id,
         songTitle: song.title,
@@ -890,6 +902,96 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
     store.save();
   }
 
+  /**
+   * 復刻チャレンジの開始判定。
+   * 最後の新曲追加はマスターデータの publishedAt 最大値（公開済み
+   * のみ）を正とし、既存の新曲ランキング開始時刻でも補う。
+   * 予定時刻（slotMs）をランキングIDへ含めて永続化するため、
+   * 再起動・長期停止後でも同じ枠を二重開始しない。長期停止で
+   * 予定を大きく過ぎていた場合は、終わった期間を作らず
+   * 検知時刻から開始する（追いつきで複数回分は作らない）。
+   * ピック結果はランキング記録として保存され、引き直さない。
+   */
+  async function maybeStartRevival() {
+    const state = ensureLoaded();
+    const now = nowFn();
+    const guilds = targetGuildIds()
+      .map((guildId) => ({ guildId, settings: store.guildSettings(guildId) }))
+      .filter(({ settings }) => settings.ranking.enabled
+        && settings.revival?.enabled
+        && settings.ranking.resultChannelId
+        && settings.ranking.boardChannelId);
+    if (!guilds.length) return;
+    let index;
+    try {
+      index = await loadSongIndexFn();
+    } catch (err) {
+      logger.error(
+        '[announcement-ranking] 復刻判定のマスター読み込みに失敗: '
+        + `${err?.name || 'Error'}: ${err?.message || err}`);
+      return;
+    }
+    const masterLatestMs = latestPublishedAt(index, now);
+    for (const { guildId, settings } of guilds) {
+      const rankings = Object.values(state.rankings)
+        .filter((r) => r.guildId === guildId);
+      const lastNewRankingMs = rankings
+        .filter((r) => rankingKind(r) === 'new')
+        .reduce((max, r) => Math.max(max, r.startMs ?? 0), 0) || null;
+      const lastNewSongMs = Math.max(
+        masterLatestMs ?? 0, lastNewRankingMs ?? 0) || null;
+      const lastRevivalStartMs = rankings
+        .filter((r) => rankingKind(r) === 'revival')
+        .reduce((max, r) => Math.max(max, r.startMs ?? 0), 0) || null;
+      const dueMs = revivalDueMs({ lastNewSongMs, lastRevivalStartMs });
+      if (dueMs == null || now < dueMs) continue;
+      // 同じ予定枠の復刻が既にあれば二重開始しない
+      if (rankings.some(
+        (r) => rankingKind(r) === 'revival' && r.slotMs === dueMs)) {
+        continue;
+      }
+      const pool = revivalSongPool(index, now);
+      if (!pool.length) {
+        logger.warn(
+          '[announcement-ranking] 復刻ピック母集団が空のため開始を保留します');
+        continue;
+      }
+      const song = pool[Math.min(
+        pool.length - 1, Math.floor(randomFn() * pool.length))];
+      const startMs = now - dueMs > 24 * 60 * 60 * 1000 ? now : dueMs;
+      const period = rankingPeriod(startMs);
+      if (!period) continue;
+      const rankingId = `${guildId}:revival:${dueMs}:${song.id}`;
+      if (state.rankings[rankingId]) continue;
+      state.rankings[rankingId] = {
+        id: rankingId,
+        kind: 'revival',
+        slotMs: dueMs,
+        guildId,
+        resultChannelId: settings.ranking.resultChannelId,
+        boardChannelId: settings.ranking.boardChannelId,
+        announcementId: null,
+        songId: song.id,
+        songTitle: song.title,
+        jacket: song.jacket ?? null,
+        difficulties: song.difficulties,
+        startMs: period.startMs,
+        endMs: period.endMs,
+        messageId: null,
+        phase: 'active',
+        startNoticePostedAt: null,
+        reminderPostedAt: null,
+        finalPostedAt: null,
+        exclusions: { keys: [], messageIds: [] },
+        createdAt: new Date(now).toISOString(),
+      };
+      store.save();
+      logger.info?.(
+        `[announcement-ranking] 復刻チャレンジ開始: 「${song.title}」`
+        + `（母集団${pool.length}曲）`);
+    }
+  }
+
   /** 集計してキャッシュする。dashboard 障害時は null（前回表示を維持）。 */
   async function aggregateForRanking(ranking) {
     const entries = await fetchRankingEntriesFn({
@@ -900,7 +1002,27 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       endMs: ranking.endMs,
     }, { env: config.env });
     if (!entries) return null;
-    const rows = aggregateRanking(entries, ranking, ranking.exclusions);
+    let ledgerRows = null;
+    if (rankingKind(ranking) === 'revival') {
+      try {
+        ledgerRows = await fetchBestLedgerFn({
+          guildId: ranking.guildId,
+          songTitle: ranking.songTitle,
+        }, { env: config.env });
+      } catch (err) {
+        logger.error(
+          '[announcement-ranking] 台帳取得に失敗: '
+          + `${err?.name || 'Error'}: ${err?.message || err}`);
+      }
+      if (!ledgerRows) {
+        // 台帳が引けなくても期間内集計だけでボードは出す
+        logger.error(
+          `[announcement-ranking] 台帳を取得できないため過去ベストなしで集計します（${ranking.id}）`);
+        ledgerRows = [];
+      }
+    }
+    const rows = aggregateRanking(
+      entries, ranking, ranking.exclusions, ledgerRows);
     rankingRowsCache.set(ranking.id, rows);
     rankingLastFetchedAt.set(ranking.id, nowFn());
     return rows;
@@ -1306,8 +1428,9 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         const existing = (cardState.event?.songs ?? [])
           .find((song) => song?.title === ranking.songTitle);
         return existing
-          && Math.abs(Number(existing.max_points ?? 0)
-            - maxPoints(ranking)) > 0.01;
+          && (Math.abs(Number(existing.max_points ?? 0)
+            - maxPoints(ranking)) > 0.01
+            || (existing.kind ?? 'new') !== rankingKind(ranking));
       });
       if (recorded?.playersHash === playersHash && !staleScoring) continue;
       const existingTitles = (cardState.event?.songs ?? [])
@@ -1348,7 +1471,13 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         }));
       }
       if (aggregateMissing) continue;
-      const event = songs.length ? { name: EVENT_NAME, songs } : null;
+      const event = songs.length
+        ? {
+          name: songs.every((song) => song.kind === 'revival')
+            ? REVIVAL_EVENT_NAME : EVENT_NAME,
+          songs,
+        }
+        : null;
       const payload = {
         type: cardState.type,
         rate_mode: cardState.rate_mode === '101' ? '101' : '100',
@@ -1459,7 +1588,11 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
       }));
     }
     if (!songs.length) return null;
-    return { name: EVENT_NAME, songs };
+    return {
+      name: songs.every((song) => song.kind === 'revival')
+        ? REVIVAL_EVENT_NAME : EVENT_NAME,
+      songs,
+    };
   }
 
   async function tick() {
@@ -1474,6 +1607,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
           + `${err?.name || 'Error'}: ${err?.message || err}`);
       });
       await resolvePendingSongs();
+      await maybeStartRevival();
       await refreshRankings();
     })().finally(() => {
       tickInFlight = null;
@@ -1801,7 +1935,7 @@ export function createAnnouncementRankingService(client, config, deps = {}) {
         const lines = active.map((r) => {
           const link = boardUrl(
             ensureLoaded().boards[r.id]);
-          return `「${r.songTitle}」 ${link ?? '（ボード投稿準備中）'}`;
+          return `${rankingKind(r) === 'revival' ? '復刻' : '新曲'}「${r.songTitle}」 ${link ?? '（ボード投稿準備中）'}`;
         });
         await replyEphemeral(interaction, lines.join('\n'));
       } else if (subcommand === 'exclude') {
