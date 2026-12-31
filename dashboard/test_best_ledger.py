@@ -7,6 +7,7 @@ difficultyPoints を実際に実行して得た値で固定する。両実装が
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -261,6 +262,15 @@ class InternalApiTest(unittest.TestCase):
         best_ledger.save_ranking_guilds(
             root / "dashboard" / "ranking-guilds.json",
             [{"guild_id": GUILD, "result_channel_id": CHANNEL}])
+        self.fetch_calls = []
+        self.fetch_delay = 0.0
+
+        def fetch_author(*args):
+            self.fetch_calls.append(args)
+            if self.fetch_delay:
+                time.sleep(self.fetch_delay)
+            return None
+
         self.app = create_app({
             "images_dir": self.images,
             "card_state_dir": self.cards,
@@ -274,7 +284,7 @@ class InternalApiTest(unittest.TestCase):
             "labeling_app_url": "",
             "dev_login": True,
             "internal_secret": "test-internal-secret",
-            "fetch_message_author": lambda *a: None,
+            "fetch_message_author": fetch_author,
             "bot_tokens": ["dummy"],
         })
         self.app.config["TESTING"] = True
@@ -289,7 +299,7 @@ class InternalApiTest(unittest.TestCase):
 
     def write_result(self, name="r1.png", song="テスト曲",
                      player_counts=None, guild=GUILD, channel=CHANNEL,
-                     user=USER):
+                     user=USER, message_id="900"):
         (self.images / name).write_bytes(b"\x89PNG dummy")
         (self.images / (name + ".ocr.json")).write_text(json.dumps({
             "recognized_at": NOW.isoformat(),
@@ -299,7 +309,7 @@ class InternalApiTest(unittest.TestCase):
             }],
             "discord": {
                 "channel_id": channel, "guild_id": guild,
-                "message_id": "900", "author_id": user,
+                "message_id": message_id, "author_id": user,
                 "posted_at": NOW.isoformat(), "format": "single",
             },
         }, ensure_ascii=False), encoding="utf-8")
@@ -326,6 +336,57 @@ class InternalApiTest(unittest.TestCase):
         self.assertEqual(len(body["rows"]), 1)
         self.assertEqual(body["rows"][0]["perfect"], 1000)
         self.assertFalse(body["stale"])
+
+    def test_rebuild_does_not_call_discord_api_for_unknown_author(self):
+        # author不明エントリがあっても再構築はDiscord APIを叩かず、
+        # その分は今回の台帳に入らない（2026-12-31の詰まり対策）
+        self.write_result(name="known.png")
+        self.write_result(name="unknown.png", user=None, message_id="901")
+        self.fetch_delay = 5.0  # 叩いたら目に見えて遅くなる
+        started = time.monotonic()
+        resp = self.internal(
+            "/internal/best-ledger/rebuild", {"wait": True})
+        elapsed = time.monotonic() - started
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["rows"], 1)
+        self.assertEqual(self.fetch_calls, [])
+        self.assertLess(elapsed, 5.0)
+
+    def test_requests_respond_during_rebuild(self):
+        # author不明が多数あっても、再構築と並行して参照APIと
+        # ranking-entries が応答する
+        for i in range(30):
+            self.write_result(
+                name=f"u{i}.png", user=None, message_id=str(1000 + i))
+        self.write_result(name="known.png")
+        self.fetch_delay = 5.0
+        result = {}
+
+        def rebuild():
+            client = self.app.test_client()
+            result["resp"] = client.post(
+                "/internal/best-ledger/rebuild", json={"wait": True},
+                headers={"X-Internal-Secret": "test-internal-secret"})
+
+        thread = threading.Thread(target=rebuild)
+        started = time.monotonic()
+        thread.start()
+        resp = self.internal("/internal/best-ledger", {
+            "guild_id": GUILD, "channel_id": CHANNEL,
+            "song_title": "テスト曲"})
+        self.assertEqual(resp.status_code, 200)
+        resp = self.internal("/internal/ranking-entries", {
+            "guild_id": GUILD, "channel_id": CHANNEL,
+            "song_title": "テスト曲",
+            "start_at": (NOW - timedelta(days=1)).isoformat(),
+            "end_at": (NOW + timedelta(days=1)).isoformat()})
+        self.assertEqual(resp.status_code, 200)
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertEqual(result["resp"].get_json()["rows"], 1)
+        # ranking-entries も含め、どちらもDiscord APIを叩いていない
+        self.assertEqual(self.fetch_calls, [])
 
     def test_auth_and_validation(self):
         resp = self.internal("/internal/best-ledger", {
