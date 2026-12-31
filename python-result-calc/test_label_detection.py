@@ -79,6 +79,7 @@ def _install_stubs():
 
 _saved_modules, _stubs = _install_stubs()
 try:
+    import ocr_counts
     import result_calc
     import trace_logic
 finally:
@@ -149,8 +150,8 @@ class DetectPositionsTest(unittest.TestCase):
         self.assertEqual(misses, [(118, 786, 100, 30)])
 
     def test_retry_attempts_recorded_in_trace(self):
-        original = result_calc.preprocess_image_for_ocr
-        result_calc.preprocess_image_for_ocr = (
+        original = ocr_counts.preprocess_image_for_ocr
+        ocr_counts.preprocess_image_for_ocr = (
             lambda image, *args, **kwargs: image)
         try:
             # 再試行はラベル帯（y=410〜993）で走るため、帯内座標で返す。
@@ -169,7 +170,7 @@ class DetectPositionsTest(unittest.TestCase):
                     result_calc.extract_perfect_miss_positions(
                         self.image))
         finally:
-            result_calc.preprocess_image_for_ocr = original
+            ocr_counts.preprocess_image_for_ocr = original
         self.assertEqual(perfects, [(118, 582, 100, 30)])
         self.assertEqual(misses, [(118, 786, 100, 30)])
         record = collector.finalize(
@@ -184,8 +185,8 @@ class DetectPositionsTest(unittest.TestCase):
         self.assertEqual(attempts[0]["call_id"], attempts[1]["call_id"])
 
     def test_retry_band_limited_to_first_3_params(self):
-        original = result_calc.preprocess_image_for_ocr
-        result_calc.preprocess_image_for_ocr = (
+        original = ocr_counts.preprocess_image_for_ocr
+        ocr_counts.preprocess_image_for_ocr = (
             lambda image, *args, **kwargs: image)
         try:
             _stubs["pytesseract"].queue = [
@@ -204,7 +205,7 @@ class DetectPositionsTest(unittest.TestCase):
                     result_calc.extract_perfect_miss_positions(
                         self.image))
         finally:
-            result_calc.preprocess_image_for_ocr = original
+            ocr_counts.preprocess_image_for_ocr = original
         self.assertEqual(perfects, [(118, 582, 100, 30)])
         self.assertEqual(misses, [(118, 786, 100, 30)])
         record = collector.finalize(
@@ -215,8 +216,8 @@ class DetectPositionsTest(unittest.TestCase):
             [("band", 0), ("band", 1), ("band", 2), ("full", 0)])
 
     def test_retry_full_limited_to_first_5_params(self):
-        original = result_calc.preprocess_image_for_ocr
-        result_calc.preprocess_image_for_ocr = (
+        original = ocr_counts.preprocess_image_for_ocr
+        ocr_counts.preprocess_image_for_ocr = (
             lambda image, *args, **kwargs: image)
         try:
             # 初期検出＋帯3種＋全画面5種が全て空振りしたら打ち切る
@@ -229,7 +230,7 @@ class DetectPositionsTest(unittest.TestCase):
                     result_calc.extract_perfect_miss_positions(
                         self.image))
         finally:
-            result_calc.preprocess_image_for_ocr = original
+            ocr_counts.preprocess_image_for_ocr = original
         self.assertEqual((perfects, misses), ([], []))
         self.assertEqual(_stubs["pytesseract"].calls, 9)
         record = collector.finalize(
@@ -247,11 +248,11 @@ class ExtractAllLabelPositionsTest(unittest.TestCase):
 
     def setUp(self):
         self.image = np.zeros((1080, 1920), dtype=np.uint8)
-        self.original = result_calc.extract_perfect_miss_positions
+        self.original = ocr_counts.extract_perfect_miss_positions
         self.calls = 0
 
     def tearDown(self):
-        result_calc.extract_perfect_miss_positions = self.original
+        ocr_counts.extract_perfect_miss_positions = self.original
 
     def _stub_extract(self, results):
         queue = list(results)
@@ -260,7 +261,7 @@ class ExtractAllLabelPositionsTest(unittest.TestCase):
             self.calls += 1
             return queue.pop(0)
 
-        result_calc.extract_perfect_miss_positions = fake_extract
+        ocr_counts.extract_perfect_miss_positions = fake_extract
 
     def test_both_empty_stops_after_first_call(self):
         # 両方空なら黒塗り対象が無く画像不変。再検出は同一結果のため
