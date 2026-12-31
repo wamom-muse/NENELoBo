@@ -2,15 +2,18 @@
 """教師データの棚卸し・split manifest書き出し・座標下書き自動生成 CLI。
 
 サブコマンド:
-  inventory  教師データの集計（テキスト/JSON、muse-drop配置可）
-  manifest   has_boxes / has_draft_boxes と holdout 注記付き split manifest 書き出し
-  drafts     result-calc へ trace=1 で再送し、完全一致画像の座標下書きを生成
+  inventory      教師データの集計（テキスト/JSON、muse-drop配置可）
+  manifest       has_boxes / has_draft_boxes と holdout 注記付き split manifest 書き出し
+  drafts         result-calc へ trace=1 で再送し、完全一致画像の座標下書きを生成
+  import-traces  夜間検証trace JSONL から座標下書きと創作譜面フラグを自動入力
 
 プライバシー:
-  inventory / drafts の集計および muse-drop 配置には、個人情報・曲名・
-  プレイヤー名・ユーザーID・メッセージIDを一切含めない。
+  inventory / drafts / import-traces の集計および muse-drop 配置には、
+  個人情報・曲名・プレイヤー名・ユーザーID・メッセージID・ファイル名を
+  一切含めない。
 """
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -28,10 +31,16 @@ sys.path.insert(0, str(Path(__file__).parent))
 import boxes as label_boxes  # noqa: E402
 import evaluation  # noqa: E402
 import label_format  # noqa: E402
+import trace_cache  # noqa: E402
 import tuning_dataset  # noqa: E402
 
 DEFAULT_DATA_DIR = "/app/data/labeling"
 DEFAULT_RESULT_CALC_URL = "http://python-result-calc:53744/ocr"
+IMAGE_SHA256_INDEX_FILENAME = ".image-sha256-index.json"
+_IMAGE_SHA256_INDEX_VERSION = 1
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CUSTOM_CONFIRM_REASONS = frozenset({"difficulty_logo", "bottom_indicator"})
+_HEADER_READ_BYTES = 65536
 # drop-cat の上限（nightly_publish.py と同一）
 DROP_MAX_BYTES = 2_000_000
 DROP_MAX_FILENAME_LEN = 180
@@ -891,6 +900,510 @@ def render_drafts_summary(summary):
     return "\n".join(lines)
 
 
+def _sha256_file(path):
+    """ファイルの SHA-256（小文字64桁hex）をストリーミング計算する。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_image_sha256_cache(cache_path):
+    cache_path = Path(cache_path)
+    if not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if (not isinstance(data, dict)
+            or data.get("version") != _IMAGE_SHA256_INDEX_VERSION):
+        return {}
+    entries = data.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
+def build_image_sha256_index(data_dir, *, cache_path=None, write_cache=True):
+    """images/ 内の sha256 -> [画像ファイル名...] 逆引きインデックスを構築する。
+
+    <data_dir>/.image-sha256-index.json に (size, mtime_ns, sha256) を保持し、
+    サイズと mtime_ns が一致するファイルは再ハッシュしない。
+    新規・変更・削除があった場合のみキャッシュを原子的に更新する。
+
+    戻り値: (sha256_to_names, image_entries, stats)
+      sha256_to_names: dict[str, list[str]]（ファイル名昇順）
+      image_entries: set[str]（images/ 内の通常ファイル名集合）
+      stats: {"total_images", "cache_hits", "hashed", "cache_updated"}
+    """
+    data_dir = Path(data_dir)
+    images_dir = data_dir / "images"
+    if not images_dir.is_dir():
+        raise FileNotFoundError(
+            f"images ディレクトリがありません: {images_dir}")
+    resolved_cache_path = (
+        Path(cache_path) if cache_path is not None
+        else data_dir / IMAGE_SHA256_INDEX_FILENAME
+    )
+    cached_entries = _load_image_sha256_cache(resolved_cache_path)
+
+    dir_entries = {}
+    image_entries = set()
+    for entry in os.scandir(images_dir):
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        image_entries.add(entry.name)
+        if Path(entry.name).suffix.lower() in evaluation.IMAGE_EXTS:
+            dir_entries[entry.name] = entry
+
+    new_entries = {}
+    sha256_to_names = {}
+    cache_hits = 0
+    hashed = 0
+    dirty = False
+
+    for name in sorted(dir_entries):
+        entry = dir_entries[name]
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        size = st.st_size
+        mtime_ns = st.st_mtime_ns
+        cached = cached_entries.get(name)
+        sha256 = None
+        if (isinstance(cached, dict)
+                and not isinstance(cached.get("size"), bool)
+                and not isinstance(cached.get("mtime_ns"), bool)
+                and cached.get("size") == size
+                and cached.get("mtime_ns") == mtime_ns
+                and isinstance(cached.get("sha256"), str)):
+            candidate = cached["sha256"].strip().lower()
+            if _SHA256_RE.fullmatch(candidate):
+                sha256 = candidate
+        if sha256 is not None:
+            cache_hits += 1
+        else:
+            try:
+                sha256 = _sha256_file(entry.path)
+            except OSError:
+                continue
+            hashed += 1
+            dirty = True
+        new_entries[name] = {
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "sha256": sha256,
+        }
+        sha256_to_names.setdefault(sha256, []).append(name)
+
+    if len(new_entries) != len(cached_entries) or set(new_entries) != set(
+            cached_entries):
+        dirty = True
+
+    cache_updated = False
+    if dirty and write_cache:
+        payload = {
+            "version": _IMAGE_SHA256_INDEX_VERSION,
+            "entries": new_entries,
+        }
+        content = (
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            + "\n"
+        ).encode("utf-8")
+        _atomic_write_bytes(resolved_cache_path, content)
+        cache_updated = True
+
+    stats = {
+        "total_images": len(new_entries),
+        "cache_hits": cache_hits,
+        "hashed": hashed,
+        "cache_updated": cache_updated,
+    }
+    return sha256_to_names, image_entries, stats
+
+
+def _extract_trace_sha256(trace):
+    """trace.image_id（"sha256:<hex>"）または trace.sha256 から64桁hexを取り出す。"""
+    if not isinstance(trace, dict):
+        return None
+    image_id = str(trace.get("image_id") or "").strip().lower()
+    if image_id.startswith("sha256:"):
+        image_id = image_id[len("sha256:"):]
+    if _SHA256_RE.fullmatch(image_id):
+        return image_id
+    sha256 = str(trace.get("sha256") or "").strip().lower()
+    return sha256 if _SHA256_RE.fullmatch(sha256) else None
+
+
+def _trace_image_dimensions(trace):
+    image_meta = trace.get("image") if isinstance(trace, dict) else None
+    if isinstance(image_meta, dict):
+        tw, th = image_meta.get("width"), image_meta.get("height")
+        if (isinstance(tw, int) and not isinstance(tw, bool) and tw > 0
+                and isinstance(th, int) and not isinstance(th, bool)
+                and th > 0):
+            return tw, th
+    return None, None
+
+
+def _resolve_image_dimensions_from_file(image_path, trace):
+    """trace.image を優先し、無ければ画像ヘッダから寸法 (width, height) を取る。"""
+    w, h = _trace_image_dimensions(trace)
+    if w and h:
+        return w, h
+    image_path = Path(image_path)
+    try:
+        from PIL import Image
+
+        with Image.open(image_path) as im:
+            iw, ih = im.size
+            try:
+                orientation = im.getexif().get(274)
+            except Exception:
+                orientation = None
+            if orientation in (5, 6, 7, 8):
+                iw, ih = ih, iw
+            if iw > 0 and ih > 0:
+                return int(iw), int(ih)
+    except Exception:
+        pass
+
+    try:
+        with open(image_path, "rb") as f:
+            header = f.read(_HEADER_READ_BYTES)
+    except OSError:
+        return None, None
+    w, h = _resolve_image_dimensions(header, trace)
+    if w and h:
+        return w, h
+    try:
+        if image_path.stat().st_size > _HEADER_READ_BYTES:
+            return _resolve_image_dimensions(image_path.read_bytes(), trace)
+    except OSError:
+        pass
+    return None, None
+
+
+def _container_confirms_custom(container):
+    if not isinstance(container, dict):
+        return False
+    if container.get("custom_chart_confirmed") is True:
+        return True
+    chart_type = container.get("chart_type")
+    if isinstance(chart_type, str) and label_format.normalize_chart_type(
+            chart_type) == "custom":
+        reasons = container.get("chart_type_reasons")
+        if isinstance(reasons, (list, tuple, set)):
+            if any(r in _CUSTOM_CONFIRM_REASONS for r in reasons):
+                return True
+    return False
+
+
+def is_custom_chart_confirmed(trace):
+    """trace から創作譜面が確定しているか判定する。
+
+    custom_chart_confirmed=True、または chart_type="custom" かつ根拠に
+    difficulty_logo / bottom_indicator を含む場合のみ True。
+    total_notes_mismatch のみや official 判定は False。
+    """
+    if not isinstance(trace, dict):
+        return False
+    containers = [trace]
+    chart_meta = trace.get("chart_type")
+    if isinstance(chart_meta, dict):
+        containers.append(chart_meta)
+    final = trace.get("final")
+    if isinstance(final, dict):
+        containers.append(final)
+        results = final.get("results")
+        if isinstance(results, list):
+            for row in results:
+                if isinstance(row, dict):
+                    containers.append(row)
+    return any(_container_confirms_custom(c) for c in containers)
+
+
+def _select_image_name(names, image_entries):
+    for name in names:
+        if (name + ".json") in image_entries:
+            return name
+    return names[0]
+
+
+def import_trace_records(records, data_dir, *, enable_boxes=True,
+                         enable_chart_type=True, dry_run=False,
+                         assets_dir=None, generated_at=None,
+                         cache_path=None):
+    """読み込み済み trace レコード群から座標下書きと創作譜面フラグを自動入力する。
+
+    個人情報・曲名・ファイル名は集計サマリへ一切含めない。
+    既存の .boxes.json / .boxes-draft.json / 既設定 chart_type は上書きしない。
+    """
+    data_dir = Path(data_dir)
+    images_dir = data_dir / "images"
+    sha256_to_names, image_entries, index_stats = build_image_sha256_index(
+        data_dir, cache_path=cache_path, write_cache=not dry_run)
+    total_notes_map = (
+        label_format.default_total_notes_map(assets_dir)
+        if enable_boxes else None
+    )
+
+    summary = {
+        "dry_run": bool(dry_run),
+        "boxes_enabled": bool(enable_boxes),
+        "chart_type_enabled": bool(enable_chart_type),
+        "total_records": 0,
+        "processed": 0,
+        "skipped_records": {
+            "no_image_id": 0,
+            "duplicate_image": 0,
+            "image_not_found": 0,
+            "no_label": 0,
+            "invalid_label": 0,
+        },
+        "boxes": {
+            "written": 0,
+            "planned": 0,
+            "failed": 0,
+            "skipped": {
+                "has_boxes": 0,
+                "has_draft": 0,
+                "mismatch": 0,
+                "no_dimensions": 0,
+                "no_boxes": 0,
+                "invalid_boxes": 0,
+            },
+        },
+        "chart_type": {
+            "updated": 0,
+            "planned": 0,
+            "failed": 0,
+            "skipped": {
+                "not_custom": 0,
+                "already_set": 0,
+            },
+        },
+        "index": index_stats,
+    }
+
+    seen_sha256 = set()
+    for record in records:
+        summary["total_records"] += 1
+        if isinstance(record, dict) and isinstance(record.get("trace"), dict):
+            trace = record["trace"]
+        elif isinstance(record, dict):
+            trace = record
+        else:
+            summary["skipped_records"]["no_image_id"] += 1
+            continue
+
+        sha256 = _extract_trace_sha256(trace)
+        if not sha256:
+            summary["skipped_records"]["no_image_id"] += 1
+            continue
+        if sha256 in seen_sha256:
+            summary["skipped_records"]["duplicate_image"] += 1
+            continue
+        seen_sha256.add(sha256)
+
+        names = sha256_to_names.get(sha256)
+        if not names:
+            summary["skipped_records"]["image_not_found"] += 1
+            continue
+        image_name = _select_image_name(names, image_entries)
+        label_name = image_name + ".json"
+        if label_name not in image_entries:
+            summary["skipped_records"]["no_label"] += 1
+            continue
+
+        label_path = images_dir / label_name
+        try:
+            raw_label = json.loads(label_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            summary["skipped_records"]["invalid_label"] += 1
+            continue
+        if not isinstance(raw_label, dict):
+            summary["skipped_records"]["invalid_label"] += 1
+            continue
+
+        summary["processed"] += 1
+
+        # (a) 座標下書き生成（完全一致かつ未入力・下書き未作成のみ）
+        if enable_boxes:
+            boxes_name = image_name + ".boxes.json"
+            draft_name = image_name + ".boxes-draft.json"
+            if boxes_name in image_entries:
+                summary["boxes"]["skipped"]["has_boxes"] += 1
+            elif draft_name in image_entries:
+                summary["boxes"]["skipped"]["has_draft"] += 1
+            else:
+                final = trace.get("final")
+                results = (
+                    final.get("results") if isinstance(final, dict) else None)
+                prediction = (
+                    {"results": results} if isinstance(results, list)
+                    else None)
+                eval_label = label_format.normalize_label(
+                    raw_label, total_notes_map)
+                pair = {"image": image_name, "label": eval_label}
+                if not is_full_match(pair, prediction, total_notes_map):
+                    summary["boxes"]["skipped"]["mismatch"] += 1
+                else:
+                    width, height = _resolve_image_dimensions_from_file(
+                        images_dir / image_name, trace)
+                    if not width or not height:
+                        summary["boxes"]["skipped"]["no_dimensions"] += 1
+                    else:
+                        try:
+                            draft_boxes = extract_draft_boxes_from_trace(
+                                trace, width, height)
+                        except ValueError:
+                            summary["boxes"]["skipped"]["invalid_boxes"] += 1
+                            draft_boxes = None
+                        if draft_boxes is not None:
+                            if not draft_boxes:
+                                summary["boxes"]["skipped"]["no_boxes"] += 1
+                            else:
+                                summary["boxes"]["planned"] += 1
+                                if not dry_run:
+                                    payload = build_draft_payload(
+                                        image_name, draft_boxes,
+                                        generated_at=generated_at)
+                                    draft_path = images_dir / draft_name
+                                    try:
+                                        content = (
+                                            json.dumps(
+                                                payload, ensure_ascii=False,
+                                                indent=2)
+                                            + "\n"
+                                        ).encode("utf-8")
+                                        _atomic_write_bytes(
+                                            draft_path, content)
+                                    except OSError:
+                                        summary["boxes"]["failed"] += 1
+                                    else:
+                                        image_entries.add(draft_name)
+                                        summary["boxes"]["written"] += 1
+
+        # (b) 創作譜面フラグ自動入力（custom確定かつ未設定/unknownのみ）
+        if enable_chart_type:
+            if not is_custom_chart_confirmed(trace):
+                summary["chart_type"]["skipped"]["not_custom"] += 1
+            else:
+                current_chart_type = label_format.normalize_chart_type(
+                    raw_label.get("chart_type"))
+                if current_chart_type != "unknown":
+                    summary["chart_type"]["skipped"]["already_set"] += 1
+                else:
+                    summary["chart_type"]["planned"] += 1
+                    if not dry_run:
+                        updated_label = dict(raw_label)
+                        updated_label["chart_type"] = "custom"
+                        try:
+                            content = json.dumps(
+                                updated_label, ensure_ascii=False, indent=2
+                            ).encode("utf-8")
+                            _atomic_write_bytes(label_path, content)
+                        except OSError:
+                            summary["chart_type"]["failed"] += 1
+                        else:
+                            summary["chart_type"]["updated"] += 1
+
+    return summary
+
+
+def import_traces(trace_paths, data_dir, *, enable_boxes=True,
+                  enable_chart_type=True, dry_run=False, assets_dir=None,
+                  generated_at=None, cache_path=None):
+    """1つ以上の trace JSONL ファイルから座標下書きと創作譜面フラグを自動入力する。"""
+    if isinstance(trace_paths, (str, Path)):
+        paths = [trace_paths]
+    else:
+        paths = list(trace_paths)
+    records = []
+    for path in paths:
+        records.extend(trace_cache.load_trace_records(path))
+    return import_trace_records(
+        records,
+        data_dir,
+        enable_boxes=enable_boxes,
+        enable_chart_type=enable_chart_type,
+        dry_run=dry_run,
+        assets_dir=assets_dir,
+        generated_at=generated_at,
+        cache_path=cache_path,
+    )
+
+
+def render_import_traces_summary(summary):
+    header = (
+        "== trace 自動取り込みドライラン =="
+        if summary.get("dry_run")
+        else "== trace 自動取り込みサマリ =="
+    )
+    sr = summary["skipped_records"]
+    bx = summary["boxes"]
+    bx_sk = bx["skipped"]
+    ct = summary["chart_type"]
+    ct_sk = ct["skipped"]
+    idx = summary["index"]
+
+    lines = [
+        header,
+        f"trace総レコード数: {summary['total_records']} / "
+        f"処理件数: {summary['processed']}",
+        "レコードスキップ: "
+        f"画像ファイル不明={sr['image_not_found']}, "
+        f"ラベルなし={sr['no_label']}, "
+        f"重複レコード={sr['duplicate_image']}, "
+        f"image_idなし={sr['no_image_id']}, "
+        f"ラベル不正={sr['invalid_label']}",
+        f"画像インデックス: 総数={idx['total_images']}, "
+        f"キャッシュ一致={idx['cache_hits']}, "
+        f"新規ハッシュ={idx['hashed']}",
+    ]
+    if summary.get("boxes_enabled"):
+        if summary.get("dry_run"):
+            lines.append(
+                f"座標下書き: 生成予定={bx['planned']} "
+                "(dry-run: 書き込みなし)")
+        else:
+            lines.append(
+                f"座標下書き: 生成={bx['written']}, 失敗={bx['failed']}")
+        lines.append(
+            "  スキップ内訳: "
+            f"人間入力済み={bx_sk['has_boxes']}, "
+            f"下書き既存={bx_sk['has_draft']}, "
+            f"不一致={bx_sk['mismatch']}, "
+            f"矩形なし={bx_sk['no_boxes']}, "
+            f"寸法不明={bx_sk['no_dimensions']}, "
+            f"矩形不正={bx_sk['invalid_boxes']}")
+    else:
+        lines.append("座標下書き: 無効 (--no-boxes)")
+
+    if summary.get("chart_type_enabled"):
+        if summary.get("dry_run"):
+            lines.append(
+                f"創作譜面フラグ: custom自動入力予定={ct['planned']} "
+                "(dry-run: 書き込みなし)")
+        else:
+            lines.append(
+                f"創作譜面フラグ: custom自動入力={ct['updated']}, "
+                f"失敗={ct['failed']}")
+        lines.append(
+            "  スキップ内訳: "
+            f"custom確定でない={ct_sk['not_custom']}, "
+            f"既にchart_type設定済み={ct_sk['already_set']}")
+    else:
+        lines.append("創作譜面フラグ: 無効 (--no-chart-type)")
+
+    return "\n".join(lines)
+
+
 def _positive_int(value):
     try:
         n = int(value)
@@ -1004,6 +1517,28 @@ def _cmd_drafts(args):
     return 0
 
 
+def _cmd_import_traces(args):
+    try:
+        summary = import_traces(
+            args.traces,
+            args.data_dir,
+            enable_boxes=not args.no_boxes,
+            enable_chart_type=not args.no_chart_type,
+            dry_run=args.dry_run,
+            assets_dir=args.assets_dir,
+        )
+    except (FileNotFoundError, OSError, trace_cache.TraceCacheError,
+            ValueError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(render_import_traces_summary(summary))
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="教師データの棚卸し・split manifest書き出し・座標下書き生成ツール"
@@ -1095,6 +1630,33 @@ def build_parser():
         "--drop-dir", default=None,
         help="実行結果サマリを muse-drop 形式で配置するディレクトリ")
     p_dr.set_defaults(func=_cmd_drafts)
+
+    # import-traces
+    p_imp = sub.add_parser(
+        "import-traces",
+        help="夜間検証trace JSONL から座標下書きと創作譜面フラグを自動入力する")
+    p_imp.add_argument(
+        "traces", nargs="+",
+        help="検証trace JSONL パス（複数指定可）")
+    p_imp.add_argument(
+        "--data-dir", default=_default_data_dir(),
+        help="labeling データディレクトリ（既定: LABELING_DATA_DIR）")
+    p_imp.add_argument(
+        "--assets-dir", default=None,
+        help="マスターデータディレクトリ")
+    p_imp.add_argument(
+        "--dry-run", action="store_true",
+        help="ファイル書き込みを行わず集計結果だけ表示する")
+    p_imp.add_argument(
+        "--no-boxes", action="store_true",
+        help="座標下書きの自動生成を行わない")
+    p_imp.add_argument(
+        "--no-chart-type", action="store_true",
+        help="創作譜面フラグの自動入力を行わない")
+    p_imp.add_argument(
+        "--json", action="store_true",
+        help="集計サマリを JSON 形式で出力する")
+    p_imp.set_defaults(func=_cmd_import_traces)
 
     return parser
 
