@@ -261,6 +261,32 @@ class EntriesTest(unittest.TestCase):
         self.assertEqual(entry["discord_records"][0]["channel_id"], "10")
         self.assertEqual(entry["discord_records"][0]["author_id"], USER)
 
+    def test_backfill_sidecar_attribution(self):
+        # バックフィル分の由来情報は backfill（camelCase）に入る。
+        # 投稿者・チャンネル・投稿時刻として読み取る
+        self.write_image("backfill.png", {
+            "recognized_at": iso(NOW),
+            "results": [new_player()],
+            "backfill": {
+                "channelId": "888", "messageId": "900",
+                "attachmentId": "901", "authorId": USER,
+                "postedAt": "2025-06-01T00:00:00+00:00"},
+        })
+        loaded = entries_mod.load_entries(
+            self.images, self.cards, song_table=SONG_TABLE)
+        self.assertEqual(len(loaded), 1)
+        entry = loaded[0]
+        self.assertEqual(entry["author_id"], USER)
+        self.assertEqual(entry["channel_id"], "888")
+        self.assertEqual(entry["message_id"], "900")
+        self.assertEqual(entry["original_message_id"], "900")
+        self.assertEqual(
+            entry["posted_at"].isoformat(), "2025-06-01T00:00:00+00:00")
+        record = entry["discord_records"][0]
+        self.assertEqual(record["channel_id"], "888")
+        self.assertEqual(record["author_id"], USER)
+        self.assertIsNone(record["guild_id"])
+
     def test_new_label_per_player_difficulty(self):
         self.write_image("new-label.png", {
             "recognized_at": iso(NOW),
