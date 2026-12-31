@@ -89,6 +89,46 @@ export function isYearlyRanking(cfgOrName) {
     || lower.includes('年間');
 }
 
+/**
+ * ランキング種別（daily / weekly / monthly / yearly / null）。
+ * 新曲チャレンジ部門は月間・年間だけに登場させる判定に使う。
+ */
+export function rankingPeriodKind(cfgOrName) {
+  const name = typeof cfgOrName === 'string'
+    ? cfgOrName
+    : [cfgOrName?.id, cfgOrName?.table, cfgOrName?.title]
+      .filter(Boolean).join(' ');
+  const lower = String(name || '').toLowerCase();
+  if (lower.includes('yearly') || lower.includes('annual')
+    || lower.includes('年間')) return 'yearly';
+  if (lower.includes('monthly') || lower.includes('month')
+    || lower.includes('月間')) return 'monthly';
+  if (lower.includes('weekly') || lower.includes('week')
+    || lower.includes('週間')) return 'weekly';
+  if (lower.includes('daily') || lower.includes('day')
+    || lower.includes('日間')) return 'daily';
+  return null;
+}
+
+/**
+ * 新曲チャレンジ部門の集計（純粋関数）。
+ * 付与記録 [{ user_id, xp }] をユーザーごとに合計し、
+ * 獲得EXP順に上位を返す。同点は user_id 順で安定させる。
+ */
+export function aggregateNewSongRanking(grants, { limit = 5 } = {}) {
+  const byUser = new Map();
+  for (const grant of grants ?? []) {
+    const userId = grant?.user_id ? String(grant.user_id) : '';
+    const xp = Number(grant?.xp);
+    if (!userId || !Number.isFinite(xp) || xp <= 0) continue;
+    byUser.set(userId, (byUser.get(userId) ?? 0) + xp);
+  }
+  return [...byUser.entries()]
+    .map(([user_id, xp]) => ({ user_id, xp }))
+    .sort((a, b) => b.xp - a.xp || a.user_id.localeCompare(b.user_id))
+    .slice(0, limit);
+}
+
 export function aggregateRanking(currentSnap, lastCache, { limit = 5 } = {}) {
   // 1. 前回値を高速に検索するためのMap化
   const lastMap = new Map();
@@ -159,6 +199,19 @@ export function buildRankingEmbed(title, data, labelingTop = null, options = {})
         ? '［該当者なし］'
         : labelingTop.map((item, i) =>
           `${rankPrefix(i)} <@${item.user_id}> : **${item.count.toLocaleString()}件**`,
+        ).join('\n'),
+      inline: false,
+    });
+  }
+  // 新曲チャレンジ部門（月間・年間だけ呼び出し側が渡す）
+  if (Array.isArray(options.newSongTop)) {
+    const newSongTop = options.newSongTop;
+    fields.push({
+      name: '🎵 新曲チャレンジ部門',
+      value: newSongTop.length === 0
+        ? '［該当者なし］'
+        : newSongTop.map((item, i) =>
+          `${rankPrefix(i)} <@${item.user_id}> : **+${item.xp.toLocaleString()} XP**`,
         ).join('\n'),
       inline: false,
     });
