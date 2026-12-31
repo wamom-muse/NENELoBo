@@ -86,3 +86,31 @@ test('/event set は管理者以外を弾く', async () => {
   assert.equal(interaction.calls.length, 1);
   assert.match(interaction.calls[0][1].content, /管理者のみ/);
 });
+
+test('/gacha は pulls 必須・gacha 任意オートコンプリート', () => {
+  const gacha = commands.find((c) => c.name === 'gacha');
+  assert.deepEqual(gacha.options.map((o) => o.name), ['pulls', 'gacha']);
+  assert.equal(gacha.options[0].required, true);
+  assert.deepEqual(
+    gacha.options[0].choices.map((c) => c.value),
+    [1, 10, 100],
+  );
+  assert.equal(gacha.options[1].required, false);
+  assert.equal(gacha.options[1].autocomplete, true);
+});
+
+test('/gacha オートコンプリートはカタログ無しでも空候補で応答する', async () => {
+  const calls = [];
+  const interaction = {
+    commandName: 'gacha',
+    options: { getFocused: () => ({ name: 'gacha', value: '' }) },
+    isAutocomplete: () => true,
+    isButton: () => false,
+    isChatInputCommand: () => false,
+    async respond(choices) { calls.push(choices); },
+  };
+  await handleInteraction({ ws: { ping: 42 } }, interaction);
+  assert.equal(calls.length, 1);
+  assert.ok(Array.isArray(calls[0]));
+  assert.ok(calls[0].length <= 25);
+});

@@ -16,9 +16,10 @@ function drawType(rand) {
 }
 
 function emojiFor(type) {
-  if (type === 'star2') return process.env.EMOJI_STAR2;
-  if (type === 'star3') return process.env.EMOJI_STAR3;
-  return process.env.EMOJI_STAR4;
+  // env未設定時はテキスト表記にフォールバック（空表示にしない）。
+  if (type === 'star2') return process.env.EMOJI_STAR2 || '★2';
+  if (type === 'star3') return process.env.EMOJI_STAR3 || '★3';
+  return process.env.EMOJI_STAR4 || '★4';
 }
 
 export const performSimpleGachaDraw = (pulls) => {

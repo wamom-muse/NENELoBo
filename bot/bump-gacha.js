@@ -442,16 +442,10 @@ function describeCard(catalog, cardId, pickupSet) {
   };
 }
 
-// 開催中ガチャで10連を引く。
-// - レアリティは rates、カードは details の weight で選ぶ
-// - ラスト1枠は星3以上確定（星4率はそのまま、残りは星3）
-// - ガチャボーナス対象なら1回0.5P、50P到達枠で星4確定、
-//   100P到達枠でPU確定して0にリセット
-// 排出できない構成なら null（フォールバック用）。
-export function drawTen({ catalog, gacha, bonusPoints = 0, random = Math.random }) {
-  const { bonusEligible } = classifyGacha(gacha, catalog);
+// 抽選プール（レアリティ別の排出詳細・星4カード一覧・最高レアリティ）。
+// 排出できない構成なら null。
+function buildDrawPool(catalog, gacha, random) {
   const pickupSet = new Set(gacha.pickupCardIds);
-
   const detailsByRarity = new Map();
   const star4CardIds = [];
   for (const detail of gacha.details) {
@@ -475,6 +469,42 @@ export function drawTen({ catalog, gacha, bonusPoints = 0, random = Math.random 
     const picked = weightedPick(pool, random);
     return picked ? describeCard(catalog, picked.cardId, pickupSet) : null;
   };
+  return { pickupSet, star4CardIds, topRarity, pickByRarity };
+}
+
+// rates 通りに1枠引く。そのレアリティの排出が無い構成では
+// 星2→星3→星4→バースデーの順に逃がす。
+function drawSlot(pool, gacha, random) {
+  const rarity = rollRarity(gacha.rates, random);
+  let card = rarity ? pool.pickByRarity(rarity) : null;
+  if (!card) {
+    for (const fallback of ['rarity_2', 'rarity_3', 'rarity_4', 'rarity_birthday']) {
+      card = pool.pickByRarity(fallback);
+      if (card) break;
+    }
+  }
+  return card;
+}
+
+// 開催中ガチャで単発を引く（星3以上確定枠なし、ボーナスなし）。
+// 排出できない構成なら null（フォールバック用）。
+export function drawOne({ catalog, gacha, random = Math.random }) {
+  const pool = buildDrawPool(catalog, gacha, random);
+  if (!pool) return null;
+  return drawSlot(pool, gacha, random);
+}
+
+// 開催中ガチャで10連を引く。
+// - レアリティは rates、カードは details の weight で選ぶ
+// - ラスト1枠は星3以上確定（星4率はそのまま、残りは星3）
+// - ガチャボーナス対象なら1回0.5P、50P到達枠で星4確定、
+//   100P到達枠でPU確定して0にリセット
+// 排出できない構成なら null（フォールバック用）。
+export function drawTen({ catalog, gacha, bonusPoints = 0, random = Math.random }) {
+  const { bonusEligible } = classifyGacha(gacha, catalog);
+  const pool = buildDrawPool(catalog, gacha, random);
+  if (!pool) return null;
+  const { pickupSet, star4CardIds, topRarity, pickByRarity } = pool;
 
   const results = [];
   const bonusEvents = [];
@@ -496,21 +526,19 @@ export function drawTen({ catalog, gacha, bonusPoints = 0, random = Math.random 
       }
     }
     if (!card) {
-      let rarity;
       if (i === 9) {
         // 星3以上確定枠（バースデーガチャではバースデー率で判定）
         const topRate = gacha.rates[topRarity] ?? 3;
-        rarity = random() * 100 < topRate ? topRarity : 'rarity_3';
-      } else {
-        rarity = rollRarity(gacha.rates, random);
-      }
-      card = rarity ? pickByRarity(rarity) : null;
-      // そのレアリティの排出が無い構成では星2→星3→星4の順に逃がす。
-      if (!card) {
-        for (const fallback of ['rarity_2', 'rarity_3', 'rarity_4', 'rarity_birthday']) {
-          card = pickByRarity(fallback);
-          if (card) break;
+        const rarity = random() * 100 < topRate ? topRarity : 'rarity_3';
+        card = pickByRarity(rarity);
+        if (!card) {
+          for (const fallback of ['rarity_2', 'rarity_3', 'rarity_4', 'rarity_birthday']) {
+            card = pickByRarity(fallback);
+            if (card) break;
+          }
         }
+      } else {
+        card = drawSlot(pool, gacha, random);
       }
     }
     if (!card) return null;

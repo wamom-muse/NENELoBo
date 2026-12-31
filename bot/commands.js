@@ -1,6 +1,7 @@
 import { REST, Routes, SlashCommandBuilder, EmbedBuilder, PermissionsBitField, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
 import { promises as fs } from 'fs';
-import { performSimpleGachaDraw, performGacha100, performGacha10, calculateCombinationProbability } from './gacha.js';
+import { loadGachaCatalog } from './gacha-catalog.js';
+import { buildGachaChoices, runGachaCommand } from './gacha-command.js';
 import { resetSpoilerRoleAndChannel, setMysekaiChannel } from './events.js';
 import { token, clientId, guildIds, dashboardUrl } from './config.js';
 import {
@@ -37,6 +38,11 @@ export const commands = [
           { name: '100回', value: 100 }
         )
         .setRequired(true)
+    )
+    .addStringOption(option =>
+      option.setName('gacha')
+        .setDescription('引くガチャ（候補から選択。未指定なら優先順位トップ）')
+        .setAutocomplete(true)
     )
     .toJSON(),
   new SlashCommandBuilder()
@@ -202,8 +208,24 @@ async function buildSongpickReply(conditions, count, userId) {
 export async function handleInteraction(client, interaction) {  console.log('💬 interactionCreate イベントが発生:', interaction.commandName);
   // /songpick のコラボ候補。今選べる曲が1曲以上あるコラボだけを出す。
   if (interaction.isAutocomplete()) {
-    if (interaction.commandName !== 'songpick') return;
     const focused = interaction.options.getFocused(true);
+    // /gacha の開催中ガチャ候補（優先順位順、部分一致フィルタ）。
+    if (interaction.commandName === 'gacha') {
+      if (focused.name !== 'gacha') {
+        await interaction.respond([]);
+        return;
+      }
+      try {
+        await interaction.respond(
+          buildGachaChoices(loadGachaCatalog(), Date.now(), focused.value),
+        );
+      } catch (err) {
+        console.error('gacha autocomplete error:', err);
+        await interaction.respond([]);
+      }
+      return;
+    }
+    if (interaction.commandName !== 'songpick') return;
     if (focused.name !== 'collab') {
       await interaction.respond([]);
       return;
@@ -322,11 +344,16 @@ export async function handleInteraction(client, interaction) {  console.log('�
     await interaction.editReply({ embeds: [embed] });
   } else if (interaction.commandName === 'gacha') {
       const pulls = interaction.options.getInteger('pulls');
+      const requestedId = interaction.options.getString('gacha');
+      // 開催中ガチャ連動。カタログが使えない等は簡易ガチャへ
+      // フォールバックする（runGachaCommand 内で吸収）。
+      const result = runGachaCommand({
+        catalog: loadGachaCatalog(),
+        pulls,
+        requestedId,
+      });
 
       if (pulls === 100) {
-        // 100回引く処理（10連×10。配分と確定枠は gacha.js 側が正）
-        const { results, star2, star3, star4Constant, star4Pickup } = performGacha100();
-
         const thinkingEmbed = new EmbedBuilder()
           .setTitle('100回引いています...')
           .setColor('Grey')
@@ -335,68 +362,29 @@ export async function handleInteraction(client, interaction) {  console.log('�
         await interaction.reply({ embeds: [thinkingEmbed] });
         const embedMsg = await interaction.fetchReply();
 
-        // 10回ずつephemeralメッセージで送信
-        for (let i = 0; i < results.length; i++) {
-          const chunk = results[i].join(' ');
+        // 10連ずつephemeralメッセージで送信
+        for (const chunk of result.chunkTexts) {
           await interaction.followUp({
             content: chunk,
             ephemeral: true
           });
         }
 
-        // 統計結果でembedを編集
         const resultEmbed = new EmbedBuilder()
-          .setTitle('100回引きました。')
-          .setDescription(`> 星2..............${star2}枚\n> 星3..............${star3}枚\n> 星4(恒常)...${star4Constant}枚\n> 星4(PU)......${star4Pickup}枚`)
+          .setTitle(result.headerLines[0])
+          .setDescription([...result.headerLines.slice(1), ...result.summaryLines].join('\n'))
           .setColor('Green')
           .setTimestamp();
 
         await embedMsg.edit({ embeds: [resultEmbed] });
-      } else if (pulls === 10) {
-        // 10回引く処理
-        // performGacha10で詳細な内訳とラスト1枠の型を取得
-        const {
-          results,
-          star2Count,
-          star3Count,
-          constantCount,
-          pickupCount,
-          lastDrawType
-        } = performGacha10();
-
-        const line1 = results.slice(0, 5).join(' ');
-        const line2 = results.slice(5).join(' ');
-
-        // 組み合わせ確率を計算
-        const draws = [star2Count - (lastDrawType === 'star2' ? 1 : 0),
-                       star3Count - (lastDrawType === 'star3' ? 1 : 0),
-                       constantCount - (lastDrawType === 'constant' ? 1 : 0),
-                       pickupCount - (lastDrawType === 'pickup' ? 1 : 0)];
-        const prob = calculateCombinationProbability(draws, lastDrawType);
-        const percent = (prob * 100).toFixed(4);
-
-        const summary = [];
-        if (constantCount > 0) summary.push(`恒常が${constantCount}枚出ました。`);
-        if (pickupCount > 0) summary.push(`ピックアップが${pickupCount}枚出ました。`);
-        summary.push(`🎲 この組み合わせが出る確率は約 ${percent}% です。`);
-
-        await interaction.reply(`${line1}\n${line2}`);
-        await interaction.followUp(summary.join('\n'));
       } else {
-        // 1回引く処理
-        const { results, constantCount, pickupCount } = performSimpleGachaDraw(pulls);
-
-        const line1 = results.slice(0, 5).join(' ');
-        const line2 = results.slice(5).join(' ');
-        const summary = [];
-        if (constantCount > 0) summary.push(`恒常が${constantCount}枚出ました。`);
-        if (pickupCount > 0) summary.push(`ピックアップが${pickupCount}枚出ました。`);
-
-        await interaction.reply(`${line1}\n${line2}`);
-        if (summary.length > 0) {
-          await interaction.followUp(summary.join('\n'));
+        await interaction.reply(
+          [...result.headerLines, ...result.chunkTexts].join('\n'),
+        );
+        if (result.summaryLines.length > 0) {
+          await interaction.followUp(result.summaryLines.join('\n'));
         }
-      } 
+      }
   } else if (interaction.commandName === 'event' && subcommand === 'set') {
     // 管理者権限チェック
     if (!interaction.member?.permissions?.has(PermissionsBitField.Flags.Administrator)) {

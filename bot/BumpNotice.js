@@ -7,7 +7,6 @@ import fetch from 'node-fetch';
 import { EmbedBuilder, Events } from 'discord.js';
 import { calculateCombinationProbability } from './gacha.js';
 import {
-  normalizeCatalog,
   isCatalogFresh,
   rankActiveGachas,
   drawTen,
@@ -23,6 +22,11 @@ import {
   formatTopRate,
   BIRTHDAY_CEILING_SEALS,
 } from './bump-gacha.js';
+import {
+  loadGachaCatalog,
+  emojiForRarity,
+  formatEndAtJst,
+} from './gacha-catalog.js';
 
 // 状態は共有データボリューム（/app/data）に置く。コンテナを再作成しても
 // ここが残るので、再起動時はこの状態から監視・通知を復元する。
@@ -506,38 +510,6 @@ async function runLegacyBumpGacha(mainChannel) {
 
 // --- 2027年シーズン: 実プロセカ連動Bumpガチャ ---
 
-const GACHA_CATALOG_PATH = process.env.BUMP_GACHA_CATALOG_PATH || '/app/assets/gacha-catalog.json';
-let catalogCache = { mtimeMs: null, catalog: null };
-
-// カタログは mtime が変わったときだけ読み直す。読めなければ null
-// （呼び出し側は絵文字抽選へフォールバックし、Bump通知は止めない）。
-function loadGachaCatalog() {
-  try {
-    const stat = fs.statSync(GACHA_CATALOG_PATH);
-    if (catalogCache.mtimeMs === stat.mtimeMs) return catalogCache.catalog;
-    const raw = JSON.parse(fs.readFileSync(GACHA_CATALOG_PATH, 'utf-8'));
-    catalogCache = { mtimeMs: stat.mtimeMs, catalog: normalizeCatalog(raw) };
-    return catalogCache.catalog;
-  } catch (err) {
-    if (err.code !== 'ENOENT') {
-      console.error('❌ ガチャカタログの読み込みに失敗しました:', err);
-    }
-    catalogCache = { mtimeMs: null, catalog: null };
-    return null;
-  }
-}
-
-function emojiForRarity(rarity) {
-  switch (rarity) {
-    case 'rarity_1': return process.env.EMOJI_STAR1 || '☆';
-    case 'rarity_2': return process.env.EMOJI_STAR2 || '★2';
-    case 'rarity_3': return process.env.EMOJI_STAR3 || '★3';
-    // バースデーは星4絵文字が登録されていればそちらで出す。
-    case 'rarity_birthday': return process.env.EMOJI_STAR4 || process.env.EMOJI_BIRTHDAY || '🎂';
-    default: return process.env.EMOJI_STAR4 || '★4';
-  }
-}
-
 // 想いのカケラ・純結晶・ガチャシール・ガチャシール券の絵文字（任意設定）。
 // 未設定なら従来のテキスト表記にフォールバックする。
 function fragmentLabel() {
@@ -569,20 +541,6 @@ function ticketLongLabel(ticketType) {
     ? process.env.EMOJI_TICKET_LIMITED
     : process.env.EMOJI_TICKET_NORMAL;
   return emoji ? `${emoji}${name}` : name;
-}
-
-// 終了日時を JST の M/D HH:mm 形式にする（ヘッダーの分類行用）。
-function formatEndAtJst(endAtMs) {
-  const parts = new Intl.DateTimeFormat('ja-JP', {
-    timeZone: 'Asia/Tokyo',
-    month: 'numeric',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(endAtMs));
-  const get = (type) => parts.find((p) => p.type === type)?.value ?? '';
-  return `${get('month')}/${get('day')} ${get('hour')}:${get('minute')}`;
 }
 
 function formatSettlementLines(events) {
