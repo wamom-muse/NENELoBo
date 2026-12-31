@@ -59,7 +59,10 @@ LIST_CACHE_TTL = float(os.environ.get("LABELING_LIST_CACHE_TTL", "30"))
 
 # ファイル内容キャッシュ（mtime+size が変わるまで再読込しない）
 _hash_cache_file = {"key": None, "name_hash": {}}
-_ranking_cache = {"key": None, "result": None}
+_ranking_cache = {"key": None, "result": None, "checked_at": 0.0}
+# 貢献ランキングは監査ログ全読み集計。そんなに見ない表示なので
+# 1日1回だけ集計し、保存では破棄しない（2026-12-31 本人決定）
+RANKING_CACHE_TTL = float(os.environ.get("LABELING_RANKING_CACHE_TTL", "86400"))
 _titles_cache = {"key": None, "result": None}
 
 _thumb_lock = threading.Lock()
@@ -68,4 +71,7 @@ _thumb_lock = threading.Lock()
 _thumb_semaphore = threading.BoundedSemaphore(2)
 _thumb_inflight = {}  # (dir, name) -> Lock
 _evaluate_cache = {"key": None, "result": None, "checked_at": 0.0}
+# 精度表示も補助表示なので1時間キャッシュ。最新が要るときは
+# リプレイ再計測ボタンが逃げ道になる
+EVALUATE_CACHE_TTL = float(os.environ.get("LABELING_EVALUATE_CACHE_TTL", "3600"))
 _promote_state = {}

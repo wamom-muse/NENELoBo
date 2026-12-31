@@ -337,7 +337,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div id="discarded" style="display:none"></div>
     </div>
     <div id="rankingBox">
-      <h2>貢献ランキング</h2>
+      <h2>貢献ランキング（1日1回更新）</h2>
       <div id="ranking" style="font-size:12px;color:var(--muted);padding:0 4px"></div>
     </div>
   </div>
@@ -644,7 +644,7 @@ function setProgress(labeled, total, extra = '') {
 }
 async function refresh(opts = {}) {
   // light: 保存直後の切り替え用。ランキング・申告・対象外・精度評価は
-  // 重いので通常更新（初期表示と60秒ごとの自動更新）だけに回す
+  // 重いので通常更新（初期表示と30分ごとの自動更新）だけに回す
   if (!opts.light) {
     loadRanking();
     loadNotResult();
@@ -1035,10 +1035,14 @@ async function select(name, opts = {}) {
   // 一覧の再取得はしない（サムネイル再読み込みの原因になる）
 }
 let autoRefreshCount = 0;
+// 自動更新は5分間隔、フル更新（ランキング・申告・精度含む）は
+// 6回に1回（30分ごと）まで落とす。非表示タブでは回さない。
+// 保存直後のrefreshは従来通り即時。
 setInterval(() => {
+  if (document.hidden) return;
   autoRefreshCount += 1;
-  refresh({ light: autoRefreshCount % 5 !== 0 }).catch(() => {});
-}, 60000);
+  refresh({ light: autoRefreshCount % 6 !== 0 }).catch(() => {});
+}, 5 * 60 * 1000);
 // 担当ロックは編集中に定期更新する（15分で切れて他人に回らないように）
 setInterval(() => {
   if (current) api('/api/claims/' + encodeURIComponent(current),
