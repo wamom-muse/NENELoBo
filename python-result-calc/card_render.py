@@ -722,6 +722,9 @@ def _validate_board_payload(payload):
         phase = song.get("phase", "active")
         if phase not in ("active", "final"):
             raise ValueError("phase must be active or final")
+        kind = song.get("kind", "new")
+        if kind not in ("new", "revival"):
+            raise ValueError("kind must be new or revival")
         missing = song.get("missing", [])
         if not isinstance(missing, list) or any(
                 m not in DIFFICULTY_COLORS for m in missing):
@@ -731,6 +734,7 @@ def _validate_board_payload(payload):
             "deadline": _board_text(song.get("deadline"), "deadline", 80),
             "remaining": _board_text(song.get("remaining"), "remaining", 40),
             "phase": phase,
+            "kind": kind,
             "participants": int(_board_number(
                 song.get("participants", 0), "participants")),
             "all_ap_count": int(_board_number(
@@ -856,9 +860,10 @@ def _draw_stacked_bar(img, x, y, width, height, segments, max_points):
                    max_width=max(ex - sx - 8, 24), min_size=13)
 
 
-def _board_badge(draw, right, y, phase):
-    label = "開催中" if phase == "active" else "終了"
-    fill = BOARD_ACCENT if phase == "active" else BOARD_FINAL_FRAME
+REVIVAL_BADGE_FILL = (0xF2, 0x99, 0x4A)
+
+
+def _pill_badge(draw, right, y, label, fill):
     font, stroke = _font(24, True)
     text_w = _text_width(draw, label, font, stroke)
     w = text_w + 36
@@ -866,6 +871,17 @@ def _board_badge(draw, right, y, phase):
     draw.rounded_rectangle([right - w, y, right, y + h], h // 2, fill=fill)
     draw.text((right - w // 2, y + h // 2), label, font=font,
               fill=BAR_TEXT_DARK, anchor="mm", stroke_width=stroke)
+    return w
+
+
+def _board_badge(draw, right, y, phase, kind="new"):
+    label = "開催中" if phase == "active" else "終了"
+    fill = BOARD_ACCENT if phase == "active" else BOARD_FINAL_FRAME
+    w = _pill_badge(draw, right, y, label, fill)
+    if kind == "revival":
+        # 「復刻」バッジを開催中バッジの左へ並べる
+        w += 12 + _pill_badge(draw, right - w - 12, y, "復刻",
+                              REVIVAL_BADGE_FILL)
     return w
 
 
@@ -927,7 +943,7 @@ def _draw_board_block(img, song, mode, y):
     inner_w = width - 48
     has_jacket = _paste_jacket(img, song["jacket"], inner_x, y + 20, 92)
     draw = ImageDraw.Draw(img)
-    badge_w = _board_badge(draw, x + width - 24, y + 20, song["phase"])
+    badge_w = _board_badge(draw, x + width - 24, y + 20, song["phase"], song.get("kind", "new"))
     # ジャケットが表示できないときは枠を出さず、タイトル・メタ情報を
     # 左端から配置する
     text_x = inner_x + 116 if has_jacket else inner_x
@@ -1055,9 +1071,13 @@ def _validate_event_payload(raw):
         if not isinstance(improved, list) or any(
                 m not in DIFFICULTY_COLORS for m in improved):
             raise ValueError("event improved must be a list of difficulties")
+        kind = song.get("kind", "new")
+        if kind not in ("new", "revival"):
+            raise ValueError("event kind must be new or revival")
         normalized.append({
             "title": _board_text(song.get("title"), "event title")
                      or "曲名不明",
+            "kind": kind,
             "deadline": _board_text(song.get("deadline"), "event deadline", 80),
             "remaining": _board_text(song.get("remaining"), "event remaining", 40),
             "rank": rank,
@@ -1146,8 +1166,11 @@ def _apply_event_decoration(img, event):
     # イベント名の行: 左にイベント名、右に開催中バッジ。区切り線なし。
     event_y = top + body.height + event_gap
     _draw_text(draw, (LEFT, event_y), event["name"], 32, TEXT, bold=True,
-               max_width=RIGHT - LEFT - 180)
-    _board_badge(draw, RIGHT, event_y, "active")
+               max_width=RIGHT - LEFT - 300)
+    _board_badge(
+        draw, RIGHT, event_y, "active",
+        "revival" if any(s.get("kind") == "revival"
+                         for s in event["songs"]) else "new")
     y = event_y + event_h
     for index, song in enumerate(event["songs"]):
         if index > 0:
