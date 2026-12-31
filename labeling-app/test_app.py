@@ -172,8 +172,9 @@ class LabelingAppTest(unittest.TestCase):
 
     def test_sync_card_state_endpoint(self):
         # dashboard の card-state のみエントリ用同期エンドポイント
+        import views as labeling_views
         with mock.patch.object(
-                labeling_app, "sync_card_state_edit",
+                labeling_views, "sync_card_state_edit",
                 return_value="ok") as mocked:
             resp = self.client.post("/api/sync-card-state/12345", json={
                 "song_title": "Calc.",
