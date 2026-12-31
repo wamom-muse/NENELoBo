@@ -24,6 +24,7 @@ import {
   formatSongBoardContent,
   formatRankingMessage,
   formatReminderNotice,
+  formatNewSongXpNotice,
   rankingKind,
   CARD_RENDER_REVISION,
 } from './logic.js';
@@ -332,6 +333,38 @@ export function createRankingBoard(ctx) {
     return message;
   }
 
+  /**
+   * 終了時に1回だけ、EXP獲得者をボードチャンネルへまとめて知らせる。
+   * 獲得者がいない（金額0で付与なし含む）場合は投稿しない。
+   * 投稿済みフラグは ranking 側へ永続化し、再実行・再起動で
+   * 二重投稿しない。送信に失敗したら例外を投げて次回再試行する。
+   */
+  async function postNewSongXpNotice(ranking) {
+    if (ranking.xpNoticePostedAt) return;
+    const summary = levelService?.newSongXpSummary
+      ? levelService.newSongXpSummary({
+        guildId: ranking.guildId,
+        rankingId: ranking.id,
+      })
+      : [];
+    const chunks = formatNewSongXpNotice(ranking, summary);
+    if (chunks.length) {
+      const channel = await fetchChannel(boardChannelIdOf(ranking));
+      if (!channel) {
+        throw new Error(
+          `ボードチャンネルが見つかりません: ${boardChannelIdOf(ranking)}`);
+      }
+      for (const chunk of chunks) {
+        await channel.send({
+          content: chunk.content,
+          allowedMentions: { users: chunk.userIds },
+        });
+      }
+    }
+    ranking.xpNoticePostedAt = new Date(nowFn()).toISOString();
+    store.save();
+  }
+
   async function refreshRankings({ force = false } = {}) {
     const state = ensureLoaded();
     const now = nowFn();
@@ -391,6 +424,10 @@ export function createRankingBoard(ctx) {
       try {
         const rows = rankingRowsCache.get(ranking.id) ?? [];
         await updateBoard(ranking, rows, 'final');
+        // 最終ボードの直後にEXP獲得をまとめて知らせる。
+        // 失敗したら finalPostedAt を立てず、次回集計で再試行する
+        // （ボードは内容ハッシュが同じなら編集されない）。
+        await postNewSongXpNotice(ranking);
         ranking.finalPostedAt = new Date(now).toISOString();
         ranking.phase = 'final';
         store.save();
@@ -452,5 +489,5 @@ export function createRankingBoard(ctx) {
     }
   }
 
-  return { resultChannelIdOf, boardChannelIdOf, boardForRanking, boardUrl, myRankRow, aggregateForRanking, activeRankings, resolveDisplayNames, fetchBoardImage, jacketAssetStamp, updateBoard, refreshRankings };
+  return { resultChannelIdOf, boardChannelIdOf, boardForRanking, boardUrl, myRankRow, aggregateForRanking, activeRankings, resolveDisplayNames, fetchBoardImage, jacketAssetStamp, updateBoard, postNewSongXpNotice, refreshRankings };
 }
