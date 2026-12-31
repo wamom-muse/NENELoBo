@@ -342,8 +342,16 @@ def create_app(config=None):
         return redirect(url_for("index"))
 
     # ---- エントリ解決 ----
-    def resolve_authors(entry_list):
-        """author_id 不明のエントリをキャッシュ／Discord APIで特定する。"""
+    def resolve_authors(entry_list, allow_api=True):
+        """author_id 不明のエントリをキャッシュ／Discord APIで特定する。
+
+        allow_api=False では Discord API へ問い合わせず、キャッシュ済み
+        分だけ埋める。台帳再構築は全履歴が対象で、未知authorが上限
+        100件×2トークン分のAPI取得（5並列でも数十秒）になり、通常
+        リクエストまで巻き込んで詰まらせたため（2026-12-31実測）。
+        未知分は通常経路でキャッシュされた後の次回再構築で入る。
+        """
+        cache_map = store.get_author_cache_map()
         pending = []
         for entry in entry_list:
             if entry["author_id"]:
@@ -352,7 +360,7 @@ def create_app(config=None):
             message_id = entry.get("original_message_id") or entry.get("message_id")
             if not channel_id or not message_id:
                 continue
-            cached = store.get_author_cache(channel_id, message_id)
+            cached = cache_map.get((str(channel_id), str(message_id)))
             if cached:
                 if cached["found"] and cached["author_id"]:
                     entry["author_id"] = cached["author_id"]
@@ -362,7 +370,8 @@ def create_app(config=None):
                 fetched_at = entries_mod.parse_datetime(cached["fetched_at"])
                 if fetched_at and fetched_at > datetime.now(timezone.utc) - timedelta(days=1):
                     continue  # 見つからなかった分は1日置いて再試行
-            pending.append((entry, channel_id, message_id))
+            if allow_api:
+                pending.append((entry, channel_id, message_id))
         pending = pending[:AUTHOR_LOOKUP_LIMIT]
         if not pending:
             return
@@ -491,11 +500,18 @@ def create_app(config=None):
             return None
         all_entries = entries_mod.load_entries(
             cfg["images_dir"], cfg["card_state_dir"], song_table=table)
-        resolve_authors(
-            [e for e in all_entries if e.get("kind") in ("solo", "medley")])
+        # 再構築では Discord API を叩かない（resolve_authors 参照）。
+        # author不明のままの分は今回の台帳に入らず、通常経路で
+        # キャッシュされた後の次回再構築で入る
+        targets = [e for e in all_entries
+                   if e.get("kind") in ("solo", "medley")]
+        resolve_authors(targets, allow_api=False)
+        unknown_authors = sum(1 for e in targets if not e.get("author_id"))
         now = datetime.now(timezone.utc)
         for i in range(0, len(all_entries), 500):
             decorate_entries(all_entries[i:i + 500], now)
+            # 裏スレッドが通常リクエストの処理を譲る（GIL/I/O競合対策）
+            time.sleep(0.01)
         rows = best_ledger_mod.build_rows(
             all_entries, table,
             song_ids=best_ledger_mod.load_song_ids(cfg["assets_dir"]),
@@ -506,8 +522,9 @@ def create_app(config=None):
         best_ledger_mod.save_ledger(cfg["best_ledger_path"], ledger)
         ledger_state["ledger"] = ledger
         app.logger.info(
-            "自己ベスト台帳を再構築しました: %d行（元エントリ%d件）",
-            len(rows), len(all_entries))
+            "自己ベスト台帳を再構築しました: %d行（元エントリ%d件、"
+            "author不明で未収録%d件）",
+            len(rows), len(all_entries), unknown_authors)
         return ledger
 
     def run_ledger_rebuild():
@@ -1382,7 +1399,10 @@ def create_app(config=None):
             if any(record_matches(r) for r in records):
                 candidates.append(entry)
 
-        resolve_authors(candidates)
+        # bot は15秒でタイムアウトするので、ここでも Discord API は
+        # 叩かない。期間内の新規投稿は author_id が記録済みで、
+        # 不明分はキャッシュされた後の次回集計で入る
+        resolve_authors(candidates, allow_api=False)
         now = datetime.now(timezone.utc)
         decorate_entries(candidates, now)
 
