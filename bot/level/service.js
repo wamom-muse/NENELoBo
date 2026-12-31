@@ -38,7 +38,10 @@ import {
 aggregateRanking,
 aggregateLabelingRanking,
 buildRankingEmbed,
+cronMatchesJst,
+jstParts,
 labelingWindowDays,
+nextCronRunJst,
 parseAuditLog,
 } from './rankingLogic.js';
 import { createLevelDatabase} from './database.js';
@@ -786,31 +789,21 @@ logger.info(
     timers.ranking = setInterval(async () => {
       if (isRankingProcessing) return;
       const now = new Date();
-      const currentMin = now.getMinutes();
-      const currentHour = now.getHours();
-      const currentDate = now.getDate();
-      const currentMonth = now.getMonth() + 1; // 1-12
-      const currentDay = now.getDay(); // 0(日)-6(土)
+      // cron設定はJST想定。コンテナはUTCのためJSTへ変換して照合する
+      const currentMin = jstParts(now).minute;
 
       rankingConfig.forEach((cfg) => {
         if (!cfg.parsedCron) return;
         const p = cfg.parsedCron;
+        const targetTime = nextCronRunJst(p, now);
+        if (!targetTime) return;
 
-        const targetTime = new Date(now);
-        if (p.hour !== '*') targetTime.setHours(p.hour);
-        if (p.minute !== '*') targetTime.setMinutes(p.minute);
-        targetTime.setSeconds(0);
-        if (targetTime < now) {
-          targetTime.setDate(targetTime.getDate() + 1);
-        }
-
-        const diffMs = targetTime - now;
-        const totalDiffMin = Math.floor(diffMs / (1000 * 60));
+        const totalDiffMin = Math.floor((targetTime - now) / (1000 * 60));
         const hours = Math.floor(totalDiffMin / 60);
         const mins = totalDiffMin % 60;
 
         logger.debug(
-          `[RankingCheck] 次のタスク: ${cfg.title} (予定: ${p.hour}:${p.minute}) - あと ${hours}時間 ${mins}分`,
+          `[RankingCheck] 次のタスク: ${cfg.title} (予定: ${p.hour}:${p.minute} JST) - あと ${hours}時間 ${mins}分`,
         );
       });
 
@@ -818,16 +811,8 @@ logger.info(
       if (currentMin === lastProcessedMin) return;
       lastProcessedMin = currentMin;
 
-      const tasksToRun = rankingConfig.filter((cfg) => {
-        if (!cfg.parsedCron) return false;
-        const p = cfg.parsedCron;
-        const matchMin = p.minute === '*' || p.minute === currentMin;
-        const matchHour = p.hour === '*' || p.hour === currentHour;
-        const matchDate = p.day === '*' || p.day === currentDate;
-        const matchMonth = p.month === '*' || p.month === currentMonth;
-        const matchDay = p.dayOfWeek === '*' || p.dayOfWeek === currentDay;
-        return matchMin && matchHour && matchDate && matchMonth && matchDay;
-      });
+      const tasksToRun = rankingConfig.filter(
+        (cfg) => cronMatchesJst(cfg.parsedCron, now));
 
       if (tasksToRun.length === 0) return;
 
