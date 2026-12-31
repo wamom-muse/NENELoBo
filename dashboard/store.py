@@ -201,6 +201,17 @@ class Store:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_author_cache_map(self):
+        """author_cache 全件を {(channel_id, message_id): row} で返す。
+
+        台帳再構築のように数千件を一括で引く経路用。1件ごとの
+        接続（4900件で約0.5秒）を避ける。
+        """
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM author_cache").fetchall()
+        return {(row["channel_id"], row["message_id"]): dict(row)
+                for row in rows}
+
     def set_author_cache(self, channel_id, message_id, author_id, posted_at,
                          guild_id, found):
         with self._lock, self._connect() as conn:
