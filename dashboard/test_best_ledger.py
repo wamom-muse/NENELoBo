@@ -16,8 +16,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import best_ledger
+import discord_api
 import entries as entries_mod
 from app import create_app
+from store import Store
 
 NOW = datetime(2026, 12, 31, tzinfo=timezone.utc)
 USER = "111111111111111111"
@@ -521,6 +523,102 @@ class InternalApiTest(unittest.TestCase):
                 json={"wait": True}, headers=headers)
             self.assertEqual(resp.get_json()["rows"], 1)
 
+    def test_cultivation_imports_legacy_entries(self):
+        # 投稿者不明・旧チャンネルの過去分が、育成スレッドの
+        # 特定→再構築で台帳に入る。他ギルド・解決不能チャンネルは
+        # 入らない
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("images", "card-states", "assets"):
+                (root / name).mkdir()
+            (root / "assets" / "musics.json").write_text(json.dumps(
+                [{"id": 1, "title": "テスト曲"}], ensure_ascii=False),
+                encoding="utf-8")
+            (root / "assets" / "musicDifficulties.json").write_text(
+                json.dumps([{
+                    "musicId": 1, "musicDifficulty": "master",
+                    "playLevel": 30, "totalNoteCount": 1000}]),
+                encoding="utf-8")
+            (root / "dashboard").mkdir()
+            best_ledger.save_ranking_guilds(
+                root / "dashboard" / "ranking-guilds.json",
+                [{"guild_id": GUILD, "result_channel_id": CHANNEL}])
+
+            def write(name, channel, user, message_id):
+                (root / "images" / name).write_bytes(b"\x89PNG dummy")
+                (root / "images" / (name + ".ocr.json")).write_text(
+                    json.dumps({
+                        "recognized_at": NOW.isoformat(),
+                        "results": [{
+                            "song_title": "テスト曲",
+                            "song_difficulty": "MASTER",
+                            **counts(1000)}],
+                        "discord": {
+                            "channel_id": channel, "guild_id": None,
+                            "message_id": message_id, "author_id": user,
+                            "posted_at": NOW.isoformat(),
+                            "format": "single"},
+                    }, ensure_ascii=False), encoding="utf-8")
+
+            write("old.png", OLD_CHANNEL, None, "900")
+            write("other.png", OTHER_CHANNEL, OTHER, "901")
+            write("gone.png", "999999999999999999", OTHER, "902")
+            channel_calls = []
+
+            def fetch_channel(channel_id, tokens):
+                channel_calls.append(channel_id)
+                if channel_id == OTHER_CHANNEL:
+                    return OTHER_GUILD, True
+                return None, True  # 削除済みチャンネル
+
+            def fetch_author_detailed(channel_id, message_id, tokens):
+                return {
+                    "author_id": USER, "posted_at": NOW.isoformat(),
+                    "guild_id": GUILD}, True
+
+            app = create_app({
+                "images_dir": root / "images",
+                "card_state_dir": root / "card-states",
+                "assets_dir": root / "assets",
+                "db_path": root / "dashboard" / "db.sqlite3",
+                "api_keys_path": root / "api-keys.json",
+                "best_ledger_path": root / "dashboard" / "best-ledger.json",
+                "ranking_guilds_path":
+                    root / "dashboard" / "ranking-guilds.json",
+                "user_directory_path":
+                    root / "dashboard" / "user-directory.json",
+                "best_ledger_autobuild": True,
+                "best_ledger_autobuild_delay_seconds": 0,
+                "best_ledger_cultivation_batch": 100,
+                "best_ledger_cultivation_interval_seconds": 0,
+                "best_ledger_cultivation_call_delay_seconds": 0,
+                "labeling_app_url": "",
+                "dev_login": True,
+                "internal_secret": "test-internal-secret",
+                "fetch_message_author": lambda *a: None,
+                "fetch_message_author_detailed": fetch_author_detailed,
+                "fetch_channel_guild": fetch_channel,
+                "bot_tokens": ["dummy"],
+            })
+            # INFOログが本番でも見える設定になっている
+            import logging
+            self.assertEqual(app.logger.level, logging.INFO)
+            deadline = time.monotonic() + 15
+            ledger = None
+            while time.monotonic() < deadline:
+                ledger = best_ledger.load_ledger(
+                    root / "dashboard" / "best-ledger.json")
+                if ledger and len(ledger["rows"]) == 1:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(ledger)
+            self.assertEqual(len(ledger["rows"]), 1)
+            row = ledger["rows"][0]
+            self.assertEqual(row["channel_id"], OLD_CHANNEL)
+            self.assertEqual(row["guild_id"], GUILD)
+            self.assertEqual(row["user_id"], USER)
+            self.assertIn(OTHER_CHANNEL, channel_calls)
+
     def test_directory_sync_and_query_join(self):
         self.write_result()
         self.internal("/internal/best-ledger/rebuild", {"wait": True})
@@ -598,7 +696,8 @@ class GuildFilterTest(unittest.TestCase):
             entry(image="other.png", guild=OTHER_GUILD,
                   channel=OTHER_CHANNEL),
             # guild_id 欠落でもリザルトチャンネル一致なら入る
-            entry(image="legacy.png", guild=None),
+            # （ギルドが補完され、同一キーなら自己ベスト1行に統合）
+            entry(image="legacy.png", guild=None, user=OTHER),
             # guild_id 欠落でチャンネルも違うものは入らない
             entry(image="legacy-other.png", guild=None,
                   channel=OTHER_CHANNEL),
@@ -623,6 +722,161 @@ class GuildFilterTest(unittest.TestCase):
             best_ledger.normalize_ranking_guilds(
                 [{"guild_id": GUILD, "result_channel_id": CHANNEL}]),
             [{"guild_id": GUILD, "result_channel_id": CHANNEL}])
+
+
+OLD_CHANNEL = "888888888888888888"
+
+
+class ChannelGuildResolutionTest(unittest.TestCase):
+    """旧チャンネル分の取り込み（チャンネル→ギルド解決キャッシュ）。"""
+
+    def build(self, entries, channel_guilds=None, stats=None):
+        return best_ledger.build_rows(
+            entries, SONG_TABLE, SONG_IDS,
+            ranking_guilds=[
+                {"guild_id": GUILD, "result_channel_id": CHANNEL}],
+            channel_guilds=channel_guilds, stats=stats)
+
+    def test_old_channel_record_enters_when_channel_resolved(self):
+        # ギルド欠落・旧チャンネル・投稿者あり（キャッシュ済み想定）
+        stats = {}
+        rows = self.build(
+            [entry(image="old.png", guild=None, channel=OLD_CHANNEL)],
+            channel_guilds={OLD_CHANNEL: GUILD}, stats=stats)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["guild_id"], GUILD)
+        self.assertEqual(rows[0]["channel_id"], OLD_CHANNEL)
+        self.assertEqual(stats, {
+            "unknown_author": 0, "unknown_guild": 0, "other_guild": 0})
+
+    def test_other_guild_old_channel_does_not_enter(self):
+        stats = {}
+        rows = self.build(
+            [entry(image="old.png", guild=None, channel=OLD_CHANNEL)],
+            channel_guilds={OLD_CHANNEL: OTHER_GUILD}, stats=stats)
+        self.assertEqual(rows, [])
+        self.assertEqual(stats["other_guild"], 1)
+
+    def test_unresolved_channel_does_not_enter(self):
+        stats = {}
+        rows = self.build(
+            [entry(image="old.png", guild=None, channel=OLD_CHANNEL)],
+            channel_guilds={}, stats=stats)
+        self.assertEqual(rows, [])
+        self.assertEqual(stats["unknown_guild"], 1)
+
+    def test_unknown_author_counted_in_stats(self):
+        stats = {}
+        rows = self.build(
+            [entry(image="noauthor.png", user=None, guild=None,
+                   channel=OLD_CHANNEL)],
+            channel_guilds={OLD_CHANNEL: GUILD}, stats=stats)
+        self.assertEqual(rows, [])
+        self.assertEqual(stats["unknown_author"], 1)
+
+    def test_attribution_targets(self):
+        targets = best_ledger.attribution_targets([
+            # 投稿者不明・旧チャンネル → author対象（ギルドも一緒に分かる）
+            entry(image="a.png", user=None, guild=None,
+                  channel=OLD_CHANNEL),
+            # 投稿者あり・ギルド不明・旧チャンネル → channel対象
+            entry(image="b.png", guild=None, channel=OLD_CHANNEL),
+            # 他ギルド確定 → 対象外
+            entry(image="c.png", user=None, guild=OTHER_GUILD,
+                  channel=OTHER_CHANNEL),
+            # 解決済みチャンネルが他ギルド → 対象外
+            entry(image="d.png", user=None, guild=None,
+                  channel=OTHER_CHANNEL),
+            # 対象条件を満たさない → 対象外
+            entry(image="e.png", user=None, kind="multi"),
+            entry(image="f.png", user=None, bot="mini"),
+        ], SONG_TABLE, ranking_guilds=[
+            {"guild_id": GUILD, "result_channel_id": CHANNEL}],
+            channel_guilds={OTHER_CHANNEL: OTHER_GUILD})
+        self.assertEqual(targets["author"], [(OLD_CHANNEL, "899")])
+        self.assertEqual(targets["channel"], [OLD_CHANNEL])
+
+
+class DiscordApiResolutionTest(unittest.TestCase):
+    def setUp(self):
+        self.original_request = discord_api._request
+        self.calls = []
+
+    def tearDown(self):
+        discord_api._request = self.original_request
+
+    def stub(self, responses):
+        def fake(method, url, headers=None, data=None, timeout=10):
+            self.calls.append(url)
+            return responses.pop(0)
+        discord_api._request = fake
+
+    def test_fetch_channel_guild(self):
+        self.stub([(200, {"guild_id": GUILD})])
+        self.assertEqual(
+            discord_api.fetch_channel_guild(OLD_CHANNEL, ["t"]),
+            (GUILD, True))
+        # DM等でギルドなしも確定
+        self.stub([(200, {"type": 1})])
+        self.assertEqual(
+            discord_api.fetch_channel_guild(OLD_CHANNEL, ["t"]),
+            (None, True))
+        # 全トークン404＝削除済みチャンネルで確定
+        self.stub([(404, {"code": 10003}), (404, {"code": 10003})])
+        self.assertEqual(
+            discord_api.fetch_channel_guild(OLD_CHANNEL, ["a", "b"]),
+            (None, True))
+        # 403は一時的失敗（再試行可）
+        self.stub([(403, {"code": 50001})])
+        self.assertEqual(
+            discord_api.fetch_channel_guild(OLD_CHANNEL, ["t"]),
+            (None, False))
+
+    def test_fetch_message_author_detailed_definitive(self):
+        # 削除済みメッセージは確定した否定
+        self.stub([(404, {"code": 10008}), (404, {"code": 10008})])
+        result, definitive = discord_api.fetch_message_author_detailed(
+            OLD_CHANNEL, "900", ["a", "b"])
+        self.assertIsNone(result)
+        self.assertTrue(definitive)
+        # 5xxは一時的失敗
+        self.stub([(500, None)])
+        result, definitive = discord_api.fetch_message_author_detailed(
+            OLD_CHANNEL, "900", ["t"])
+        self.assertIsNone(result)
+        self.assertFalse(definitive)
+        # 成功時は投稿者とギルドが返る
+        self.stub([(200, {
+            "guild_id": GUILD,
+            "author": {"id": USER},
+            "timestamp": NOW.isoformat(),
+        })])
+        result, definitive = discord_api.fetch_message_author_detailed(
+            OLD_CHANNEL, "900", ["t"])
+        self.assertEqual(result["author_id"], USER)
+        self.assertEqual(result["guild_id"], GUILD)
+        self.assertTrue(definitive)
+
+
+class AttributionCacheStoreTest(unittest.TestCase):
+    def test_channel_guild_and_author_definitive_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite3")
+            store.set_channel_guild_cache(OLD_CHANNEL, GUILD, True,
+                                          definitive=True)
+            store.set_channel_guild_cache(OTHER_CHANNEL, None, False,
+                                          definitive=True)
+            cache = store.get_channel_guild_cache_map()
+            self.assertEqual(cache[OLD_CHANNEL]["guild_id"], GUILD)
+            self.assertEqual(cache[OLD_CHANNEL]["found"], 1)
+            self.assertEqual(cache[OTHER_CHANNEL]["found"], 0)
+            self.assertEqual(cache[OTHER_CHANNEL]["definitive"], 1)
+            store.set_author_cache(
+                OLD_CHANNEL, "900", None, None, None, False,
+                definitive=True)
+            row = store.get_author_cache(OLD_CHANNEL, "900")
+            self.assertEqual(row["found"], 0)
+            self.assertEqual(row["definitive"], 1)
 
 
 class DirectoryTest(unittest.TestCase):
