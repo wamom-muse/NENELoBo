@@ -37,6 +37,7 @@ import { createLogic} from './logic.js';
 import {
 aggregateRanking,
 aggregateLabelingRanking,
+aggregateNewSongRanking,
 buildRankingEmbed,
 cronMatchesJst,
 isYearlyRanking,
@@ -44,6 +45,7 @@ jstParts,
 labelingWindowDays,
 nextCronRunJst,
 parseAuditLog,
+rankingPeriodKind,
 } from './rankingLogic.js';
 import { createLevelDatabase} from './database.js';
 import { createRankDatabase} from './rankDatabase.js';
@@ -781,6 +783,47 @@ logger.info(
     }
   }
 
+  // 新曲チャレンジ部門: 月間・年間だけ登場。前回発表時刻を
+  // ランキングid別に永続化し、その間の付与記録を集計する。
+  const newSongStatePath = path.join(dataDir, 'new-song-ranking-state.json');
+  function loadNewSongState() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(newSongStatePath, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function saveNewSongState(state) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = `${newSongStatePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+      fs.renameSync(tmp, newSongStatePath);
+    } catch (err) {
+      logger.error('新曲チャレンジ部門の発表時刻の保存に失敗しました:', err.message);
+    }
+  }
+  function newSongTopFor(cfg, announcedAt, limit = 5) {
+    const kind = rankingPeriodKind(cfg);
+    if (kind !== 'monthly' && kind !== 'yearly') return null;
+    try {
+      const state = loadNewSongState();
+      const last = state[cfg.id || cfg.table];
+      let since = last ? new Date(last) : null;
+      if (!since || !Number.isFinite(since.getTime())) {
+        const days = labelingWindowDays(cfg.table || cfg.id);
+        since = new Date(announcedAt.getTime() - days * 24 * 60 * 60 * 1000);
+      }
+      const grants = db.getNewSongXpGrants(
+        since.getTime(), announcedAt.getTime());
+      return aggregateNewSongRanking(grants, { limit });
+    } catch (err) {
+      logger.debug('新曲チャレンジ部門の集計をスキップします:', err.message);
+      return [];
+    }
+  }
+
   function setupRankingTimer() {
     logger.debug('[RankingCheck] スケジューラー設定を開始するよ');
     let lastProcessedMin = -1;
@@ -838,9 +881,11 @@ logger.info(
           const results = aggregateRanking(currentSnap, lastCache, { limit });
           const announcedAt = new Date();
           const labelingTop = labelingTopFor(cfg, announcedAt, limit);
+          const newSongTop = newSongTopFor(cfg, announcedAt, limit);
           const embed = buildRankingEmbed(cfg.title, results, labelingTop, {
             deluxe: yearly,
             announcedAt,
+            newSongTop,
           });
 
           await rankingChannel.send({ embeds: [embed] });
@@ -850,6 +895,11 @@ logger.info(
           const labelingState = loadLabelingState();
           labelingState[cfg.id || cfg.table] = announcedAt.toISOString();
           saveLabelingState(labelingState);
+          if (newSongTop !== null) {
+            const newSongState = loadNewSongState();
+            newSongState[cfg.id || cfg.table] = announcedAt.toISOString();
+            saveNewSongState(newSongState);
+          }
 
           if (cfg.update_db) {
             rankDb.updateCache(cfg.table, currentSnap);
@@ -1423,12 +1473,109 @@ logger.info(
     return { enabled: true, grants };
   }
 
+  // --- 新曲チャレンジEXP（announcement-ranking 機能からの依頼口） ---
+  // 金額は logic.json の newSongXp（既定0で無効）。難易度ごとの
+  // 初投稿と全難易度投稿ボーナスを、付与記録テーブルで
+  // ランキング×ユーザーにつき1回だけに固定する。対象から外れた
+  // 場合の取り消しはしない（付与済みは残す）。
+  function isNewSongXpEnabled(targetGuildId) {
+    const rates = logic.newSongXpRates();
+    return Boolean(
+      started &&
+        db &&
+        String(targetGuildId) === String(guildId) &&
+        (rates.xpPerDifficulty > 0 || rates.allDifficultiesBonusXp > 0),
+    );
+  }
+
+  // entries: [{ userId, postedDifficulties: [難易度...] }]
+  // difficulties: そのランキングの全難易度一覧。
+  // テキストXPとして既存 updateXp 経路を通す（総合増加量にも入る）。
+  // 戻り値 { enabled, grants: [{userId, displayName, xp}] }
+  async function grantNewSongXp({
+    guildId: targetGuildId, rankingId, difficulties, entries,
+  } = {}) {
+    if (!isNewSongXpEnabled(targetGuildId) || !rankingId) {
+      return { enabled: false, grants: [] };
+    }
+    const rates = logic.newSongXpRates();
+    const allDifficulties = [...new Set((difficulties ?? []).map(String))];
+    const guild = client.guilds?.cache?.get?.(String(guildId));
+    if (!guild) return { enabled: false, grants: [] };
+    const grants = [];
+    for (const entry of entries ?? []) {
+      const userId = String(entry?.userId ?? '');
+      if (!userId) continue;
+      const posted = [...new Set(
+        (entry.postedDifficulties ?? []).map(String),
+      )].filter((d) => allDifficulties.includes(d));
+      if (!posted.length) continue;
+      let member = guild.members?.cache?.get?.(userId) ?? null;
+      if (!member) {
+        try {
+          member = await getMemberSafely(guild, userId);
+        } catch (err) {
+          logger.error(
+            `[new-song-xp] メンバー取得に失敗 (${userId}):`,
+            err?.message ?? err,
+          );
+          continue;
+        }
+      }
+      if (!member || member.user?.bot) continue;
+      // 先に付与記録を確定させてからXPを入れる（再集計・再起動で
+      // 二重付与しないことを優先する）。金額0の種別は記録しない
+      // ので、後から金額を設定すれば開催中分から付与される。
+      const grantedAt = Date.now();
+      let xp = 0;
+      if (rates.xpPerDifficulty > 0) {
+        for (const difficulty of posted) {
+          if (db.recordNewSongXpGrant({
+            rankingId, userId, kind: 'difficulty', difficulty,
+            xp: rates.xpPerDifficulty, grantedAt,
+          })) {
+            xp += rates.xpPerDifficulty;
+          }
+        }
+      }
+      if (rates.allDifficultiesBonusXp > 0
+        && allDifficulties.length > 0
+        && allDifficulties.every((d) => posted.includes(d))) {
+        if (db.recordNewSongXpGrant({
+          rankingId, userId, kind: 'bonus', difficulty: '',
+          xp: rates.allDifficultiesBonusXp, grantedAt,
+        })) {
+          xp += rates.allDifficultiesBonusXp;
+        }
+      }
+      if (xp < 1) continue;
+      await updateXp(member, xp, 'text', null);
+      grants.push({
+        userId,
+        displayName:
+          member.displayName ?? member.user?.username ?? member.user?.tag ?? userId,
+        xp,
+      });
+    }
+    if (grants.length > 0) {
+      flushDbQueue();
+      logger.info(
+        `[new-song-xp] 新曲チャレンジEXPを付与: ${grants
+          .map((grant) => `${grant.displayName} +${grant.xp}`)
+          .join(', ')}`,
+      );
+    }
+    return { enabled: true, grants };
+  }
+
   return {
     start,
     stop,
     shutdown,
     isPomodoroXpEnabled,
     grantPomodoroXp,
+    isNewSongXpEnabled,
+    grantNewSongXp,
     // テスト・確認用
     flushDbQueue,
     activeVoiceUsers,
