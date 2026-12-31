@@ -5,6 +5,7 @@ import {
   bandRatio,
   difficultyCap,
   difficultyPoints,
+  fallbackDisplayName,
   maxPoints,
   formatRankingMessage,
   parseSongAnnouncementTitle,
@@ -19,6 +20,18 @@ test('楽曲追加タイトルから曲名を取り出す', () => {
   );
   assert.equal(parseSongAnnouncementTitle('イベント「x」開催！'), null);
   assert.equal(parseSongAnnouncementTitle('楽曲「」追加！'), null);
+});
+
+test('脱退済み表示名はIDハッシュで安定している', () => {
+  // dashboard 側 best_ledger.fallback_display_name と同じ値
+  assert.equal(
+    fallbackDisplayName('111111111111111111'), 'セカイの住人#2698');
+  assert.equal(
+    fallbackDisplayName('111111111111111111'),
+    fallbackDisplayName('111111111111111111'));
+  assert.notEqual(
+    fallbackDisplayName('111111111111111111'),
+    fallbackDisplayName('222222222222222222'));
 });
 
 test('期間は公開日から数えて7日目の23:59 JSTまで', () => {
