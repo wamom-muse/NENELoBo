@@ -130,6 +130,10 @@ export function createTempChannelAccess(ctx) {
   ) {
     const map = overwriteMap();
     const access = setup?.access ?? 'inherit';
+    // 所有者・参加者は連携アカウント全員へ展開する（サブ垢で入っても
+    // メイン垢で入れる・鍵付きでも締め出されないように）。
+    const ownerIds = ownerId ? ctx.identity.expandUserIds([ownerId]) : [];
+    const expandedParticipantIds = ctx.identity.expandUserIds(participantIds);
     if (access === 'inherit') {
       for (const overwrite of channelOverwrites(triggerChannel)) {
         map.addRaw(overwrite);
@@ -145,8 +149,8 @@ export function createTempChannelAccess(ctx) {
     if (setup?.staffRoleId) {
       map.add(setup.staffRoleId, OverwriteType.Role, [...VOICE_ACCESS_FLAGS, P.MoveMembers]);
     }
-    if (ownerId) {
-      map.add(ownerId, OverwriteType.Member, VOICE_ACCESS_FLAGS);
+    for (const id of ownerIds) {
+      map.add(id, OverwriteType.Member, VOICE_ACCESS_FLAGS);
     }
     const bot = botOverwrites(guild);
     map.add(bot.id, bot.type, [...bot.allow, P.Connect, P.Speak]);
@@ -157,10 +161,10 @@ export function createTempChannelAccess(ctx) {
     }
     if (locked) {
       const except = new Set(
-        [bot.id, ownerId, setup?.staffRoleId, ...participantIds, ...ctx.ttsBotUserIds].filter(Boolean),
+        [bot.id, ...ownerIds, setup?.staffRoleId, ...expandedParticipantIds, ...ctx.ttsBotUserIds].filter(Boolean),
       );
       map.denyConnectExcept(except);
-      for (const userId of participantIds) {
+      for (const userId of expandedParticipantIds) {
         map.add(userId, OverwriteType.Member, VOICE_ACCESS_FLAGS);
       }
     }

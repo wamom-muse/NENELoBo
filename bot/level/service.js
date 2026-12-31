@@ -49,6 +49,7 @@ rankingPeriodKind,
 } from './rankingLogic.js';
 import { createLevelDatabase} from './database.js';
 import { createRankDatabase} from './rankDatabase.js';
+import { createNoopIdentity } from '../identity/service.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const KEEP_DAYS = 4;
@@ -65,6 +66,12 @@ const shutdownFlagPath = path.join(dataDir, 'normal_shutdown.flag');
 logger.setLevel(config.logLevel || 'INFO');
 
 const logic = createLogic(path.join(dataDir, 'config', 'logic.json'));
+
+// アカウント統合。EXPは代表IDの行だけに集約する（未注入時は全員単独）。
+const identity = deps.identity ?? createNoopIdentity();
+const primaryOf = (userId) => identity.resolvePrimary(String(userId));
+const linkedIdsOf = (userId) => identity.linkedUserIds(String(userId));
+let linkListenerRegistered = false;
 
 const activeVoiceUsers = new Map();
 const userCache = new Map();
@@ -209,26 +216,57 @@ data.pendingXp += gain;
 }
 }
 
-// 追跡中ユーザーの区間を現在時刻で区切り、保存済みレートで精算してから
-// 次の区間のレートを現在の状態で再計算する。
-function settleAndRefreshRate(userId, member, now) {
-const data = activeVoiceUsers.get(userId);
-if (!data) return;
+// ボイスXP追跡は代表IDキーで1人分だけ持つ。data.members は在室中の
+// 連携アカウント（userId -> {member, channelId, rate}）で、data.rate は
+// その最大値。同時に両アカウントがVCにいても1人分だけ数える。
+function voiceRateOf(member) {
+return logic.calculateVoiceXpRate(member, linkedIdsOf(member.id));
+}
+
+// 在室中アカウントのレートを現在の状態で再計算し、代表レート（最大）を
+// data へ反映する。VCからいなくなったアカウントは members から外す。
+// 戻り値は残っているアカウント数。
+function refreshVoiceEntry(data) {
+let best = null;
+for (const [memberId, info] of data.members) {
+const member = info.member;
+if (!member?.voice?.channelId) {
+data.members.delete(memberId);
+continue;
+}
+info.channelId = member.voice.channelId;
+info.rate = voiceRateOf(member);
+if (!best || info.rate > best.rate) best = info;
+}
+if (best) {
+data.member = best.member;
+data.channelId = best.channelId;
+data.rate = best.rate;
+} else {
+data.rate = 0;
+}
+return data.members.size;
+}
+
+// 追跡中ユーザーの区間を現在時刻で区切り、保存済みレートで精算する。
+function settleVoiceEntry(data, now) {
 settleVoiceXp(data, now - data.joinTime);
 data.joinTime = now;
-if (member) {
-data.member = member;
-data.channelId = member.voice.channelId;
-data.rate = logic.calculateVoiceXpRate(member);
 }
+
+function settleAndRefreshEntry(data, now) {
+settleVoiceEntry(data, now);
+refreshVoiceEntry(data);
 }
 
 async function updateXp(member, addedXp, mode = 'text', originChannel = null, timestamp = null) {
 if (addedXp < 1) return;
-const userId = member.id;
+// サブ垢で稼いでも代表IDの行に入る
+const userId = primaryOf(member.id);
 
 try {
 let userData = getCache(userId) || db.getUser(userId);
+userData.user_id = userId;
 
 const oldLvl = mode === 'text'? userData.t_lvl: userData.v_lvl;
 const oldTotalLvl = userData.t_lvl + userData.v_lvl;
@@ -313,12 +351,25 @@ async function executeRewardActions(member, cfg, originChannel) {
 if (!cfg) return;
 const logContext = `[User: ${member.user.tag} (${member.id})]`;
 
+// ロールは連携全アカウントへ付与/剥奪する（どちらのアカウントでも
+// 同じレベル報酬を持てるように）。通知は行動したアカウントへ1回だけ。
+const targetMembers = [member];
+for (const linkedId of linkedIdsOf(member.id)) {
+if (linkedId === String(member.id)) continue;
+let linkedMember = member.guild?.members?.cache?.get?.(linkedId) ?? null;
+if (!linkedMember && member.guild) {
+linkedMember = await getMemberSafely(member.guild, linkedId).catch(() => null);
+}
+if (linkedMember && !linkedMember.user?.bot) targetMembers.push(linkedMember);
+}
+
 // 1. ロールの剥奪
 if (cfg.remove_roles?.length) {
+for (const targetMember of targetMembers) {
 for (const rId of cfg.remove_roles) {
 try {
-if (member.roles.cache.has(rId)) {
-await member.roles.remove(rId);
+if (targetMember.roles.cache.has(rId)) {
+await targetMember.roles.remove(rId);
 await sleep(300); // API保護のための短い待機
 }
 } catch (err) {
@@ -328,18 +379,21 @@ notifyAdmin(msg, logContext);
 }
 }
 }
+}
 // 2. ロールの付与
 if (cfg.add_roles?.length) {
+for (const targetMember of targetMembers) {
 for (const rId of cfg.add_roles) {
 try {
-if (!member.roles.cache.has(rId)) {
-await member.roles.add(rId);
+if (!targetMember.roles.cache.has(rId)) {
+await targetMember.roles.add(rId);
 await sleep(300);
 }
 } catch (err) {
 const msg = `ロール付与失敗: ${err.message}`;
 logger.error(`${logContext} ${msg}`);
 notifyAdmin(msg, logContext);
+}
 }
 }
 }
@@ -391,28 +445,23 @@ data.joinTime = now;
 if (elapsedMs <= 0) return;
 
 try {
-const member = await getMemberSafely(guild, userId);
-
-if (!member) {
-logger.warn(`[Voice] ${userId} が見つからないため削除したよ。`);
-activeVoiceUsers.delete(userId);
-return;
+// メンバーオブジェクトをキャッシュの最新へ寄せてから精算する
+for (const [memberId, info] of data.members) {
+const cached = guild.members?.cache?.get?.(memberId);
+if (cached) info.member = cached;
 }
 
 settleVoiceXp(data, elapsedMs);
+const remaining = refreshVoiceEntry(data);
 
-if (data.pendingXp >= 1) {
+if (data.pendingXp >= 1 && data.member) {
 const xpToSave = Math.floor(data.pendingXp);
-await updateXp(member, xpToSave, 'voice', null);
+await updateXp(data.member, xpToSave, 'voice', null);
 data.pendingXp -= xpToSave;
 }
 
-if (!member.voice.channelId) {
+if (remaining === 0) {
 activeVoiceUsers.delete(userId);
-} else {
-data.channelId = member.voice.channelId;
-data.member = member;
-data.rate = logic.calculateVoiceXpRate(member);
 }
 } catch (err) {
 logger.error(
@@ -451,8 +500,11 @@ continue;
 logger.debug(`処理中ロール: ${role.name} (${reward.min}位〜${reward.max}位)`);
 
 const currentHolders = role.members;
+// ランキング行は代表ID。ロールは連携全アカウントへ付ける
 const targetUserIds = new Set(
-topList.slice(reward.min - 1, reward.max).map((item) => item.user_id),
+topList
+.slice(reward.min - 1, reward.max)
+.flatMap((item) => linkedIdsOf(item.user_id)),
 );
 
 logger.info(
@@ -592,9 +644,34 @@ let deleteCount = 0;
 
 for (const rawUser of allUsers) {
 const userId = rawUser.user_id;
+// サブ垢の行は代表へ集約済み（0化）なので対象外
+if (primaryOf(userId) !== String(userId)) continue;
 
+const presentIds = [];
+for (const linkedId of linkedIdsOf(userId)) {
 try {
-await guild.members.fetch(userId);
+await guild.members.fetch(linkedId);
+presentIds.push(linkedId);
+} catch (err) {
+if (!(err.code === 10007 || err.status === 404)) {
+logger.error(
+`❌ ユーザー ${linkedId} の生存確認中に予期せぬエラーが発生したよ:`,
+err,
+);
+}
+}
+await sleep(200); // 生存確認APIの連打を抑える
+}
+
+if (presentIds.length === 0) {
+logger.warn(
+`👤 ユーザー ${userId} は退会済みのため、データベースから削除します。`,
+);
+db.deleteUser(userId);
+userCache.delete(userId);
+deleteCount++;
+continue;
+}
 
 const userData = {
 userId,
@@ -608,25 +685,10 @@ if (userData.t_lvl + userData.v_lvl < 10) continue;
 
 const expectedRoles = getExpectedRoles(userData);
 if (expectedRoles.length > 0) {
-usersToFix.push({ userId: userData.userId, rolesToAdd: expectedRoles});
-}
-} catch (err) {
-if (err.code === 10007 || err.status === 404) {
-logger.warn(
-`👤 ユーザー ${userId} は退会済みのため、データベースから削除します。`,
-);
-db.deleteUser(userId);
-userCache.delete(userId);
-deleteCount++;
-} else {
-logger.error(
-`❌ ユーザー ${userId} の生存確認中に予期せぬエラーが発生したよ:`,
-err,
-);
+for (const presentId of presentIds) {
+usersToFix.push({ userId: presentId, rolesToAdd: expectedRoles});
 }
 }
-
-await sleep(200); // 生存確認APIの連打を抑える
 }
 
 logger.info(`扫 今回は合計 ${deleteCount} 件の退会済みデータを削除したよ。`);
@@ -817,7 +879,10 @@ logger.info(
       }
       const grants = db.getNewSongXpGrants(
         since.getTime(), announcedAt.getTime());
-      return aggregateNewSongRanking(grants, { limit });
+      return aggregateNewSongRanking(
+        grants.map((grant) => ({ ...grant, user_id: primaryOf(grant.user_id) })),
+        { limit },
+      );
     } catch (err) {
       logger.debug('新曲チャレンジ部門の集計をスキップします:', err.message);
       return [];
@@ -924,7 +989,11 @@ logger.info(
       const allUsers = db.getAllUsersXp();
       for (const user of allUsers) {
         if (user.last_message_at) {
-          lastMessageTimes.set(user.user_id, parseInt(user.last_message_at));
+          const primaryId = primaryOf(user.user_id);
+          const lastAt = parseInt(user.last_message_at);
+          if (!lastMessageTimes.has(primaryId) || lastMessageTimes.get(primaryId) < lastAt) {
+            lastMessageTimes.set(primaryId, lastAt);
+          }
         }
       }
       if (lastMessageTimes.size >= 1) {
@@ -992,17 +1061,22 @@ logger.info(
         const member = voiceState.member;
         const channelId = voiceState.channelId;
         if (member && !member.user.bot && channelId) {
-          const userId = member.id;
-          if (!activeVoiceUsers.has(userId)) {
-            activeVoiceUsers.set(userId, {
+          const primaryId = primaryOf(member.id);
+          let entry = activeVoiceUsers.get(primaryId);
+          if (!entry) {
+            entry = {
               joinTime: Date.now(),
               pendingXp: 0.0,
               member,
               channelId,
-              rate: logic.calculateVoiceXpRate(member),
-            });
+              rate: 0,
+              members: new Map(),
+            };
+            activeVoiceUsers.set(primaryId, entry);
             scanCount++;
           }
+          entry.members.set(String(member.id), { member, channelId, rate: 0 });
+          refreshVoiceEntry(entry);
         }
       });
       if (scanCount >= 1) {
@@ -1023,9 +1097,8 @@ logger.info(
       const member = newState.member;
       if (!member || member.user.bot) return;
 
-      const userId = member.id;
+      const primaryId = primaryOf(member.id);
       const now = Date.now();
-      const guild = newState.guild;
 
       const isJoined = !oldState.channelId && newState.channelId;
       const isLeft = oldState.channelId && !newState.channelId;
@@ -1048,40 +1121,65 @@ logger.info(
         [oldState.channelId, newState.channelId].filter(Boolean),
       );
       for (const [trackedId, data] of activeVoiceUsers) {
-        if (trackedId === userId) continue;
-        if (!affectedChannelIds.has(data.channelId)) continue;
-        const trackedMember = guild.members.cache.get(trackedId) || data.member;
-        settleAndRefreshRate(trackedId, trackedMember, now);
+        if (trackedId === primaryId) continue;
+        const affected = [...data.members.values()].some((info) =>
+          affectedChannelIds.has(info.channelId),
+        );
+        if (!affected) continue;
+        settleAndRefreshEntry(data, now);
       }
 
+      let data = activeVoiceUsers.get(primaryId);
+
       if (isJoined) {
-        activeVoiceUsers.set(userId, {
-          joinTime: now,
-          pendingXp: 0.0,
+        if (!data) {
+          data = {
+            joinTime: now,
+            pendingXp: 0.0,
+            member,
+            channelId: newState.channelId,
+            rate: 0,
+            members: new Map(),
+          };
+          activeVoiceUsers.set(primaryId, data);
+        } else {
+          // 連携アカウントが既に在室中。区間を切ってから合流させる
+          // （レートは最大値で1人分だけ数える）。
+          settleVoiceEntry(data, now);
+        }
+        data.members.set(String(member.id), {
           member,
           channelId: newState.channelId,
-          rate: logic.calculateVoiceXpRate(member),
+          rate: 0,
         });
+        refreshVoiceEntry(data);
         logger.debug(`[Voice:Join] ${member.user.tag} が参加したよ。追跡を開始するね。`);
         return;
       }
 
-      const data = activeVoiceUsers.get(userId);
       if (!data) return;
 
-      settleVoiceXp(data, now - data.joinTime);
-      data.joinTime = now;
+      settleVoiceEntry(data, now);
 
       if (isLeft) {
-        logger.debug(`[Voice:Leave] ${data.member.user.tag} が退出したよ。最終精算に入るね。`);
-        if (data.pendingXp >= 1) {
-          await updateXp(data.member, data.pendingXp, 'voice', null);
+        data.members.delete(String(member.id));
+        if (data.members.size === 0) {
+          logger.debug(`[Voice:Leave] ${member.user.tag} が退出したよ。最終精算に入るね。`);
+          if (data.pendingXp >= 1) {
+            await updateXp(member, data.pendingXp, 'voice', null);
+          }
+          activeVoiceUsers.delete(primaryId);
+        } else {
+          // 連携アカウントが残っているので追跡は継続する
+          refreshVoiceEntry(data);
         }
-        activeVoiceUsers.delete(userId);
       } else {
-        data.member = member;
-        data.channelId = newState.channelId;
-        data.rate = logic.calculateVoiceXpRate(member);
+        data.members.set(String(member.id), {
+          member,
+          channelId: newState.channelId,
+          rate: 0,
+        });
+        refreshVoiceEntry(data);
       }
     } catch (err) {
       logger.error(`[VoiceStateUpdate Error] ${err.message}`);
@@ -1094,7 +1192,8 @@ logger.info(
 
     try {
       const now = Date.now();
-      const lastTime = lastMessageTimes.get(message.author.id) || 0;
+      const primaryId = primaryOf(message.author.id);
+      const lastTime = lastMessageTimes.get(primaryId) || 0;
       const hasMedia =
         (message.attachments?.size ?? 0) > 0 || (message.stickers?.size ?? 0) > 0;
       const addedXp = logic.calculateTextXp(message.content.length, lastTime, now, {
@@ -1102,7 +1201,7 @@ logger.info(
       });
       if (addedXp < 1) return;
 
-      lastMessageTimes.set(message.author.id, now);
+      lastMessageTimes.set(primaryId, now);
       await updateXp(message.member, addedXp, 'text', message.channel, now);
     } catch (err) {
       logger.error(`[MessageCreate Error] ${err.message}`);
@@ -1129,7 +1228,7 @@ logger.info(
       });
 
       try {
-        const userId = targetUser.id;
+        const userId = primaryOf(targetUser.id);
 
         let data = getCache(userId);
         if (!data) {
@@ -1363,6 +1462,66 @@ logger.info(
   const onSigint = () => shutdown('SIGINT');
   const onSigterm = () => shutdown('SIGTERM');
 
+  // アカウント統合: サブ垢のEXPを代表IDへ寄せる（部門ごとに大きい方）。
+  // 連携確定時（リスナー）と起動時（level無効中に連携された分の回収）の
+  // 両方から呼ばれ、冪等に再実行できる。
+  function mergeLinkedAccounts(primaryId, subId) {
+    if (!db) return null;
+    // 未書き込みのXPを先にDBへ刻んでからマージする
+    flushDbQueue();
+    const merged = db.mergeLinkedUser(
+      primaryId,
+      subId,
+      (xp) => logic.calcLevelInfo(xp).lvl,
+    );
+    for (const id of [String(primaryId), String(subId)]) {
+      userCache.delete(id);
+      dbUpdateQueue.delete(id);
+    }
+    const lastCandidates = [
+      lastMessageTimes.get(String(primaryId)),
+      lastMessageTimes.get(String(subId)),
+      merged?.last_message_at != null ? parseInt(merged.last_message_at) : null,
+    ].filter((value) => Number.isFinite(value));
+    if (lastCandidates.length) {
+      lastMessageTimes.set(String(primaryId), Math.max(...lastCandidates));
+    }
+    lastMessageTimes.delete(String(subId));
+
+    // ボイス追跡中なら代表キーへ1本化する（連携前から両方在室していた場合）
+    const now = Date.now();
+    const primaryEntry = activeVoiceUsers.get(String(primaryId));
+    const subEntry = activeVoiceUsers.get(String(subId));
+    if (subEntry && subEntry !== primaryEntry) {
+      settleVoiceEntry(subEntry, now);
+      if (primaryEntry) {
+        settleVoiceEntry(primaryEntry, now);
+        for (const [memberId, info] of subEntry.members) {
+          primaryEntry.members.set(memberId, info);
+        }
+        primaryEntry.pendingXp += subEntry.pendingXp;
+        refreshVoiceEntry(primaryEntry);
+      } else {
+        activeVoiceUsers.set(String(primaryId), subEntry);
+      }
+      activeVoiceUsers.delete(String(subId));
+    }
+    logger.info(
+      `[identity] EXPを代表 ${primaryId} へ統合したよ（部門ごとに大きい方）`,
+    );
+    return merged;
+  }
+
+  function mergeAllLinkedAccounts() {
+    for (const group of identity.allGroups()) {
+      for (const memberId of group.memberIds) {
+        if (memberId !== group.primaryId) {
+          mergeLinkedAccounts(group.primaryId, memberId);
+        }
+      }
+    }
+  }
+
   function start() {
     if (started) return;
     started = true;
@@ -1371,6 +1530,23 @@ logger.info(
     db = createLevelDatabase(path.join(dataDir, 'level_system.db'));
     rankDb = createRankDatabase(path.join(dataDir, 'ranking.db'));
     logger.info('DB接続・初期化完了');
+
+    // level無効中に連携された分のEXPマージを回収し、以後の連携にも追随する
+    try {
+      mergeAllLinkedAccounts();
+    } catch (err) {
+      logger.error('[identity] 起動時EXP統合に失敗:', err);
+    }
+    if (!linkListenerRegistered) {
+      linkListenerRegistered = true;
+      identity.addLinkListener(({ primaryId, subId }) => {
+        try {
+          mergeLinkedAccounts(primaryId, subId);
+        } catch (err) {
+          logger.error('[identity] EXP統合に失敗:', err);
+        }
+      });
+    }
 
     reloadRankingRewards();
 
@@ -1439,9 +1615,16 @@ logger.info(
     const guild = client.guilds?.cache?.get?.(String(guildId));
     if (!guild) return { enabled: false, grants: [] };
     const grants = [];
+    // 連携アカウントが両方参加していても1人分だけ（大きい方を採用）
+    const byPrimary = new Map();
     for (const entry of entries ?? []) {
       const xp = logic.calculatePomodoroXp(entry?.focusSeconds);
       if (xp < 1) continue;
+      const primaryId = primaryOf(entry?.userId ?? '');
+      const existing = byPrimary.get(primaryId);
+      if (!existing || xp > existing.xp) byPrimary.set(primaryId, { entry, xp });
+    }
+    for (const { entry, xp } of byPrimary.values()) {
       let member = guild.members?.cache?.get?.(String(entry.userId)) ?? null;
       if (!member) {
         try {
@@ -1531,7 +1714,7 @@ logger.info(
       if (rates.xpPerDifficulty > 0) {
         for (const difficulty of posted) {
           if (db.recordNewSongXpGrant({
-            rankingId, userId, kind: 'difficulty', difficulty,
+            rankingId, userId: primaryOf(userId), kind: 'difficulty', difficulty,
             xp: rates.xpPerDifficulty, grantedAt,
           })) {
             xp += rates.xpPerDifficulty;
@@ -1542,7 +1725,7 @@ logger.info(
         && allDifficulties.length > 0
         && allDifficulties.every((d) => posted.includes(d))) {
         if (db.recordNewSongXpGrant({
-          rankingId, userId, kind: 'bonus', difficulty: '',
+          rankingId, userId: primaryOf(userId), kind: 'bonus', difficulty: '',
           xp: rates.allDifficultiesBonusXp, grantedAt,
         })) {
           xp += rates.allDifficultiesBonusXp;
@@ -1580,7 +1763,7 @@ logger.info(
     }
     const byUser = new Map();
     for (const grant of db.getNewSongXpGrantsForRanking(rankingId)) {
-      const userId = String(grant.user_id);
+      const userId = primaryOf(grant.user_id);
       const row = byUser.get(userId)
         ?? { userId, xp: 0, difficultyCount: 0, bonus: false };
       row.xp += grant.xp;
@@ -1604,6 +1787,8 @@ logger.info(
     newSongXpSummary,
     // テスト・確認用
     flushDbQueue,
+    mergeLinkedAccounts,
+    mergeAllLinkedAccounts,
     activeVoiceUsers,
     get db() { return db; },
     get rankDb() { return rankDb; },

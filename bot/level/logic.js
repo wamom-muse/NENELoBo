@@ -146,16 +146,20 @@ export function createLogic(configPath) {
     return Math.round(charPoints * timeMultiplier);
   }
 
-  function calculateVoiceXpRate(member) {
+  // excludeUserIds はアカウント統合の連携アカウント。同一人物の
+  // 別アカウントは「周囲の人間」に数えない（メイン+サブだけのVCを
+  // ぼっち判定にするため）。
+  function calculateVoiceXpRate(member, excludeUserIds = []) {
     const { intervalSeconds, rates } = config.voiceXp;
     const perSecond = (xpPerInterval) => xpPerInterval / intervalSeconds;
 
     const channel = member.voice.channel;
     if (!channel) return 0;
 
+    const excluded = new Set([...excludeUserIds].map(String));
     // 1. 周囲の「人間」の状態を取得（Botは人数に数えない）
     const others = channel.members.filter(
-      (m) => !m.user.bot && m.id !== member.id,
+      (m) => !m.user.bot && m.id !== member.id && !excluded.has(String(m.id)),
     );
 
     // 2. 人間が自分1人だけ（他はBotだけ）なら、ミュート/デフ状態に

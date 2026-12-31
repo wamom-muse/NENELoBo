@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ChannelType, PermissionFlagsBits } from 'discord.js';
 import { createTempChannelsService } from './service.js';
+import { createIdentityService } from '../identity/service.js';
 
 const P = PermissionFlagsBits;
 let channelSeq = 1000;
@@ -131,7 +132,7 @@ class FakeMember {
   }
 }
 
-function makeWorld(ttsLink = null) {
+function makeWorld(ttsLink = null, extraDeps = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'temp-channels-test-'));
   const guild = {
     id: 'guild1',
@@ -211,6 +212,7 @@ function makeWorld(ttsLink = null) {
       registerGuildCommands: async () => {},
       emptyGraceMs: 0,
       ...(ttsLink ? { ttsLink } : {}),
+      ...extraDeps,
     },
   );
   service.store.load();
@@ -934,5 +936,109 @@ test('部屋照会口: getTempVoiceRoom/listTempVoiceRoomsは生成部屋だけ�
   } finally {
     service.stop();
     fs.rmSync(world.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('一時VC アカウント統合: サブ垢入室でメイン垢も聞き専・所有者扱い、1人1部屋', async () => {
+  const identityDir = fs.mkdtempSync(path.join(os.tmpdir(), 'identity-test-'));
+  const identityClient = new EventEmitter();
+  identityClient.isReady = () => false;
+  identityClient.guilds = { cache: new Map() };
+  const identity = createIdentityService(
+    identityClient,
+    { dataDir: identityDir, guildIds: [], token: 't', clientId: '111' },
+    { registerGuildCommands: async () => {} },
+  );
+  identity.store.load();
+  // user1 = メイン、user2 = サブ
+  const started = identity.startLink('user1');
+  assert.equal(identity.confirmLink('user2', started.code).ok, true);
+
+  const world = makeWorld(null, { identity });
+  const { service, members, trigger } = world;
+  try {
+    await setupTempVoice(world, { mode: 'owner' });
+
+    // サブ垢で入口に入ると部屋ができ、所有者は代表（メイン）で記録される
+    await joinVoice(world, members.user2, trigger);
+    const rooms = Object.entries(service.state.tempVoices);
+    assert.equal(rooms.length, 1);
+    const [roomId, record] = rooms[0];
+    const room = world.guild.channels.cache.get(roomId);
+    assert.equal(record.ownerId, 'user1');
+    // 聞き専はメイン垢・サブ垢どちらでも見られる
+    const text = world.guild.channels.cache.get(record.textChannelId);
+    const textIds = text.createOptions.permissionOverwrites.map((o) => o.id);
+    assert.ok(textIds.includes('user1'), 'メイン垢にも聞き専アクセス');
+    assert.ok(textIds.includes('user2'), 'サブ垢にも聞き専アクセス');
+    // VC自体も両アカウント入れる
+    const roomIds = room.createOptions.permissionOverwrites.map((o) => o.id);
+    assert.ok(roomIds.includes('user1') && roomIds.includes('user2'));
+
+    // メイン垢が入口に入っても2部屋目は作られず、同じ部屋へ移動する
+    await joinVoice(world, members.user1, trigger);
+    assert.equal(Object.keys(service.state.tempVoices).length, 1);
+    assert.equal(members.user1.voice.channelId, roomId);
+
+    // サブ垢からでも所有者操作できる
+    const rename = fakeInteraction(world, {
+      member: members.user2,
+      channel: text,
+      commandName: 'temp-voice',
+      subcommand: 'rename',
+      options: { name: '統合部屋' },
+    });
+    await service.handleInteraction(rename);
+    assert.equal(room.name, '統合部屋');
+
+    // 鍵をかけても連携アカウントは締め出されない
+    const lock = fakeInteraction(world, {
+      member: members.user1,
+      channel: text,
+      commandName: 'temp-voice',
+      subcommand: 'lock',
+    });
+    await service.handleInteraction(lock);
+    const lockedOverwrites = room.overwriteSets.at(-1);
+    for (const id of ['user1', 'user2']) {
+      const entry = lockedOverwrites.find((o) => o.id === id);
+      assert.ok(entry?.allow.includes(P.Connect), `${id} は鍵付きでも接続できる`);
+    }
+
+    // メイン垢が抜けてもサブ垢が残っていれば所有権は移らず、聞き専も剥奪されない
+    await leaveVoice(world, members.user1);
+    assert.equal(service.state.tempVoices[roomId].ownerId, 'user1');
+    assert.equal(room.deleted, false);
+    assert.equal(
+      text.overwriteEdits.filter((edit) => edit.options === null).length,
+      0,
+      '連携アカウント在室中は聞き専アクセスを剥奪しない',
+    );
+
+    // 全員抜けたら部屋ごと消える
+    await leaveVoice(world, members.user2);
+    assert.equal(room.deleted, true);
+
+    // 他人の部屋では、連携アカウントが誰も残らなければ両方とも剥奪される
+    await joinVoice(world, members.staff, trigger);
+    const [staffRoomId, staffRecord] = Object.entries(service.state.tempVoices)[0];
+    const staffRoom = world.guild.channels.cache.get(staffRoomId);
+    const staffText = world.guild.channels.cache.get(staffRecord.textChannelId);
+    await joinVoice(world, members.user2, staffRoom);
+    assert.ok(
+      staffText.overwriteEdits.some(
+        (edit) => edit.targetId === 'user1' && edit.options?.ViewChannel === true,
+      ),
+      'サブ垢入室でメイン垢にも聞き専アクセスが付く',
+    );
+    await leaveVoice(world, members.user2);
+    const revokedIds = staffText.overwriteEdits
+      .filter((edit) => edit.options === null)
+      .map((edit) => edit.targetId);
+    assert.ok(revokedIds.includes('user1') && revokedIds.includes('user2'));
+  } finally {
+    service.stop();
+    fs.rmSync(world.dataDir, { recursive: true, force: true });
+    fs.rmSync(identityDir, { recursive: true, force: true });
   }
 });

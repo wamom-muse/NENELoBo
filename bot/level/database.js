@@ -195,6 +195,67 @@ export function createLevelDatabase(dbPath) {
       `).all(sinceMs, untilMs);
     },
 
+    /**
+     * アカウント統合: サブ垢のEXPを代表IDの行へ寄せる。
+     * 部門ごとに大きい方を残す（合算しない）。レベルは calcLevel で
+     * 再計算し、last_message_at は新しい方、サブ側の行は0に戻す。
+     * 新曲チャレンジEXPの付与記録も代表IDへ移し、主キー重複は
+     * 無視して二重付与を防ぐ。再実行しても結果が変わらない冪等な形。
+     */
+    mergeLinkedUser(primaryId, subId, calcLevel) {
+      const primary = String(primaryId);
+      const sub = String(subId);
+      if (primary === sub) return null;
+      const mergeTx = db.transaction(() => {
+        db.prepare('INSERT OR IGNORE INTO users (user_id) VALUES (?)').run(primary);
+        const primaryRow = db
+          .prepare('SELECT * FROM users WHERE user_id = ?')
+          .get(primary);
+        const subRow = db.prepare('SELECT * FROM users WHERE user_id = ?').get(sub);
+        const tXp = Math.max(primaryRow?.t_xp ?? 0, subRow?.t_xp ?? 0);
+        const vXp = Math.max(primaryRow?.v_xp ?? 0, subRow?.v_xp ?? 0);
+        const lastCandidates = [primaryRow?.last_message_at, subRow?.last_message_at]
+          .map((value) => (value != null ? Number(value) : NaN))
+          .filter((value) => Number.isFinite(value));
+        const lastMessageAt = lastCandidates.length
+          ? String(Math.max(...lastCandidates))
+          : null;
+        const merged = {
+          user_id: primary,
+          t_xp: tXp,
+          t_lvl: calcLevel(tXp),
+          v_xp: vXp,
+          v_lvl: calcLevel(vXp),
+          last_message_at: lastMessageAt,
+        };
+        db.prepare(`
+          UPDATE users
+          SET t_xp = ?, t_lvl = ?, v_xp = ?, v_lvl = ?, last_message_at = ?
+          WHERE user_id = ?
+        `).run(
+          merged.t_xp, merged.t_lvl, merged.v_xp, merged.v_lvl,
+          merged.last_message_at, primary,
+        );
+        if (subRow) {
+          db.prepare(`
+            UPDATE users
+            SET t_xp = 0, t_lvl = 1, v_xp = 0, v_lvl = 1, last_message_at = NULL
+            WHERE user_id = ?
+          `).run(sub);
+        }
+        db.prepare(`
+          INSERT OR IGNORE INTO new_song_xp_grants
+            (ranking_id, user_id, kind, difficulty, xp, granted_at)
+          SELECT ranking_id, ?, kind, difficulty, xp, granted_at
+          FROM new_song_xp_grants
+          WHERE user_id = ?
+        `).run(primary, sub);
+        db.prepare('DELETE FROM new_song_xp_grants WHERE user_id = ?').run(sub);
+        return merged;
+      });
+      return mergeTx();
+    },
+
     deleteUser(userId) {
       db.prepare('DELETE FROM users WHERE user_id = ?').run(userId);
       logger.info(`🗑️ データベースからユーザー ${userId} のデータを完全に削除したよ。`);

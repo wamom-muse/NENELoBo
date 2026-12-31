@@ -226,11 +226,12 @@ export function createTempChannelVoiceCommands(ctx) {
     }
     const setup = state().voiceSetups[record.setupTriggerId];
     const isStaff = setup?.staffRoleId && hasRole(interaction.member, setup.staffRoleId);
-    if (
-      record.ownerId !== interaction.user.id &&
-      !isChannelAdmin(interaction.member) &&
-      !isStaff
-    ) {
+    // 所有者判定は代表ID基準（連携したどのアカウントからでも操作できる）。
+    const isOwner =
+      record.ownerId &&
+      ctx.identity.resolvePrimary(record.ownerId) ===
+        ctx.identity.resolvePrimary(interaction.user.id);
+    if (!isOwner && !isChannelAdmin(interaction.member) && !isStaff) {
       return replyEphemeral(
         interaction,
         `この部屋の所有者は <@${record.ownerId}> だよ。操作できるのは所有者と管理者${setup?.staffRoleId ? 'と担当ロール' : ''}だけだよ。`,
@@ -282,7 +283,7 @@ export function createTempChannelVoiceCommands(ctx) {
         if (!inRoom) {
           return replyEphemeral(interaction, '新しい所有者は同じ部屋にいる人を指定してね。');
         }
-        record.ownerId = target.id;
+        record.ownerId = ctx.identity.resolvePrimary(target.id);
         save();
         await applyVoiceAccess(guild, record.setupTriggerId, setup ?? {}, voiceChannelId, record);
         await grantTextAccess(guild, setup, record.textChannelId, target.id);

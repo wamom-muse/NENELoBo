@@ -109,7 +109,9 @@ export function createTempChannelVoiceRooms(ctx) {
     if (setup?.staffRoleId) {
       map.add(setup.staffRoleId, OverwriteType.Role, TEXT_ACCESS_FLAGS);
     }
-    for (const userId of participantIds) {
+    // 参加者は連携アカウント全員へ展開する（サブ垢で入って
+    // メイン垢でチャットを見るため）。
+    for (const userId of ctx.identity.expandUserIds(participantIds)) {
       map.add(userId, OverwriteType.Member, TEXT_ACCESS_FLAGS);
     }
     const bot = botOverwrites(guild);
@@ -147,22 +149,31 @@ export function createTempChannelVoiceRooms(ctx) {
     if (!setup?.pairedText || !textChannelId) return;
     const text = await fetchChannel(guild, textChannelId);
     if (!text) return;
-    await text.permissionOverwrites
-      .edit(userId, {
-        ViewChannel: true,
-        SendMessages: true,
-        ReadMessageHistory: true,
-        AttachFiles: true,
-        EmbedLinks: true,
-      })
-      .catch(() => {});
+    // 連携アカウント全員へ付ける（入室したのがサブ垢でもメイン垢で見られる）。
+    for (const linkedId of ctx.identity.linkedUserIds(userId)) {
+      await text.permissionOverwrites
+        .edit(linkedId, {
+          ViewChannel: true,
+          SendMessages: true,
+          ReadMessageHistory: true,
+          AttachFiles: true,
+          EmbedLinks: true,
+        })
+        .catch(() => {});
+    }
   }
 
-  async function revokeTextAccess(guild, setup, textChannelId, userId) {
+  // remainingUserIds は退出後にVCへ残っている人のID一覧。
+  // 連携アカウントが誰か残っていれば剥奪しない（まだ同一人物が在室中）。
+  async function revokeTextAccess(guild, setup, textChannelId, userId, remainingUserIds = []) {
     if (!setup?.pairedText || !textChannelId) return;
+    const linkedIds = ctx.identity.linkedUserIds(userId);
+    if (remainingUserIds.some((id) => linkedIds.includes(String(id)))) return;
     const text = await fetchChannel(guild, textChannelId);
     if (!text) return;
-    await text.permissionOverwrites.delete(userId).catch(() => {});
+    for (const linkedId of linkedIds) {
+      await text.permissionOverwrites.delete(linkedId).catch(() => {});
+    }
   }
 
   // 一時VCと聞き専テキストを削除し、記録も消す（記録を先に消して
@@ -391,8 +402,13 @@ export function createTempChannelVoiceRooms(ctx) {
   }
 
   async function createOwnerRoom(guild, triggerId, setup, member) {
+    // 所有者は代表ID基準。メインとサブで2部屋作れないよう既存チェックも代表で見る。
+    const ownerPrimaryId = ctx.identity.resolvePrimary(member.id);
     const existing = tempVoicesForSetup(triggerId).find(
-      ([, record]) => record.mode === 'owner' && record.ownerId === member.id,
+      ([, record]) =>
+        record.mode === 'owner' &&
+        record.ownerId &&
+        ctx.identity.resolvePrimary(record.ownerId) === ownerPrimaryId,
     );
     if (existing) {
       const room = await fetchChannel(guild, existing[0]);
@@ -436,7 +452,7 @@ export function createTempChannelVoiceRooms(ctx) {
         userLimit: setup.userLimit || undefined,
         bitrate: setup.bitrate || trigger?.bitrate || undefined,
         permissionOverwrites: voiceAccessOverwrites(guild, setup, trigger, {
-          ownerId: member.id,
+          ownerId: ownerPrimaryId,
         }),
         reason: `一時VC作成 (${member.id})`,
       });
@@ -452,7 +468,7 @@ export function createTempChannelVoiceRooms(ctx) {
       guildId: guild.id,
       setupTriggerId: triggerId,
       mode: 'owner',
-      ownerId: member.id,
+      ownerId: ownerPrimaryId,
       number: null,
       textChannelId: null,
       locked: false,
@@ -516,8 +532,9 @@ export function createTempChannelVoiceRooms(ctx) {
     if (!setup || setup.guildId !== guild.id) return;
 
     if (setup.mode === 'owner') {
-      await withLock(`owner-room:${channelId}:${member.id}`, () =>
-        createOwnerRoom(guild, channelId, setup, member),
+      await withLock(
+        `owner-room:${channelId}:${ctx.identity.resolvePrimary(member.id)}`,
+        () => createOwnerRoom(guild, channelId, setup, member),
       );
     } else {
       const base = await fetchChannel(guild, channelId);
@@ -553,10 +570,19 @@ export function createTempChannelVoiceRooms(ctx) {
           await scheduleEmptyCleanup(guild, channelId);
           return;
         }
-        await revokeTextAccess(guild, setup, record.textChannelId, member.id);
-        if (record.ownerId === member.id) {
-          const nextOwner = humans[0];
-          record.ownerId = nextOwner.id;
+        const remainingIds = humans
+          .map((human) => human.id)
+          .filter((id) => id !== member.id);
+        await revokeTextAccess(guild, setup, record.textChannelId, member.id, remainingIds);
+        const ownerPrimaryId = record.ownerId
+          ? ctx.identity.resolvePrimary(record.ownerId)
+          : null;
+        const ownerStillPresent = remainingIds.some(
+          (id) => ctx.identity.resolvePrimary(id) === ownerPrimaryId,
+        );
+        if (ownerPrimaryId === ctx.identity.resolvePrimary(member.id) && !ownerStillPresent) {
+          const nextOwner = humans.find((human) => human.id !== member.id) ?? humans[0];
+          record.ownerId = ctx.identity.resolvePrimary(nextOwner.id);
           save();
           await applyVoiceAccess(guild, record.setupTriggerId, setup ?? {}, channelId, record);
           await grantTextAccess(guild, setup, record.textChannelId, nextOwner.id);
@@ -571,7 +597,13 @@ export function createTempChannelVoiceRooms(ctx) {
       }
 
       // overflow の増設分から抜けた場合
-      await revokeTextAccess(guild, setup, record.textChannelId, member.id);
+      await revokeTextAccess(
+        guild,
+        setup,
+        record.textChannelId,
+        member.id,
+        humans.map((human) => human.id).filter((id) => id !== member.id),
+      );
       if (humans.length === 0) {
         // 空きとして残る場合でも読み上げは止める
         notifyTtsStop(guild.id, channelId);
@@ -582,8 +614,16 @@ export function createTempChannelVoiceRooms(ctx) {
 
     const setup = state().voiceSetups[channelId];
     if (setup && setup.mode === 'overflow') {
-      await revokeTextAccess(guild, setup, setup.baseTextChannelId, member.id);
       const base = await fetchChannel(guild, channelId);
+      await revokeTextAccess(
+        guild,
+        setup,
+        setup.baseTextChannelId,
+        member.id,
+        (base ? humanMembers(base) : [])
+          .map((human) => human.id)
+          .filter((id) => id !== member.id),
+      );
       if (!base || humanMembers(base).length === 0) {
         notifyTtsStop(guild.id, channelId);
       }
