@@ -200,6 +200,96 @@ class LabelingAppTest(unittest.TestCase):
             "players": [dict(COUNTS, difficulty="MASTER")]})
         self.assertEqual(resp.status_code, 400)
 
+    def test_boxes_save_get_and_label_save_keeps_boxes(self):
+        self.write_image("a.png")
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        got = self.client.get("/api/boxes/a.png").get_json()
+        self.assertIsNone(got["saved"])
+        self.assertIsNone(got["draft"])
+        self.assertEqual(got["coordinate_space"],
+                         "original_image_normalized")
+        resp = self.client.post("/api/boxes/a.png", json={
+            "boxes": [box], "base_version": None})
+        self.assertEqual(resp.status_code, 200)
+        saved = resp.get_json()["saved"]
+        self.assertEqual(saved["source"], "manual")
+        self.assertEqual(saved["boxes"][0]["source"], "manual")
+        self.assertIn("updated_at", saved)
+        # 古い版での保存は競合
+        resp = self.client.post("/api/boxes/a.png", json={
+            "boxes": [box], "base_version": None})
+        self.assertEqual(resp.status_code, 409)
+        # ラベル保存（上書き）で座標が消えない
+        resp = self.client.post("/api/labels/a.png", json={
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="MASTER")]})
+        self.assertEqual(resp.status_code, 200)
+        got = self.client.get("/api/boxes/a.png").get_json()
+        self.assertEqual(got["saved"]["boxes"][0]["x0"], 0.1)
+        # 不正な矩形は 400
+        resp = self.client.post("/api/boxes/a.png", json={
+            "boxes": [{"class": "GREAT", "x0": 0, "y0": 0,
+                       "x1": 0.1, "y1": 0.1}]})
+        self.assertEqual(resp.status_code, 400)
+        # 空リストは「ラベルなし確認」として保存できる
+        version = self.client.get("/api/boxes/a.png").get_json()["version"]
+        resp = self.client.post("/api/boxes/a.png", json={
+            "boxes": [], "base_version": version})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["saved"]["boxes"], [])
+
+    def test_boxes_draft_from_prediction_and_auto_confirmed(self):
+        box = {"class": "MISS", "x0": 0.1, "y0": 0.6,
+               "x1": 0.3, "y1": 0.65}
+        self.write_image("a.png", prediction={
+            "results": [dict(COUNTS, song_title="Calc.",
+                             song_difficulty="MASTER")],
+            "label_boxes": [box]})
+        got = self.client.get("/api/boxes/a.png").get_json()
+        self.assertEqual(got["draft"]["source"], "prediction")
+        self.assertEqual(got["draft"]["boxes"][0]["class"], "MISS")
+        # 下書きそのまま保存すると auto-confirmed
+        resp = self.client.post("/api/boxes/a.png", json={"boxes": [box]})
+        self.assertEqual(resp.get_json()["saved"]["source"],
+                         "auto-confirmed")
+        self.assertEqual(resp.get_json()["saved"]["boxes"][0]["source"],
+                         "auto")
+        # 少しでも動かせば manual
+        moved = dict(box, x0=0.11)
+        version = resp.get_json()["version"]
+        resp = self.client.post("/api/boxes/a.png", json={
+            "boxes": [moved], "base_version": version})
+        self.assertEqual(resp.get_json()["saved"]["source"], "manual")
+
+    def test_boxes_queue_priority_and_exclusions(self):
+        label = {"song_title": "Calc.",
+                 "players": [dict(COUNTS, difficulty="MASTER")],
+                 "source": "manual"}
+        match_pred = {"results": [dict(
+            COUNTS, song_title="Calc.", song_difficulty="MASTER")]}
+        mismatch_pred = {"results": [dict(
+            COUNTS, perfect=1, song_title="Calc.",
+            song_difficulty="MASTER")]}
+        # 整合性OK（オーナーには後回し）
+        self.write_image("ok.png", label=label, prediction=match_pred)
+        # 不一致（最優先）
+        self.write_image("ng.png", label=label, prediction=mismatch_pred)
+        # 座標入力済みは出ない
+        self.write_image("done.png", label=label, prediction=mismatch_pred)
+        (_IMAGES / "done.png.boxes.json").write_text(
+            json.dumps({"boxes": []}), encoding="utf-8")
+        labeling_app._invalidate_list_cache()
+        data = self.client.get("/api/boxes-queue").get_json()
+        self.assertEqual(data["boxes_done"], 1)
+        names = [q["name"] for q in data["queue"]]
+        self.assertEqual(names, ["ng.png", "ok.png"])
+        self.assertIn("不一致", data["queue"][0]["reasons"])
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="boxLayer"', html)
+        self.assertIn('id="boxModeBtn"', html)
+        self.assertIn("pointerToNormalized", html)
+
     def test_evaluate_endpoint_coverage(self):
         self.write_image(
             "calc.png",
