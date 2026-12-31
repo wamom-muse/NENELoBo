@@ -255,6 +255,12 @@ class InternalApiTest(unittest.TestCase):
              "playLevel": 30, "totalNoteCount": 1000},
         ]), encoding="utf-8")
         self.ledger_path = root / "dashboard" / "best-ledger.json"
+        # ランキング有効ギルド許可リストは同期済み状態から始める
+        # （未同期の挙動は専用テストで別アプリを作って確認する）
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        best_ledger.save_ranking_guilds(
+            root / "dashboard" / "ranking-guilds.json",
+            [{"guild_id": GUILD, "result_channel_id": CHANNEL}])
         self.app = create_app({
             "images_dir": self.images,
             "card_state_dir": self.cards,
@@ -262,6 +268,8 @@ class InternalApiTest(unittest.TestCase):
             "db_path": root / "dashboard" / "db.sqlite3",
             "api_keys_path": root / "api-keys.json",
             "best_ledger_path": self.ledger_path,
+            "ranking_guilds_path": root / "dashboard" / "ranking-guilds.json",
+            "user_directory_path": root / "dashboard" / "user-directory.json",
             "best_ledger_autobuild": False,
             "labeling_app_url": "",
             "dev_login": True,
@@ -280,7 +288,8 @@ class InternalApiTest(unittest.TestCase):
             path, json=body, headers={"X-Internal-Secret": secret})
 
     def write_result(self, name="r1.png", song="テスト曲",
-                     player_counts=None):
+                     player_counts=None, guild=GUILD, channel=CHANNEL,
+                     user=USER):
         (self.images / name).write_bytes(b"\x89PNG dummy")
         (self.images / (name + ".ocr.json")).write_text(json.dumps({
             "recognized_at": NOW.isoformat(),
@@ -289,14 +298,22 @@ class InternalApiTest(unittest.TestCase):
                 **(player_counts or counts(1000)),
             }],
             "discord": {
-                "channel_id": CHANNEL, "guild_id": GUILD,
-                "message_id": "900", "author_id": USER,
+                "channel_id": channel, "guild_id": guild,
+                "message_id": "900", "author_id": user,
                 "posted_at": NOW.isoformat(), "format": "single",
             },
         }, ensure_ascii=False), encoding="utf-8")
 
+    def sync_guilds(self, guilds=None):
+        resp = self.internal("/internal/best-ledger/guilds", {
+            "guilds": guilds if guilds is not None else [{
+                "guild_id": GUILD, "result_channel_id": CHANNEL}]})
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()
+
     def test_rebuild_and_query(self):
         self.write_result()
+        self.sync_guilds()
         resp = self.internal(
             "/internal/best-ledger/rebuild", {"wait": True})
         self.assertEqual(resp.status_code, 200)
@@ -332,6 +349,7 @@ class InternalApiTest(unittest.TestCase):
 
     def test_correction_removes_old_row_on_rebuild(self):
         self.write_result()
+        self.sync_guilds()
         self.internal("/internal/best-ledger/rebuild", {"wait": True})
         # ラベル修正で曲名が変わった（マスターに無い曲名）
         (self.images / "r1.png.json").write_text(json.dumps({
@@ -348,6 +366,7 @@ class InternalApiTest(unittest.TestCase):
 
     def test_corrupt_ledger_recovers_via_query(self):
         self.write_result()
+        self.sync_guilds()
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self.ledger_path.write_text("{broken", encoding="utf-8")
         resp = self.internal("/internal/best-ledger", {
@@ -365,6 +384,241 @@ class InternalApiTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertIsNotNone(ledger)
         self.assertEqual(len(ledger["rows"]), 1)
+
+    def test_other_guild_data_not_in_ledger(self):
+        self.write_result()
+        self.write_result(
+            name="other.png", guild=OTHER_GUILD,
+            channel=OTHER_CHANNEL, user=OTHER)
+        resp = self.internal(
+            "/internal/best-ledger/rebuild", {"wait": True})
+        self.assertEqual(resp.get_json()["rows"], 1)
+        # 許可リストから外すと次回再構築で対象ギルドの行も消える
+        self.sync_guilds([])
+        resp = self.internal(
+            "/internal/best-ledger/rebuild", {"wait": True})
+        self.assertEqual(resp.get_json()["rows"], 0)
+
+    def test_unsynced_allowlist_keeps_ledger_empty(self):
+        # 許可リスト未同期の別アプリでは、他ギルドはもちろん
+        # どのデータも台帳に入らない。同期後に再構築で入る
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("images", "card-states", "assets"):
+                (root / name).mkdir()
+            (root / "assets" / "musics.json").write_text(json.dumps(
+                [{"id": 1, "title": "テスト曲"}], ensure_ascii=False),
+                encoding="utf-8")
+            (root / "assets" / "musicDifficulties.json").write_text(
+                json.dumps([{
+                    "musicId": 1, "musicDifficulty": "master",
+                    "playLevel": 30, "totalNoteCount": 1000}]),
+                encoding="utf-8")
+            app = create_app({
+                "images_dir": root / "images",
+                "card_state_dir": root / "card-states",
+                "assets_dir": root / "assets",
+                "db_path": root / "dashboard" / "db.sqlite3",
+                "api_keys_path": root / "api-keys.json",
+                "best_ledger_path": root / "dashboard" / "best-ledger.json",
+                "ranking_guilds_path":
+                    root / "dashboard" / "ranking-guilds.json",
+                "user_directory_path":
+                    root / "dashboard" / "user-directory.json",
+                "best_ledger_autobuild": False,
+                "labeling_app_url": "",
+                "dev_login": True,
+                "internal_secret": "test-internal-secret",
+                "fetch_message_author": lambda *a: None,
+                "bot_tokens": ["dummy"],
+            })
+            client = app.test_client()
+            headers = {"X-Internal-Secret": "test-internal-secret"}
+            (root / "images" / "r1.png").write_bytes(b"\x89PNG dummy")
+            (root / "images" / "r1.png.ocr.json").write_text(json.dumps({
+                "recognized_at": NOW.isoformat(),
+                "results": [{
+                    "song_title": "テスト曲", "song_difficulty": "MASTER",
+                    **counts(1000)}],
+                "discord": {
+                    "channel_id": CHANNEL, "guild_id": GUILD,
+                    "message_id": "900", "author_id": USER,
+                    "posted_at": NOW.isoformat(), "format": "single"},
+            }, ensure_ascii=False), encoding="utf-8")
+            resp = client.post(
+                "/internal/best-ledger/rebuild",
+                json={"wait": True}, headers=headers)
+            self.assertEqual(resp.get_json()["rows"], 0)
+            resp = client.post(
+                "/internal/best-ledger/guilds",
+                json={"guilds": [{
+                    "guild_id": GUILD, "result_channel_id": CHANNEL}]},
+                headers=headers)
+            self.assertTrue(resp.get_json()["changed"])
+            resp = client.post(
+                "/internal/best-ledger/rebuild",
+                json={"wait": True}, headers=headers)
+            self.assertEqual(resp.get_json()["rows"], 1)
+
+    def test_directory_sync_and_query_join(self):
+        self.write_result()
+        self.internal("/internal/best-ledger/rebuild", {"wait": True})
+        # 未同期ユーザーはセカイの住人表示
+        resp = self.internal("/internal/best-ledger", {
+            "guild_id": GUILD, "channel_id": CHANNEL,
+            "song_title": "テスト曲"})
+        row = resp.get_json()["rows"][0]
+        self.assertEqual(
+            row["display_name"],
+            best_ledger.fallback_display_name(USER))
+        self.assertFalse(row["present"])
+        # メンバー同期で在籍中・表示名が付く
+        resp = self.internal("/internal/user-directory/sync", {
+            "guild_id": GUILD,
+            "members": [{
+                "user_id": USER, "display_name": "わも",
+                "username": "wamom"}]})
+        self.assertEqual(resp.get_json(), {
+            "ok": True, "present": 1, "departed": 0})
+        resp = self.internal("/internal/best-ledger", {
+            "guild_id": GUILD, "channel_id": CHANNEL,
+            "song_title": "テスト曲"})
+        row = resp.get_json()["rows"][0]
+        self.assertEqual(row["display_name"], "わも")
+        self.assertTrue(row["present"])
+        # 空ペイロードは弾かれて present が落ちない
+        resp = self.internal("/internal/user-directory/sync", {
+            "guild_id": GUILD, "members": []})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.internal("/internal/best-ledger", {
+            "guild_id": GUILD, "channel_id": CHANNEL,
+            "song_title": "テスト曲"})
+        self.assertTrue(resp.get_json()["rows"][0]["present"])
+        # 脱退（次回同期に載っていない）でセカイの住人に戻る
+        resp = self.internal("/internal/user-directory/sync", {
+            "guild_id": GUILD,
+            "members": [{
+                "user_id": OTHER, "display_name": "ゲスト",
+                "username": "guest"}]})
+        self.assertEqual(resp.get_json()["departed"], 1)
+        resp = self.internal("/internal/best-ledger", {
+            "guild_id": GUILD, "channel_id": CHANNEL,
+            "song_title": "テスト曲"})
+        row = resp.get_json()["rows"][0]
+        self.assertEqual(
+            row["display_name"],
+            best_ledger.fallback_display_name(USER))
+        self.assertFalse(row["present"])
+
+    def test_sync_endpoints_auth_and_validation(self):
+        for path, body in (
+                ("/internal/best-ledger/guilds", {"guilds": []}),
+                ("/internal/user-directory/sync",
+                 {"guild_id": GUILD, "members": [
+                     {"user_id": USER}]})):
+            resp = self.internal(path, body, secret="<redacted>")
+            self.assertEqual(resp.status_code, 403, path)
+        resp = self.internal("/internal/best-ledger/guilds", {
+            "guilds": [{"guild_id": "x"}]})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.internal("/internal/user-directory/sync", {
+            "guild_id": "x", "members": [{"user_id": USER}]})
+        self.assertEqual(resp.status_code, 400)
+
+
+OTHER_GUILD = "444444444444444444"
+OTHER_CHANNEL = "777777777777777777"
+
+
+class GuildFilterTest(unittest.TestCase):
+    def test_only_ranking_guild_rows_enter(self):
+        rows = best_ledger.build_rows([
+            entry(image="top.png"),
+            entry(image="other.png", guild=OTHER_GUILD,
+                  channel=OTHER_CHANNEL),
+            # guild_id 欠落でもリザルトチャンネル一致なら入る
+            entry(image="legacy.png", guild=None),
+            # guild_id 欠落でチャンネルも違うものは入らない
+            entry(image="legacy-other.png", guild=None,
+                  channel=OTHER_CHANNEL),
+        ], SONG_TABLE, SONG_IDS, ranking_guilds=[
+            {"guild_id": GUILD, "result_channel_id": CHANNEL}])
+        self.assertEqual(
+            sorted(r["image_name"] for r in rows),
+            ["legacy.png", "top.png"])
+
+    def test_empty_allowlist_keeps_nothing(self):
+        rows = best_ledger.build_rows(
+            [entry()], SONG_TABLE, SONG_IDS, ranking_guilds=[])
+        self.assertEqual(rows, [])
+
+    def test_normalize_ranking_guilds_validation(self):
+        self.assertIsNone(best_ledger.normalize_ranking_guilds("x"))
+        self.assertIsNone(best_ledger.normalize_ranking_guilds(
+            [{"guild_id": "x"}]))
+        self.assertIsNone(best_ledger.normalize_ranking_guilds(
+            [{"guild_id": GUILD}, {"guild_id": GUILD}]))
+        self.assertEqual(
+            best_ledger.normalize_ranking_guilds(
+                [{"guild_id": GUILD, "result_channel_id": CHANNEL}]),
+            [{"guild_id": GUILD, "result_channel_id": CHANNEL}])
+
+
+class DirectoryTest(unittest.TestCase):
+    def test_member_sync_marks_departed_and_keeps_rows(self):
+        directory = best_ledger.empty_directory()
+        members = best_ledger.normalize_members([
+            {"user_id": USER, "display_name": "わも",
+             "username": "wamom"},
+            {"user_id": OTHER, "display_name": "ゲスト",
+             "username": "guest"},
+        ])
+        present, departed = best_ledger.apply_member_sync(
+            directory, GUILD, members, now=NOW)
+        self.assertEqual((present, departed), (2, 0))
+        self.assertEqual(
+            best_ledger.resolve_display(directory, GUILD, USER),
+            ("わも", True))
+        # 次回同期で OTHER が消えたら脱退扱い（行は残る）
+        members = best_ledger.normalize_members([
+            {"user_id": USER, "display_name": "わも2",
+             "username": "wamom"}])
+        present, departed = best_ledger.apply_member_sync(
+            directory, GUILD, members, now=NOW + timedelta(days=1))
+        self.assertEqual((present, departed), (1, 1))
+        self.assertEqual(
+            best_ledger.resolve_display(directory, GUILD, USER),
+            ("わも2", True))
+        name, present_flag = best_ledger.resolve_display(
+            directory, GUILD, OTHER)
+        self.assertFalse(present_flag)
+        self.assertEqual(name, best_ledger.fallback_display_name(OTHER))
+        stored = directory["guilds"][GUILD]["members"][OTHER]
+        self.assertFalse(stored["present"])
+        self.assertEqual(stored["display_name"], "ゲスト")
+
+    def test_fallback_name_is_stable_and_hashed(self):
+        name = best_ledger.fallback_display_name(USER)
+        self.assertEqual(name, best_ledger.fallback_display_name(USER))
+        self.assertTrue(name.startswith("セカイの住人#"))
+        suffix = name.split("#", 1)[1]
+        self.assertEqual(len(suffix), 4)
+        # ID末尾そのままではない
+        self.assertNotEqual(suffix, USER[-4:])
+        self.assertNotEqual(
+            name, best_ledger.fallback_display_name(OTHER))
+        # ディレクトリに無いユーザーも同じ表示
+        self.assertEqual(
+            best_ledger.resolve_display(
+                best_ledger.empty_directory(), GUILD, USER),
+            (name, False))
+
+    def test_normalize_members_rejects_empty_and_invalid(self):
+        self.assertIsNone(best_ledger.normalize_members([]))
+        self.assertIsNone(best_ledger.normalize_members(
+            [{"user_id": "x"}]))
+        self.assertIsNone(best_ledger.normalize_members(
+            [{"user_id": USER, "display_name": "x" * 101}]))
 
 
 if __name__ == "__main__":
