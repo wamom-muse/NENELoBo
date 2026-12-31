@@ -1,7 +1,10 @@
 flask
-discord.py
 opencv-python-headless
-easyocr
+# easyocr はバージョン固定する。未固定だと将来の新版が新しい torch を
+# 要求したときに、Dockerfile で先に入れた CPU 専用 torch が PyPI の
+# CUDA 版（数GB）に置き換わる恐れがあるため。上げる際は torch の
+# CPU 版固定とセットで確認すること。
+easyocr==1.7.2
 pytesseract
 numpy>=2.5.5,<3
 rapidfuzz
