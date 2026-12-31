@@ -78,7 +78,18 @@ export function nextCronRunJst(parsedCron, from) {
   return null;
 }
 
-export function aggregateRanking(currentSnap, lastCache) {
+/** ランキング設定（または id/table/title 文字列）が年間かどうか。 */
+export function isYearlyRanking(cfgOrName) {
+  const name = typeof cfgOrName === 'string'
+    ? cfgOrName
+    : [cfgOrName?.id, cfgOrName?.table, cfgOrName?.title]
+      .filter(Boolean).join(' ');
+  const lower = String(name || '').toLowerCase();
+  return lower.includes('yearly') || lower.includes('annual')
+    || lower.includes('年間');
+}
+
+export function aggregateRanking(currentSnap, lastCache, { limit = 5 } = {}) {
   // 1. 前回値を高速に検索するためのMap化
   const lastMap = new Map();
   lastCache.forEach((u) => lastMap.set(u.user_id, u));
@@ -101,27 +112,38 @@ export function aggregateRanking(currentSnap, lastCache) {
     };
   });
 
-  // 3. 各カテゴリーでソートして上位5名を抽出
+  // 3. 各カテゴリーでソートして上位を抽出（通常5名、年間豪華版は10名）
   // ※増加量が 0 のユーザーはランキングから除外するフィルターを適用
-  const topText = [...results].filter((r) => r.diffT > 0).sort((a, b) => b.diffT - a.diffT).slice(0, 5);
-  const topVoice = [...results].filter((r) => r.diffV > 0).sort((a, b) => b.diffV - a.diffV).slice(0, 5);
-  const topTotal = [...results].filter((r) => r.diffTotal > 0).sort((a, b) => b.diffTotal - a.diffTotal).slice(0, 5);
+  const topText = [...results].filter((r) => r.diffT > 0).sort((a, b) => b.diffT - a.diffT).slice(0, limit);
+  const topVoice = [...results].filter((r) => r.diffV > 0).sort((a, b) => b.diffV - a.diffV).slice(0, limit);
+  const topTotal = [...results].filter((r) => r.diffTotal > 0).sort((a, b) => b.diffTotal - a.diffTotal).slice(0, limit);
 
-  return { topText, topVoice, topTotal };
+  // 年間豪華版の冒頭表示用: サーバー全体の増加合計と参加人数
+  const totalDiff = results.reduce((sum, r) => sum + r.diffTotal, 0);
+  const participantCount = results.filter((r) => r.diffTotal > 0).length;
+
+  return { topText, topVoice, topTotal, totalDiff, participantCount };
 }
 
 /**
- * Discord投稿用の埋め込み（Embed）を生成する
+ * Discord投稿用の埋め込み（Embed）を生成する。
+ * options.deluxe（年間豪華版）では上位10名・メダル・MVP・全体合計を
+ * 金色Embedで表示する。他種別は従来通り上位5名の通常表示。
+ * 文字数は10名×4部門でも field 1024字・合計6000字に収まる
+ * （メンション約22字＋増加量で1行約45字、部門あたり約450字）。
  */
-export function buildRankingEmbed(title, data, labelingTop = null) {
+export function buildRankingEmbed(title, data, labelingTop = null, options = {}) {
   const { topText, topVoice, topTotal } = data;
+  const deluxe = Boolean(options.deluxe);
+  const medals = ['🥇', '🥈', '🥉'];
+  const rankPrefix = (i) => (deluxe && medals[i] ? medals[i] : `**${i + 1}.**`);
 
   const formatList = (list, type) => {
     if (list.length === 0) return '［該当者なし］';
     return list.map((item, i) => {
       const field = type === 'text' ? 'diffT' : (type === 'voice' ? 'diffV' : 'diffTotal');
       // サーバー内での表示名取得を試みる（非同期処理は呼び出し側で行うため、ここではIDを表示）
-      return `**${i + 1}.** <@${item.user_id}> : **+${item[field].toLocaleString()} XP**`;
+      return `${rankPrefix(i)} <@${item.user_id}> : **+${item[field].toLocaleString()} XP**`;
     }).join('\n');
   };
 
@@ -136,17 +158,44 @@ export function buildRankingEmbed(title, data, labelingTop = null) {
       value: labelingTop.length === 0
         ? '［該当者なし］'
         : labelingTop.map((item, i) =>
-          `**${i + 1}.** <@${item.user_id}> : **${item.count.toLocaleString()}件**`,
+          `${rankPrefix(i)} <@${item.user_id}> : **${item.count.toLocaleString()}件**`,
         ).join('\n'),
       inline: false,
     });
   }
 
+  if (!deluxe) {
+    return {
+      title: `🏆 ${title} 増加量ランキング`,
+      color: 0x00AE86,
+      fields,
+      timestamp: new Date(),
+    };
+  }
+
+  const announcedAt = options.announcedAt instanceof Date
+    ? options.announcedAt : new Date();
+  const year = options.year ?? jstParts(announcedAt).year;
+  const totalDiff = data.totalDiff
+    ?? topTotal.reduce((sum, r) => sum + r.diffTotal, 0);
+  const participantCount = data.participantCount ?? topTotal.length;
+  const mvp = topTotal[0];
+  const description = [
+    mvp
+      ? `## 👑 MVP <@${mvp.user_id}>\n**+${mvp.diffTotal.toLocaleString()} XP**`
+      : '## 👑 MVP ［該当者なし］',
+    '',
+    `📊 サーバー全体の年間増加量: **+${totalDiff.toLocaleString()} XP**`
+      + `（参加 ${participantCount.toLocaleString()}人）`,
+  ].join('\n');
+
   return {
-    title: `🏆 ${title} 増加量ランキング`,
-    color: 0x00AE86,
+    title: `👑 ${year}年 年間増加量ランキング`,
+    description,
+    color: 0xFFD700,
     fields,
-    timestamp: new Date(),
+    footer: { text: '今年もお疲れさま！来年もよろしくね' },
+    timestamp: announcedAt,
   };
 }
 
