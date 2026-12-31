@@ -17,8 +17,9 @@ from discord_edit import sync_card_state_edit, sync_message
 from evaluation import evaluate_pairs, load_pairs, replay_pairs
 import label_format
 from state import (
-    AUDIT_LOG_PATH, CLAIM_TTL_SECONDS, DISCARDED_DIR, IMAGE_EXTS,
-    IMAGES_DIR, JST, MEDIUM_DIR, MUSICS_JSON, REPLAY_MAX, RESULT_CALC_URL,
+    AUDIT_LOG_PATH, CLAIM_TTL_SECONDS, DISCARDED_DIR, EVALUATE_CACHE_TTL,
+    IMAGE_EXTS, IMAGES_DIR, JST, MEDIUM_DIR, MUSICS_JSON, RANKING_CACHE_TTL,
+    REPLAY_MAX, RESULT_CALC_URL,
     SKIP_TTL_SECONDS, THUMBS_DIR, _boxes_queue_cache, _claims,
     _evaluate_cache, _image_size_cache, _ranking_cache, _skipped,
     _state_lock, _thumb_inflight, _thumb_lock, _thumb_semaphore,
@@ -314,14 +315,17 @@ def api_not_result_clear(name):
 
 def api_ranking():
     """貢献ランキング（監査ログのラベル保存件数から集計）。"""
-    # 監査ログ全読みは初期表示のたびに走るため、mtime+sizeでキャッシュ
+    # 監査ログ全読み集計は重く、表示もそんなに見ないので1日1回だけ。
+    # 保存で監査ログが伸びても破棄しない。再起動直後の初回は集計する。
+    now = time.monotonic()
+    if _ranking_cache["result"] is not None and \
+            now - _ranking_cache["checked_at"] < RANKING_CACHE_TTL:
+        return jsonify(_ranking_cache["result"])
     try:
         st = AUDIT_LOG_PATH.stat()
         key = (st.st_mtime, st.st_size)
     except OSError:
         key = None
-    if _ranking_cache["key"] == key and _ranking_cache["result"] is not None:
-        return jsonify(_ranking_cache["result"])
     per_user = {}
     try:
         lines = AUDIT_LOG_PATH.read_text(encoding="utf-8").splitlines()
@@ -348,7 +352,7 @@ def api_ranking():
         ({**e, "images": len(e["images"])} for e in per_user.values()),
         key=lambda e: (-e["images"], -e["saves"], e["username"]))
     result = {"ranking": ranking}
-    _ranking_cache.update(key=key, result=result)
+    _ranking_cache.update(key=key, result=result, checked_at=now)
     return jsonify(result)
 
 
@@ -936,11 +940,12 @@ def api_evaluate():
     # 保存済みの予測（投稿時点の OCR 結果）とラベルの突き合わせ。
     # 初回表示のたびに全ラベル・予測を読み直さないよう、
     # ファイル数と最新更新時刻が変わらない間は結果を再利用する。
-    # キー確認自体も全JSONのstatになるため、確認は60秒に1回まで。
-    # 精度表示は最大60秒古くなるが、初期表示を塞がない方を優先する。
+    # キー確認自体も走査になるため、確認は1時間に1回まで。
+    # 精度表示は最大1時間古くなるが、初期表示を塞がない方を優先する。
+    # 最新が要るときはリプレイ再計測ボタンを使う。
     now = time.monotonic()
     if _evaluate_cache["result"] is not None and \
-            now - _evaluate_cache["checked_at"] < 60:
+            now - _evaluate_cache["checked_at"] < EVALUATE_CACHE_TTL:
         return jsonify(_evaluate_cache["result"])
     # キーは一覧キャッシュの指紋から作る（全JSONのstat走査をしない）
     items = _cached_list_images()
