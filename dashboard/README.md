@@ -64,6 +64,10 @@
 | `DISCORD_TOKEN` / `MINI_DISCORD_TOKEN` | 過去投稿の投稿者特定に使う bot トークン |
 | `LABELING_APP_URL` | ラベル反映先（既定 `http://labeling-app:53750`） |
 | `DASHBOARD_DEV_LOGIN` | `1` で開発用ログイン有効（本番では付けない） |
+| `BEST_LEDGER_PATH` | 自己ベスト台帳の保存先（既定は状態DBと同じディレクトリの `best-ledger.json`） |
+| `BEST_LEDGER_MAX_AGE_SECONDS` | 台帳の鮮度（既定3600。過ぎたら裏で全走査再構築） |
+| `BEST_LEDGER_AUTOBUILD` | `0` で台帳の自動再構築を止める |
+| `BEST_LEDGER_AUTOBUILD_DELAY_SECONDS` | 起動から初回再構築までの待ち（既定60） |
 
 Discord 開発者ポータルで OAuth2 の redirect URI に
 `<DASHBOARD_PUBLIC_URL>/auth/callback` を登録すること。
@@ -87,4 +91,4 @@ DATA_DIR=/tmp/dash-data DASHBOARD_DEV_LOGIN=1 \
 # http://127.0.0.1:53751/dev-login?user_id=<DiscordユーザーID> でログイン
 ```
 
-テスト: `python -m unittest test_dashboard`（Discord OAuth と SEKAI rec 実送信はモック）。
+テスト: `python -m unittest test_dashboard test_api_keys test_best_ledger`（Discord OAuth と SEKAI rec 実送信はモック）。
