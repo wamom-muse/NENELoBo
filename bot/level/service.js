@@ -39,6 +39,7 @@ aggregateRanking,
 aggregateLabelingRanking,
 buildRankingEmbed,
 cronMatchesJst,
+isYearlyRanking,
 jstParts,
 labelingWindowDays,
 nextCronRunJst,
@@ -760,7 +761,7 @@ logger.info(
       logger.error('ラベリング部門の発表時刻の保存に失敗しました:', err.message);
     }
   }
-  function labelingTopFor(cfg, announcedAt) {
+  function labelingTopFor(cfg, announcedAt, limit = 5) {
     // 監査ログが無い・読めない場合は該当者なし（発表自体は止めない）
     try {
       const state = loadLabelingState();
@@ -773,7 +774,7 @@ logger.info(
       const auditPath = process.env.LABELING_AUDIT_LOG_PATH
         || '/app/data/labeling/audit.jsonl';
       const records = parseAuditLog(fs.readFileSync(auditPath, 'utf8'));
-      return aggregateLabelingRanking(records, { since, until: announcedAt });
+      return aggregateLabelingRanking(records, { since, until: announcedAt, limit });
     } catch (err) {
       logger.debug('ラベリング部門の集計をスキップします:', err.message);
       return [];
@@ -831,10 +832,16 @@ logger.info(
 
         for (const cfg of tasksToRun) {
           const lastCache = rankDb.getCache(cfg.table);
-          const results = aggregateRanking(currentSnap, lastCache);
+          // 年間だけ豪華版（上位10名・MVP・全体合計）。他種別は現行維持
+          const yearly = isYearlyRanking(cfg);
+          const limit = yearly ? 10 : 5;
+          const results = aggregateRanking(currentSnap, lastCache, { limit });
           const announcedAt = new Date();
-          const labelingTop = labelingTopFor(cfg, announcedAt);
-          const embed = buildRankingEmbed(cfg.title, results, labelingTop);
+          const labelingTop = labelingTopFor(cfg, announcedAt, limit);
+          const embed = buildRankingEmbed(cfg.title, results, labelingTop, {
+            deluxe: yearly,
+            announcedAt,
+          });
 
           await rankingChannel.send({ embeds: [embed] });
           logger.info(`ランキング投稿完了: ${cfg.title}`);
@@ -849,7 +856,8 @@ logger.info(
             logger.info(`データベース更新完了: ${cfg.table}`);
           }
 
-          await updateRankingRoles(cfg.id, results.topTotal);
+          // 上位ロール更新は従来通り上位5名分で判定する（年間豪華版でも変えない）
+          await updateRankingRoles(cfg.id, results.topTotal.slice(0, 5));
 
           await sleep(2000); // API制限対策の微小待機
         }

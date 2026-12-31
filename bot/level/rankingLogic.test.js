@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   aggregateLabelingRanking,
+  aggregateRanking,
   buildRankingEmbed,
+  isYearlyRanking,
   cronMatchesJst,
   jstParts,
   labelingWindowDays,
@@ -172,4 +174,78 @@ test('nextCronRunJst: 次回時刻をJST基準で返す', () => {
       .toISOString(),
     '2026-12-31T23:02:00.000Z');
   assert.equal(nextCronRunJst(null, new Date()), null);
+});
+
+test('isYearlyRanking: id/table/titleから年間を判定する', () => {
+  assert.equal(isYearlyRanking({ id: 'yearly', table: 'yearly_cache' }), true);
+  assert.equal(isYearlyRanking({ id: 'x', table: 'yearly_cache' }), true);
+  assert.equal(isYearlyRanking({ title: '年間増加量ランキング' }), true);
+  assert.equal(isYearlyRanking({ id: 'weekly', table: 'weekly_cache' }), false);
+  assert.equal(isYearlyRanking(null), false);
+});
+
+test('aggregateRanking: limit指定で上位10名と全体合計・参加人数を返す', () => {
+  const current = [];
+  for (let i = 1; i <= 12; i += 1) {
+    current.push({ user_id: String(i), t_xp: i * 100, v_xp: i * 10 });
+  }
+  current.push({ user_id: 'zero', t_xp: 0, v_xp: 0 });
+  const data = aggregateRanking(current, [], { limit: 10 });
+  assert.equal(data.topTotal.length, 10);
+  assert.equal(data.topText.length, 10);
+  assert.equal(data.topTotal[0].user_id, '12');
+  assert.equal(data.participantCount, 12);
+  assert.equal(data.totalDiff, 110 * (12 * 13 / 2));
+  // 既定は従来通り上位5名
+  assert.equal(aggregateRanking(current, []).topTotal.length, 5);
+});
+
+test('buildRankingEmbed: 年間豪華版はMVP・全体合計・メダル・金色', () => {
+  const current = [];
+  for (let i = 1; i <= 12; i += 1) {
+    // 本番相当の18桁IDで文字数を測る
+    current.push({
+      user_id: `1000000000000000${String(i).padStart(2, '0')}`,
+      t_xp: i * 12345, v_xp: i * 6789,
+    });
+  }
+  const data = aggregateRanking(current, [], { limit: 10 });
+  const labelingTop = Array.from({ length: 10 }, (_, i) => ({
+    user_id: `1000000000000000${String(12 - i).padStart(2, '0')}`,
+    count: (10 - i) * 111,
+  }));
+  const embed = buildRankingEmbed('年間増加量ランキング', data, labelingTop, {
+    deluxe: true,
+    announcedAt: new Date('2026-12-31T14:55:00Z'), // 23:55 JST
+  });
+  assert.equal(embed.title, '👑 2026年 年間増加量ランキング');
+  assert.equal(embed.color, 0xFFD700);
+  assert.match(embed.description, /👑 MVP <@100000000000000012>/);
+  assert.ok(embed.description.includes('サーバー全体の年間増加量: **+1,492,452 XP**（参加 12人）'));
+  const total = embed.fields.find((f) => f.name.includes('総合'));
+  const lines = total.value.split('\n');
+  assert.equal(lines.length, 10);
+  assert.ok(lines[0].startsWith('🥇 '));
+  assert.ok(lines[1].startsWith('🥈 '));
+  assert.ok(lines[2].startsWith('🥉 '));
+  assert.ok(lines[3].startsWith('**4.** '));
+  assert.ok(lines[9].startsWith('**10.** '));
+  const labeling = embed.fields.find((f) => f.name.includes('ラベリング'));
+  assert.equal(labeling.value.split('\n').length, 10);
+  // Discord Embed制限: field 1024字・合計6000字以内
+  for (const field of embed.fields) {
+    assert.ok(field.value.length <= 1024, `${field.name}: ${field.value.length}`);
+  }
+  const totalChars = embed.title.length + embed.description.length
+    + embed.footer.text.length
+    + embed.fields.reduce((sum, f) => sum + f.name.length + f.value.length, 0);
+  assert.ok(totalChars <= 6000, `total ${totalChars}`);
+});
+
+test('buildRankingEmbed: 豪華版で該当者なしでも壊れない', () => {
+  const embed = buildRankingEmbed('年間', {
+    topText: [], topVoice: [], topTotal: [], totalDiff: 0, participantCount: 0,
+  }, [], { deluxe: true, announcedAt: new Date('2026-12-31T14:55:00Z') });
+  assert.match(embed.description, /MVP ［該当者なし］/);
+  assert.match(embed.description, /参加 0人/);
 });
