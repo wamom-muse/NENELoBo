@@ -4,6 +4,10 @@
 - labeling 画像 + .ocr.json（予測）+ ラベルJSON（確定値）。
   1人分はここに discord 情報（返信メッセージID・投稿者等）が付く。
   チーム／メドレーも今後は各画像に discord 情報が付く。
+  過去投稿のバックフィル分は discord の代わりに backfill
+  （channelId / messageId / authorId / postedAt の camelCase）に
+  由来情報が入るため、こちらも discord 記録として読み取る
+  （読まないと投稿者・チャンネル不明扱いで台帳に入らない）。
 - card-states/<messageId>.json（画像カードの payload）。
   bot-mini の過去投稿や、discord 情報が付いていないチーム／メドレーは
   こちらにしか記録が無い。
@@ -307,12 +311,38 @@ def _normalize_discord_record(raw):
     }
 
 
+def _backfill_record(prediction):
+    """バックフィル由来情報（backfill）を discord 記録形式で返す。
+
+    bot/backfill-result-history.js が書く camelCase 形式
+    {channelId, messageId, authorId, postedAt}。messageId は
+    bot の返信ではなく元の投稿そのものなので、message_id と
+    original_message_id の両方に入れる。ギルドは記録されて
+    いないため None（チャンネル解決キャッシュで補う）。
+    """
+    raw = (prediction or {}).get("backfill")
+    if not isinstance(raw, dict):
+        return None
+    return _normalize_discord_record({
+        "author_id": raw.get("authorId") or raw.get("author_id"),
+        "guild_id": raw.get("guildId") or raw.get("guild_id"),
+        "channel_id": raw.get("channelId") or raw.get("channel_id"),
+        "message_id": raw.get("messageId") or raw.get("message_id"),
+        "original_message_id": (
+            raw.get("messageId") or raw.get("message_id")),
+        "posted_at": raw.get("postedAt") or raw.get("posted_at"),
+        "bot": None,
+    })
+
+
 def _discord_records(prediction):
     """現在の discord 情報と discord_history（再投稿前の記録）を返す。
 
     同じ画像の再投稿では discord が最新へ上書きされ、旧記録は
     discord_history へ退避される。新曲チャレンジのように
     「期間内の最初の投稿」で判定したい側のために両方を渡す。
+    バックフィル由来情報も最古の記録として末尾に付ける
+    （discord と同じメッセージなら重複させない）。
     """
     records = []
     current = _normalize_discord_record((prediction or {}).get("discord"))
@@ -322,6 +352,12 @@ def _discord_records(prediction):
         record = _normalize_discord_record(raw)
         if record:
             records.append(record)
+    backfill = _backfill_record(prediction)
+    if backfill and not any(
+            r.get("message_id") == backfill.get("message_id")
+            and r.get("channel_id") == backfill.get("channel_id")
+            for r in records):
+        records.append(backfill)
     return records
 
 
@@ -389,8 +425,16 @@ def _entry_from_image(image_path, prediction, label, song_table=None):
         players = [normalize_player({})]
         kind = "solo"
 
+    # discord 情報が無いバックフィル分は backfill 由来情報で補う
+    backfill = _backfill_record(prediction) or {}
+
+    def _field(key):
+        value = discord.get(key) or backfill.get(key)
+        return str(value) if value else None
+
     posted_at = (
         parse_datetime(discord.get("posted_at"))
+        or backfill.get("posted_at")
         or parse_datetime((prediction or {}).get("recognized_at"))
         or _filename_datetime(name)
         or datetime.fromtimestamp(image_path.stat().st_mtime, tz=timezone.utc)
@@ -401,15 +445,12 @@ def _entry_from_image(image_path, prediction, label, song_table=None):
         "image_name": name,
         "song_title": song_title,
         "players": players,
-        "author_id": str(discord["author_id"]) if discord.get("author_id") else None,
+        "author_id": _field("author_id"),
         "posted_at": posted_at,
-        "channel_id": str(discord["channel_id"]) if discord.get("channel_id") else None,
-        "message_id": str(discord["message_id"]) if discord.get("message_id") else None,
-        "original_message_id": (
-            str(discord["original_message_id"])
-            if discord.get("original_message_id") else None
-        ),
-        "guild_id": str(discord["guild_id"]) if discord.get("guild_id") else None,
+        "channel_id": _field("channel_id"),
+        "message_id": _field("message_id"),
+        "original_message_id": _field("original_message_id"),
+        "guild_id": _field("guild_id"),
         "format": fmt or None,
         "label_source": label_source,
         "has_label": label is not None,

@@ -239,14 +239,16 @@ def build_rows(entries, song_table, song_ids=None, ranking_guilds=None,
     入れる）。None は絞り込みなし
     （単体テスト用。dashboard 経由では常に渡す）。
     stats を渡すと、対象条件を満たしながら帰属不明等で落ちた
-    記録数を unknown_author / unknown_guild / other_guild に数える。
+    記録数を missing_attribution（チャンネル・投稿時刻の記録なし）/
+    unknown_author / unknown_guild / other_guild に数える。
     戻り値は行 dict のリスト（キー順にソート済み）。
     """
     song_ids = song_ids or {}
     allowed_guild_ids, result_channel_guilds = _allowed_guilds(
         ranking_guilds)
     if stats is not None:
-        for key in ("unknown_author", "unknown_guild", "other_guild"):
+        for key in ("missing_attribution", "unknown_author",
+                    "unknown_guild", "other_guild"):
             stats.setdefault(key, 0)
     candidates = []
     for entry in entries or []:
@@ -262,6 +264,10 @@ def build_rows(entries, song_table, song_ids=None, ranking_guilds=None,
             channel_id = record.get("channel_id") or entry.get("channel_id")
             posted_at = entries_mod.parse_datetime(record.get("posted_at"))
             if not channel_id or posted_at is None:
+                # 帰属情報そのものが無い記録。育成でも特定できない
+                # ため、未収録内訳で見えるように数える
+                if stats is not None:
+                    stats["missing_attribution"] += 1
                 continue
             if not author_id:
                 if stats is not None:

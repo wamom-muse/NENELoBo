@@ -21,6 +21,7 @@ import logging
 import os
 import secrets
 import shutil
+import sys
 import threading
 import time
 import urllib.error
@@ -131,8 +132,15 @@ def create_app(config=None):
     app = Flask(__name__)
     app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
     # 台帳再構築の完了行など運用上見たい INFO を本番ログへ出す
-    # （既定の WARNING では gunicorn 経由で表に出なかった）
+    # （既定の WARNING では gunicorn 経由で表に出なかった）。
+    # Flask 既定の stderr ハンドラが付いていない環境でも
+    # docker compose logs に出るよう、無ければ明示的に付ける
     app.logger.setLevel(logging.INFO)
+    if not app.logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter(
+            "[%(asctime)s] %(levelname)s %(name)s: %(message)s"))
+        app.logger.addHandler(handler)
 
     data_dir = Path(os.environ.get("DATA_DIR", "/app/data"))
     cfg = {
@@ -552,8 +560,11 @@ def create_app(config=None):
         ledger_state["ledger"] = ledger
         app.logger.info(
             "自己ベスト台帳を再構築しました: %d行（元エントリ%d件、"
-            "未収録: 投稿者不明%d件・ギルド不明%d件・他ギルド%d件）",
-            len(rows), len(all_entries), stats.get("unknown_author", 0),
+            "未収録: 帰属情報なし%d件・投稿者不明%d件・"
+            "ギルド不明%d件・他ギルド%d件）",
+            len(rows), len(all_entries),
+            stats.get("missing_attribution", 0),
+            stats.get("unknown_author", 0),
             stats.get("unknown_guild", 0), stats.get("other_guild", 0))
         return ledger
 
@@ -616,14 +627,17 @@ def create_app(config=None):
             now - timedelta(days=CULTIVATION_RETRY_DAYS))
 
     def collect_cultivation_targets():
-        """特定すべき (author対象, channel対象) を返す。
-        許可リスト未同期・マスター読めない間は空。"""
+        """特定すべき (author対象, channel対象, 理由) を返す。
+
+        理由は対象0件のときの切り分け用（"unsynced" 許可リスト
+        未同期 / "no_song_table" マスター読めない / "ok" 通常）。
+        """
         ranking_guilds = sync_state["ranking_guilds"]
         if ranking_guilds is None:
-            return [], []
+            return [], [], "unsynced"
         _titles, table = song_data()
         if not table:
-            return [], []
+            return [], [], "no_song_table"
         all_entries = entries_mod.load_entries(
             cfg["images_dir"], cfg["card_state_dir"], song_table=table)
         targets = [e for e in all_entries
@@ -644,7 +658,7 @@ def create_app(config=None):
         channel_targets = [
             channel_id for channel_id in found["channel"]
             if _cache_retry_due(channel_cache.get(channel_id), now)]
-        return author_targets, channel_targets
+        return author_targets, channel_targets, "ok"
 
     def cultivate_batch(author_targets, channel_targets, batch):
         """対象を最大 batch 件だけ特定する。チャンネル解決を先に
@@ -694,6 +708,12 @@ def create_app(config=None):
         return processed, resolved, remaining_authors, remaining_channels
 
     def ledger_cultivation_loop():
+        app.logger.info(
+            "台帳帰属キャッシュ育成を開始します"
+            "（%s秒後、バッチ%d件・間隔%s秒）",
+            cfg["best_ledger_autobuild_delay_seconds"],
+            max(1, int(cfg["best_ledger_cultivation_batch"])),
+            cfg["best_ledger_cultivation_interval_seconds"])
         time.sleep(cfg["best_ledger_autobuild_delay_seconds"])
         batch = max(1, int(cfg["best_ledger_cultivation_batch"]))
         interval = max(
@@ -704,11 +724,23 @@ def create_app(config=None):
                 if ledger_state["building"]:
                     time.sleep(10)
                     continue
-                author_targets, channel_targets = \
+                author_targets, channel_targets, reason = \
                     collect_cultivation_targets()
                 if not author_targets and not channel_targets:
+                    # 対象0件でも理由を残す（動いていないのか
+                    # 特定すべきものが無いのかをログで切り分ける）
+                    app.logger.info(
+                        "台帳帰属キャッシュ育成: 対象なし（%s）",
+                        {"unsynced": "ランキング有効ギルド未同期",
+                         "no_song_table": "マスターデータが読めない",
+                         "ok": "特定すべき過去分なし"}.get(
+                             reason, reason))
                     time.sleep(600)
                     continue
+                app.logger.info(
+                    "台帳帰属キャッシュ育成: 対象 投稿者%d件・"
+                    "チャンネル%d件",
+                    len(author_targets), len(channel_targets))
                 while author_targets or channel_targets:
                     while ledger_state["building"]:
                         time.sleep(10)
@@ -737,10 +769,18 @@ def create_app(config=None):
 
     if cfg["best_ledger_autobuild"]:
         def ledger_watch_loop():
+            app.logger.info(
+                "自己ベスト台帳の鮮度確認を開始します（%s秒後）",
+                cfg["best_ledger_autobuild_delay_seconds"])
             time.sleep(cfg["best_ledger_autobuild_delay_seconds"])
             while True:
                 try:
-                    ensure_ledger_fresh_async()
+                    stale = ledger_is_stale()
+                    app.logger.info(
+                        "自己ベスト台帳の鮮度確認: %s",
+                        "古いため再構築します" if stale else "鮮度内")
+                    if stale:
+                        ensure_ledger_fresh_async()
                 except Exception:
                     app.logger.exception("台帳の鮮度確認に失敗しました")
                 time.sleep(600)
@@ -751,6 +791,10 @@ def create_app(config=None):
         threading.Thread(
             target=ledger_cultivation_loop, daemon=True,
             name="best-ledger-cultivation").start()
+    else:
+        app.logger.warning(
+            "自己ベスト台帳の自動再構築・育成は無効です"
+            "（BEST_LEDGER_AUTOBUILD）")
 
     def _discord_url(entry):
         channel_id = entry.get("channel_id")

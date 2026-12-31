@@ -619,6 +619,138 @@ class InternalApiTest(unittest.TestCase):
             self.assertEqual(row["user_id"], USER)
             self.assertIn(OTHER_CHANNEL, channel_calls)
 
+    def test_cultivation_imports_backfill_sidecars_and_logs(self):
+        # 本番の過去分は discord ではなく backfill
+        # （channelId/messageId/authorId/postedAt）に由来情報が
+        # 入る。これを読めないと対象0件で育成が空回りする
+        # （2026-12-31 本番で channel_guild_cache 0件のまま）。
+        # 育成開始・対象件数・バッチ・再構築のログも確認する
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("images", "card-states", "assets"):
+                (root / name).mkdir()
+            (root / "assets" / "musics.json").write_text(json.dumps(
+                [{"id": 1, "title": "テスト曲"}], ensure_ascii=False),
+                encoding="utf-8")
+            (root / "assets" / "musicDifficulties.json").write_text(
+                json.dumps([{
+                    "musicId": 1, "musicDifficulty": "master",
+                    "playLevel": 30, "totalNoteCount": 1000}]),
+                encoding="utf-8")
+            (root / "dashboard").mkdir()
+            best_ledger.save_ranking_guilds(
+                root / "dashboard" / "ranking-guilds.json",
+                [{"guild_id": GUILD, "result_channel_id": CHANNEL}])
+
+            def write_backfill(name, channel, user, message_id):
+                (root / "images" / name).write_bytes(b"\x89PNG dummy")
+                (root / "images" / (name + ".ocr.json")).write_text(
+                    json.dumps({
+                        "recognized_at": NOW.isoformat(),
+                        "results": [{
+                            "song_title": "テスト曲",
+                            "song_difficulty": "MASTER",
+                            **counts(1000)}],
+                        "backfill": {
+                            "channelId": channel,
+                            "messageId": message_id,
+                            "attachmentId": "901",
+                            "authorId": user,
+                            "postedAt": "2025-06-01T00:00:00+00:00"},
+                    }, ensure_ascii=False), encoding="utf-8")
+
+            write_backfill("old.png", OLD_CHANNEL, USER, "900")
+            write_backfill("other.png", OTHER_CHANNEL, OTHER, "902")
+
+            def fetch_channel(channel_id, tokens):
+                if channel_id == OLD_CHANNEL:
+                    return GUILD, True
+                return OTHER_GUILD, True
+
+            with self.assertLogs("app", level="INFO") as captured:
+                create_app({
+                    "images_dir": root / "images",
+                    "card_state_dir": root / "card-states",
+                    "assets_dir": root / "assets",
+                    "db_path": root / "dashboard" / "db.sqlite3",
+                    "api_keys_path": root / "api-keys.json",
+                    "best_ledger_path":
+                        root / "dashboard" / "best-ledger.json",
+                    "ranking_guilds_path":
+                        root / "dashboard" / "ranking-guilds.json",
+                    "user_directory_path":
+                        root / "dashboard" / "user-directory.json",
+                    "best_ledger_autobuild": True,
+                    "best_ledger_autobuild_delay_seconds": 0,
+                    "best_ledger_cultivation_batch": 100,
+                    "best_ledger_cultivation_interval_seconds": 0,
+                    "best_ledger_cultivation_call_delay_seconds": 0,
+                    "labeling_app_url": "",
+                    "dev_login": True,
+                    "internal_secret": "test-internal-secret",
+                    "fetch_message_author": lambda *a: None,
+                    "fetch_message_author_detailed": lambda *a: (None, True),
+                    "fetch_channel_guild": fetch_channel,
+                    "bot_tokens": ["dummy"],
+                })
+                deadline = time.monotonic() + 15
+                ledger = None
+                while time.monotonic() < deadline:
+                    ledger = best_ledger.load_ledger(
+                        root / "dashboard" / "best-ledger.json")
+                    if ledger and len(ledger["rows"]) == 1:
+                        break
+                    time.sleep(0.05)
+                # 再構築完了ログまで待つ
+                time.sleep(0.2)
+            self.assertIsNotNone(ledger)
+            self.assertEqual(len(ledger["rows"]), 1)
+            row = ledger["rows"][0]
+            self.assertEqual(row["channel_id"], OLD_CHANNEL)
+            self.assertEqual(row["guild_id"], GUILD)
+            self.assertEqual(row["user_id"], USER)
+            store = Store(root / "dashboard" / "db.sqlite3")
+            cache = store.get_channel_guild_cache_map()
+            self.assertEqual(cache[OLD_CHANNEL]["guild_id"], GUILD)
+            messages = "\n".join(captured.output)
+            self.assertIn("台帳帰属キャッシュ育成を開始します", messages)
+            self.assertIn("対象 投稿者0件・チャンネル2件", messages)
+            self.assertIn("台帳帰属キャッシュ育成: 2件処理", messages)
+            self.assertIn("自己ベスト台帳を再構築しました: 1行", messages)
+
+    def test_cultivation_logs_zero_target_reason(self):
+        # 対象0件でも理由がログに残る（未同期と対象なしの区別）
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("images", "card-states", "assets"):
+                (root / name).mkdir()
+            with self.assertLogs("app", level="INFO") as captured:
+                create_app({
+                    "images_dir": root / "images",
+                    "card_state_dir": root / "card-states",
+                    "assets_dir": root / "assets",
+                    "db_path": root / "dashboard" / "db.sqlite3",
+                    "api_keys_path": root / "api-keys.json",
+                    "best_ledger_path":
+                        root / "dashboard" / "best-ledger.json",
+                    "ranking_guilds_path":
+                        root / "dashboard" / "ranking-guilds.json",
+                    "user_directory_path":
+                        root / "dashboard" / "user-directory.json",
+                    "best_ledger_autobuild": True,
+                    "best_ledger_autobuild_delay_seconds": 0,
+                    "labeling_app_url": "",
+                    "dev_login": True,
+                    "internal_secret": "test-internal-secret",
+                    "fetch_message_author": lambda *a: None,
+                    "bot_tokens": ["dummy"],
+                })
+                time.sleep(1)
+            messages = "\n".join(captured.output)
+            self.assertIn(
+                "台帳帰属キャッシュ育成: 対象なし"
+                "（ランキング有効ギルド未同期）", messages)
+
     def test_directory_sync_and_query_join(self):
         self.write_result()
         self.internal("/internal/best-ledger/rebuild", {"wait": True})
@@ -747,7 +879,8 @@ class ChannelGuildResolutionTest(unittest.TestCase):
         self.assertEqual(rows[0]["guild_id"], GUILD)
         self.assertEqual(rows[0]["channel_id"], OLD_CHANNEL)
         self.assertEqual(stats, {
-            "unknown_author": 0, "unknown_guild": 0, "other_guild": 0})
+            "missing_attribution": 0, "unknown_author": 0,
+            "unknown_guild": 0, "other_guild": 0})
 
     def test_other_guild_old_channel_does_not_enter(self):
         stats = {}
