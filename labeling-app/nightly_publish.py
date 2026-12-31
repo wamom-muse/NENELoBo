@@ -29,6 +29,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import dataset_export
 import nightly_report_site
 import trace_analyze
 import trace_cache
@@ -36,6 +37,7 @@ import trace_cache
 DEFAULT_RUNS_DIR = "/app/data/labeling/nightly-runs"
 DEFAULT_SITE_DIR = "/app/data/labeling/nightly-site"
 DEFAULT_DROP_DIR = "/app/muse-drop"
+TRACE_IMPORT_ENV = "NIGHTLY_TRACE_IMPORT"
 # drop-catの上限。MB/MiBどちらの解釈でも収まるよう小さい方を使う。
 DROP_MAX_BYTES = 2_000_000
 
@@ -95,8 +97,77 @@ def _write_drop_file(drop_dir, run_id, analysis):
     return drop_file
 
 
+def _trace_import_enabled(env=None):
+    """NIGHTLY_TRACE_IMPORT 環境変数（既定有効、0/false/no/off で無効）。"""
+    env = os.environ if env is None else env
+    raw = env.get(TRACE_IMPORT_ENV)
+    if raw is None or raw == "":
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _resolve_data_dir(data_dir, runs_dir):
+    if data_dir is not None:
+        return Path(data_dir)
+    if str(runs_dir) == DEFAULT_RUNS_DIR:
+        return Path(dataset_export._default_data_dir())
+    return Path(runs_dir).parent
+
+
+def _run_trace_import_postprocess(records, *, runs_dir, data_dir=None,
+                                  enabled=None, env=None):
+    """サイト公開・drop配置後の後処理として trace 自動取り込みを実行する。
+
+    失敗しても例外を外へ出さず、失敗内容を標準エラーと戻り値集計に残す。
+    画像ディレクトリが無い環境では静かにスキップする。
+    """
+    is_enabled = _trace_import_enabled(env) if enabled is None else bool(
+        enabled)
+    if not is_enabled:
+        return {"status": "skipped", "reason": "disabled"}
+
+    resolved_data_dir = _resolve_data_dir(data_dir, runs_dir)
+    if not (resolved_data_dir / "images").is_dir():
+        return {"status": "skipped", "reason": "images_dir_missing"}
+
+    try:
+        summary = dataset_export.import_trace_records(
+            records, resolved_data_dir)
+    except Exception as e:
+        error_text = f"{type(e).__name__}: {e}"[:300]
+        print(
+            "警告: 夜間traceの自動取り込みに失敗しました（公開自体は成功）: "
+            f"{error_text}",
+            file=sys.stderr,
+        )
+        return {
+            "status": "failed",
+            "error_type": type(e).__name__,
+            "error": error_text,
+        }
+
+    result = {"status": "ok", **summary}
+    print(dataset_export.render_import_traces_summary(summary))
+    return result
+
+
+def _record_trace_import_summary(run_file, payload, import_summary):
+    """run JSON へ後処理集計（個人情報なし）を追記する。失敗しても公開は止めない。"""
+    try:
+        updated = dict(payload)
+        updated["trace_import"] = import_summary
+        content = json.dumps(
+            updated, ensure_ascii=False, indent=2).encode("utf-8")
+        dataset_export._atomic_write_bytes(run_file, content)
+    except Exception as e:
+        print(
+            f"警告: trace_import 集計の run JSON 記録に失敗しました: {e}",
+            file=sys.stderr,
+        )
+
+
 def publish(trace_path, manifest_path, meta, runs_dir, site_dir,
-            drop_dir=None):
+            drop_dir=None, *, data_dir=None, import_traces=None):
     records = trace_cache.load_trace_records(trace_path)
     manifest = trace_analyze.load_manifest(manifest_path)
     analysis = trace_analyze.analyze_records(records, manifest)
@@ -108,21 +179,29 @@ def publish(trace_path, manifest_path, meta, runs_dir, site_dir,
     runs_path = Path(runs_dir)
     runs_path.mkdir(parents=True, exist_ok=True)
     run_file = runs_path / f"{run_id}.json"
+    run_payload = {"meta": meta, "analysis": analysis}
     run_file.write_text(
-        json.dumps({"meta": meta, "analysis": analysis},
-                   ensure_ascii=False, indent=2),
+        json.dumps(run_payload, ensure_ascii=False, indent=2),
         encoding="utf-8")
     summaries = nightly_report_site.build_site(runs_path, site_dir)
     drop_file = None
+    drop_error = None
     if drop_dir is not None:
         try:
             drop_file = _write_drop_file(drop_dir, run_id, analysis)
         except DropWriteError as e:
             # サイト公開は済んでいる。失敗を握り潰さず、公開済み
-            # 情報を持たせて呼び出し側へ伝える。
+            # 情報を持たせて呼び出し側へ伝える。ただし後処理の
+            # trace自動取り込みはdrop配置の成否と独立に実行する。
             e.run_file = run_file
             e.summaries = summaries
-            raise
+            drop_error = e
+    import_summary = _run_trace_import_postprocess(
+        records, runs_dir=runs_dir, data_dir=data_dir,
+        enabled=import_traces)
+    _record_trace_import_summary(run_file, run_payload, import_summary)
+    if drop_error is not None:
+        raise drop_error
     return run_file, summaries, drop_file
 
 
@@ -150,6 +229,12 @@ def main(argv=None):
                              " ~/muse-drop のmount先）")
     parser.add_argument("--no-drop", action="store_true",
                         help="集計全文をmuse-dropへ置かない")
+    parser.add_argument("--data-dir", default=None,
+                        help="後処理の trace 自動取り込み対象データディレクトリ"
+                             "（未指定時は LABELING_DATA_DIR または runs-dir 親）")
+    parser.add_argument("--no-trace-import", action="store_true",
+                        help="後処理の trace 自動取り込みを行わない"
+                             f"（{TRACE_IMPORT_ENV}=0 でも無効化可）")
     args = parser.parse_args(argv)
     meta = {
         "run_id": args.run_id,
@@ -165,7 +250,9 @@ def main(argv=None):
     try:
         run_file, summaries, drop_file = publish(
             args.trace, args.manifest, meta, args.runs_dir, args.out,
-            drop_dir=None if args.no_drop else args.drop_dir)
+            drop_dir=None if args.no_drop else args.drop_dir,
+            data_dir=args.data_dir,
+            import_traces=False if args.no_trace_import else None)
     except DropWriteError as e:
         if e.run_file is not None:
             print(f"published {e.run_file} ({len(e.summaries)} runs)"
