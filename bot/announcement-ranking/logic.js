@@ -17,9 +17,21 @@ export const DIFFICULTY_SHORT = {
 
 // イベント名。ユーザーに見える名称はここで管理する。
 export const EVENT_NAME = '新曲チャレンジ';
+export const REVIVAL_EVENT_NAME = '復刻チャレンジ';
+
+/** ランキング種別。旧stateの記録は kind 無し＝新曲として扱う。 */
+export function rankingKind(ranking) {
+  return ranking?.kind === 'revival' ? 'revival' : 'new';
+}
+
+export function eventNameOf(ranking) {
+  return rankingKind(ranking) === 'revival'
+    ? REVIVAL_EVENT_NAME : EVENT_NAME;
+}
 
 export const ACTION_KEYS = [
   'announcement', 'dm', 'broadcast', 'spoiler', 'mysekai', 'ranking',
+  'revival',
 ];
 
 export const ACTION_LABELS = {
@@ -29,6 +41,7 @@ export const ACTION_LABELS = {
   spoiler: 'ネタバレ自動更新',
   mysekai: 'マイセカイ区切り投稿',
   ranking: EVENT_NAME,
+  revival: REVIVAL_EVENT_NAME,
 };
 
 const COUNT_KEYS = ['perfect', 'great', 'good', 'bad', 'miss'];
@@ -107,6 +120,25 @@ export function rankingPeriod(publishedAtMs) {
     23, 59, 59, 999,
   ) - JST_OFFSET_MS;
   return { startMs, endMs };
+}
+
+export const REVIVAL_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * 次回復刻の開始予定時刻。
+ * 最後の新曲追加から7日後が初回で、その後に復刻が始まっていれば
+ * 前回復刻開始+7日が次回。復刻開始後に新曲が来たら基準は
+ * その新曲追加へ戻る（復刻自体で基準を更新しない）。
+ * 最後の新曲追加が分からない間は null（勝手に始めない）。
+ */
+export function revivalDueMs({ lastNewSongMs, lastRevivalStartMs } = {}) {
+  const lastNew = Number(lastNewSongMs);
+  if (!Number.isFinite(lastNew) || lastNew <= 0) return null;
+  const lastRevival = Number(lastRevivalStartMs);
+  if (Number.isFinite(lastRevival) && lastRevival >= lastNew) {
+    return lastRevival + REVIVAL_INTERVAL_MS;
+  }
+  return lastNew + REVIVAL_INTERVAL_MS;
 }
 
 export function formatJst(ms) {
@@ -321,16 +353,65 @@ export function rankingCandidate(entry, ranking, exclusions = null) {
 }
 
 /**
+ * 自己ベスト台帳の行を復刻の初期順位候補へ変換する。
+ * 期間開始前の記録だけを対象にし（期間中の投稿は通常集計が正）、
+ * 判定合計・難易度・管理者除外を通常候補と同じ条件で検証する。
+ * 台帳は旧リザルトチャンネル分も含むためチャンネルは問わない
+ * （ギルドの絞り込みは dashboard 側の許可リストと参照条件が担う）。
+ */
+export function ledgerCandidate(row, ranking, exclusions = null) {
+  if (!row || row.song_title !== ranking.songTitle) return null;
+  if (row.guild_id && String(row.guild_id) !== String(ranking.guildId)) {
+    return null;
+  }
+  if (!row.user_id) return null;
+  const postedMs = toMs(row.posted_at ?? row.postedAt);
+  if (postedMs == null || postedMs >= ranking.startMs) return null;
+  const fakeEntry = {
+    key: row.entry_key ?? null,
+    original_message_id: row.original_message_id ?? null,
+    message_id: row.message_id ?? null,
+  };
+  if (isExcluded(fakeEntry, row, exclusions)) return null;
+  const resolved = resolveCountsAndDifficulty(
+    row, ranking, row.difficulty);
+  if (!resolved) return null;
+  const scored = difficultyPoints(
+    resolved.counts, resolved.totalNotes, resolved.level);
+  if (!scored) return null;
+  return {
+    key: row.entry_key ?? null,
+    imageName: row.image_name ?? null,
+    userId: String(row.user_id),
+    difficulty: resolved.difficulty,
+    counts: resolved.counts,
+    ...scored,
+    postedMs,
+    originalMessageId: row.original_message_id ?? null,
+    messageId: row.message_id ?? null,
+    fromLedger: true,
+  };
+}
+
+/**
  * 候補をユーザー×難易度の自己ベストへ畳み、順位付けする。
  * 同点は同順位（dense ranking）で、到達順に並べる。
  * 全難易度APは満点なので全員1位になり、達成順に積み上がる。
+ * ledgerRows を渡すと過去ベストが初期順位として入り、期間中の
+ * 投稿が上回った難易度だけ更新される（悪い記録で下がらない）。
  */
-export function aggregateRanking(entries, ranking, exclusions = null) {
+export function aggregateRanking(
+  entries, ranking, exclusions = null, ledgerRows = null,
+) {
   const seenImages = new Set();
   const byUser = new Map();
 
-  const candidates = (entries ?? [])
-    .map((entry) => rankingCandidate(entry, ranking, exclusions))
+  const candidates = [
+    ...(entries ?? [])
+      .map((entry) => rankingCandidate(entry, ranking, exclusions)),
+    ...(ledgerRows ?? [])
+      .map((row) => ledgerCandidate(row, ranking, exclusions)),
+  ]
     .filter(Boolean)
     .sort((a, b) => a.postedMs - b.postedMs);
 
@@ -407,11 +488,11 @@ export function formatRankingMessage(ranking, rows, phase = 'active') {
   const deadline = `${formatJst(ranking.endMs)} JST`;
   const lines = [];
   if (phase === 'final') {
-    lines.push(`🏁 ${EVENT_NAME}終了「${ranking.songTitle}」`);
+    lines.push(`🏁 ${eventNameOf(ranking)}終了「${ranking.songTitle}」`);
   } else if (phase === 'reminder') {
-    lines.push(`⏰ ${EVENT_NAME}残り1日「${ranking.songTitle}」`);
+    lines.push(`⏰ ${eventNameOf(ranking)}残り1日「${ranking.songTitle}」`);
   } else {
-    lines.push(`🎵 ${EVENT_NAME}開催「${ranking.songTitle}」`);
+    lines.push(`🎵 ${eventNameOf(ranking)}開催「${ranking.songTitle}」`);
   }
   lines.push(
     phase === 'final'
@@ -524,6 +605,7 @@ function boardSongPayload(ranking, rows, displayNames, { phase, nowMs }) {
   const { large, small, omitted } = boardDisplayRows(rows);
   return {
     title: ranking.songTitle,
+    kind: rankingKind(ranking),
     deadline: `${formatJst(ranking.endMs)} JST`,
     remaining: phase === 'final' ? '終了' : remainingLabel(ranking.endMs, nowMs),
     phase,
@@ -555,7 +637,7 @@ export function buildBoardPayload(items, displayNames = new Map(), options = {})
   return {
     type: 'ranking-board',
     mode: 'board',
-    event_name: EVENT_NAME,
+    event_name: shown.length ? eventNameOf(shown[0].ranking) : EVENT_NAME,
     omitted_songs: Math.max(0, sorted.length - shown.length),
     songs: shown.map(({ ranking, rows }) => boardSongPayload(
       ranking, rows, displayNames, { phase, nowMs })),
@@ -575,7 +657,7 @@ export function buildMyRankPayload(items, userId, displayName, options = {}) {
   return {
     type: 'ranking-board',
     mode: 'my-rank',
-    event_name: EVENT_NAME,
+    event_name: shown.length ? eventNameOf(shown[0].ranking) : EVENT_NAME,
     omitted_songs: Math.max(0, sorted.length - shown.length),
     songs: shown.map(({ ranking, rows }) => {
       const row = rows.find((r) => r.userId === String(userId)) ?? null;
@@ -583,6 +665,7 @@ export function buildMyRankPayload(items, userId, displayName, options = {}) {
         .filter((d) => ranking.difficulties?.[d] && !row?.best?.[d]);
       return {
         title: ranking.songTitle,
+        kind: rankingKind(ranking),
         deadline: `${formatJst(ranking.endMs)} JST`,
         remaining: remainingLabel(ranking.endMs, nowMs),
         phase: 'active',
@@ -610,12 +693,14 @@ export function buildMyRankPayload(items, userId, displayName, options = {}) {
 /** 1曲分ボード投稿本文（画像ありの短い版）。開始通知を兼ねる。 */
 export function formatSongBoardContent(ranking, phase = 'active') {
   if (phase === 'final') {
-    return `🏁 ${EVENT_NAME}終了「${ranking.songTitle}」\n`
+    return `🏁 ${eventNameOf(ranking)}終了「${ranking.songTitle}」\n`
       + '最終結果だよ。参加してくれてありがとう！';
   }
-  return `🎵 ${EVENT_NAME}「${ranking.songTitle}」\n`
+  const pastNote = rankingKind(ranking) === 'revival'
+    ? '過去の自己ベストが初期順位に入ってるよ。' : '';
+  return `🎵 ${eventNameOf(ranking)}「${ranking.songTitle}」\n`
     + `${formatJst(ranking.endMs)} JST までに、このチャンネルへ`
-    + 'リザルトを投稿しよう！\n'
+    + `リザルトを投稿しよう！${pastNote}\n`
     + `${SCORING_TEXT}（ソロ・メドレー内のソロ・対戦リザルト対象）`;
 }
 
@@ -669,10 +754,10 @@ export function boardDescription(items) {
     const top = rows[0]
       ? `1位${rows[0].points.toFixed(2)}点`
       : 'エントリーなし';
-    return `「${ranking.songTitle}」期限${formatJst(ranking.endMs)} JST `
+    return `${eventNameOf(ranking)}「${ranking.songTitle}」期限${formatJst(ranking.endMs)} JST `
       + `参加者${rows.length}人 全AP ${allApCount(rows, ranking)}人 ${top}`;
   });
-  let text = `${EVENT_NAME}: ${parts.join(' / ')}`;
+  let text = parts.join(' / ');
   if (sorted.length > 8) text += ` / ほか${sorted.length - 8}曲`;
   return text.length > 1024 ? `${text.slice(0, 1023)}…` : text;
 }
@@ -696,7 +781,7 @@ export function formatReminderNotice(entries, boardUrl = null) {
   const lines = entries.map((entry) => {
     const ranking = entry.ranking ?? entry;
     const url = entry.boardUrl ?? boardUrl;
-    return `⏰ 「${ranking.songTitle}」の${EVENT_NAME}は残り1日だよ`
+    return `⏰ 「${ranking.songTitle}」の${eventNameOf(ranking)}は残り1日だよ`
       + `（期限 ${formatJst(ranking.endMs)} JST）。`
       + (url ? ` 現在の順位はこちら: ${url}` : '');
   });
@@ -815,6 +900,7 @@ export function buildEventSongDecoration(
     .filter((d) => ranking.difficulties?.[d] && !row?.best?.[d]);
   return {
     title: ranking.songTitle,
+    kind: rankingKind(ranking),
     deadline: `${formatJst(ranking.endMs)} JST`,
     remaining: remainingLabel(ranking.endMs, nowMs),
     rank: row?.rank ?? null,
