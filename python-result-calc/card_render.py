@@ -51,6 +51,7 @@ remaining}]} を付けるとイベント仕様（外枠＋開催中バッジ＋�
 
 import os
 import re
+import struct
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
@@ -82,6 +83,25 @@ _FONT_CANDIDATES = {
 _FONT_WEIGHTS = {False: 500, True: 700}
 _font_path_cache = {}
 
+# 主フォントに無い記号（♣・★・♪等）のフォールバック候補。
+# 本番コンテナには Dockerfile で fonts-dejavu-core（DejaVu Sans /
+# Bold、約2.3MB）を入れる。カラー絵文字はどの候補にも無いため
+# 豆腐にせず省略する（_segment_runs 参照）。
+_FALLBACK_CANDIDATES = {
+    False: [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    ],
+    True: [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    ],
+}
+_fallback_paths_cache = {}
+_coverage_cache = {}
+
 
 def _font_path(bold):
     # CARD_FONT_PATH で明示指定できる（ローカル確認用）
@@ -105,9 +125,15 @@ def _font(size, bold=False):
     """
     path = _font_path(bold)
     if path is None:
-        return ImageFont.load_default(), 0
+        font = ImageFont.load_default()
+        font._card_size = size
+        font._card_bold = bold
+        return font, 0
     # Noto Sans CJK の TTC は index 0 が JP
     font = ImageFont.truetype(path, size, index=0)
+    # フォールバック振り分け（_segment_runs）用にサイズと太字を覚える
+    font._card_size = size
+    font._card_bold = bold
     try:
         font.set_variation_by_axes([_FONT_WEIGHTS[bold]])
         return font, 0
@@ -115,6 +141,178 @@ def _font(size, bold=False):
         pass
     stroke = 1 if bold and path == _font_path(False) else 0
     return font, stroke
+
+
+def _fallback_paths(bold):
+    if bold not in _fallback_paths_cache:
+        override = os.environ.get("CARD_FALLBACK_FONT_PATH")
+        paths = [override] if override and os.path.exists(override) else []
+        paths += [p for p in _FALLBACK_CANDIDATES[bold]
+                  if os.path.exists(p) and p not in paths]
+        _fallback_paths_cache[bold] = paths
+    return _fallback_paths_cache[bold]
+
+
+def _parse_cmap(data):
+    """TTF/TTC 先頭フォントの cmap から収録コードポイント集合を返す。
+
+    fontTools への依存を増やさないための最小実装（format 4 / 12）。
+    読めなければ空集合（全文字フォールバック扱い）にする。
+    """
+    try:
+        offset = 0
+        if data[:4] == b"ttcf":
+            offset = struct.unpack_from(">I", data, 12)[0]
+        num_tables = struct.unpack_from(">H", data, offset + 4)[0]
+        cmap_offset = None
+        for i in range(num_tables):
+            rec = offset + 12 + i * 16
+            if data[rec:rec + 4] == b"cmap":
+                cmap_offset = struct.unpack_from(">I", data, rec + 8)[0]
+                break
+        if cmap_offset is None:
+            return frozenset()
+        num_sub = struct.unpack_from(">H", data, cmap_offset + 2)[0]
+        subtables = []
+        for i in range(num_sub):
+            rec = cmap_offset + 4 + i * 8
+            platform, encoding, sub = struct.unpack_from(">HHI", data, rec)
+            fmt = struct.unpack_from(">H", data, cmap_offset + sub)[0]
+            # Unicode フル（format 12）を最優先、次に BMP（format 4）
+            rank = {(0, 12): 0, (3, 12): 0, (0, 4): 1, (3, 4): 1}.get(
+                (platform, fmt), 9)
+            subtables.append((rank, cmap_offset + sub, fmt))
+        subtables.sort()
+        covered = set()
+        for _rank, sub, fmt in subtables:
+            if fmt == 12:
+                n_groups = struct.unpack_from(">I", data, sub + 12)[0]
+                for i in range(n_groups):
+                    start, end, _glyph = struct.unpack_from(
+                        ">III", data, sub + 16 + i * 12)
+                    covered.update(range(start, end + 1))
+                return frozenset(covered)
+            if fmt == 4:
+                seg_count = struct.unpack_from(">H", data, sub + 6)[0] // 2
+                end_off = sub + 14
+                start_off = end_off + 2 * seg_count + 2
+                delta_off = start_off + 2 * seg_count
+                range_off = delta_off + 2 * seg_count
+                for i in range(seg_count):
+                    end = struct.unpack_from(
+                        ">H", data, end_off + i * 2)[0]
+                    start = struct.unpack_from(
+                        ">H", data, start_off + i * 2)[0]
+                    delta = struct.unpack_from(
+                        ">h", data, delta_off + i * 2)[0]
+                    ro = struct.unpack_from(
+                        ">H", data, range_off + i * 2)[0]
+                    for cp in range(start, min(end, 0xFFFE) + 1):
+                        if ro == 0:
+                            glyph = (cp + delta) & 0xFFFF
+                        else:
+                            glyph_off = (range_off + i * 2 + ro
+                                         + (cp - start) * 2)
+                            glyph = struct.unpack_from(
+                                ">H", data, glyph_off)[0]
+                            if glyph:
+                                glyph = (glyph + delta) & 0xFFFF
+                        if glyph:
+                            covered.add(cp)
+                return frozenset(covered)
+    except (struct.error, IndexError, OverflowError):
+        pass
+    return frozenset()
+
+
+def _coverage(path):
+    if path not in _coverage_cache:
+        try:
+            with open(path, "rb") as f:
+                _coverage_cache[path] = _parse_cmap(f.read())
+        except OSError:
+            _coverage_cache[path] = frozenset()
+    return _coverage_cache[path]
+
+
+def _segment_runs(text, size, bold):
+    """text を (文字列, フォント, stroke) のランへ分ける。
+
+    主フォントにグリフがある文字は主フォント、無い文字は
+    フォールバック候補のうち収録している最初のフォントで描く。
+    どこにも無い文字（カラー絵文字・異体字セレクタ等）は豆腐に
+    せず省略する。空白は主フォントの幅で残す。
+    """
+    primary, primary_stroke = _font(size, bold)
+    primary_path = _font_path(bold)
+    fallbacks = []
+    for path in _fallback_paths(bold):
+        if path == primary_path:
+            continue
+        font = ImageFont.truetype(path, size, index=0)
+        try:
+            font.set_variation_by_axes([_FONT_WEIGHTS[bold]])
+        except (OSError, AttributeError):
+            pass
+        fallbacks.append((path, font))
+    runs = []
+
+    def push(ch, font, stroke):
+        if runs and runs[-1][1] is font and runs[-1][2] == stroke:
+            runs[-1][0] += ch
+        else:
+            runs.append([ch, font, stroke])
+
+    for ch in str(text):
+        cp = ord(ch)
+        if ch.isspace() or primary_path is None \
+                or cp in _coverage(primary_path):
+            push(ch, primary, primary_stroke)
+            continue
+        for path, font in fallbacks:
+            if cp in _coverage(path):
+                push(ch, font, 0)
+                break
+        # 収録フォントが無い文字は省略する
+    return [(run, font, stroke) for run, font, stroke in runs]
+
+
+def _runs_width(runs):
+    width = 0.0
+    for run, font, stroke in runs:
+        width += font.getlength(run) + stroke * 2
+    return width
+
+
+def _draw_runs(draw, xy, text, size, bold, fill, anchor=None):
+    """フォールバック込みで text を描く。anchor は la/ra/mm 等。
+
+    幅はランごとの実測合計で、_text_width と一致させる。
+    ベースラインを揃えてランを横に並べる。
+    """
+    runs = _segment_runs(text, size, bold)
+    if not runs:
+        return
+    total = _runs_width(runs)
+    anchor = anchor or "la"
+    x, y = xy
+    if anchor[0] == "m":
+        x -= total / 2
+    elif anchor[0] == "r":
+        x -= total
+    ascent, descent = runs[0][1].getmetrics()
+    if len(anchor) > 1 and anchor[1] == "m":
+        baseline = y + (ascent - descent) / 2
+    elif len(anchor) > 1 and anchor[1] == "s":
+        baseline = y
+    elif len(anchor) > 1 and anchor[1] == "d":
+        baseline = y - descent
+    else:  # "a"（ascender 上端）が既定
+        baseline = y + ascent
+    for run, font, stroke in runs:
+        draw.text((x, baseline), run, font=font, fill=fill,
+                  anchor="ls", stroke_width=stroke)
+        x += font.getlength(run) + stroke * 2
 
 
 BG = (27, 32, 54)
@@ -239,8 +437,16 @@ def _team_subtitle(players):
 
 
 def _text_width(draw, text, font, stroke=0):
-    box = draw.textbbox((0, 0), text, font=font, stroke_width=stroke)
-    return box[2] - box[0]
+    # フォールバック文字の幅も実描画（_draw_runs）と一致させる
+    size = getattr(font, "_card_size", getattr(font, "size", 20))
+    bold = getattr(font, "_card_bold", False)
+    return _runs_width(_segment_runs(text, size, bold))
+
+
+def _draw_with_font(draw, xy, text, font, fill, anchor=None):
+    size = getattr(font, "_card_size", getattr(font, "size", 20))
+    bold = getattr(font, "_card_bold", False)
+    _draw_runs(draw, xy, text, size, bold, fill, anchor=anchor)
 
 
 def _fit_font(draw, text, size, max_width, bold=False, min_size=18):
@@ -262,9 +468,8 @@ def _draw_text(draw, xy, text, size, fill, bold=False, anchor=None,
     if max_width is not None:
         font, stroke, text = _fit_font(
             draw, text, size, max_width, bold, min_size=min_size)
-    else:
-        font, stroke = _font(size, bold)
-    draw.text(xy, text, font=font, fill=fill, anchor=anchor, stroke_width=stroke)
+        size = font._card_size
+    _draw_runs(draw, xy, text, size, bold, fill, anchor=anchor)
     return text
 
 
@@ -283,10 +488,9 @@ def _draw_phrase_after(draw, x, y, phrase, title_size, max_x):
         font, stroke = _font(size)
         if x + gap + _text_width(draw, phrase, font, stroke) <= max_x:
             # 小さい文字を曲名のベースラインに寄せる
-            draw.text(
-                (x + gap, y + (title_size - size) - 2),
-                phrase, font=font, fill=PHRASE, stroke_width=stroke,
-            )
+            _draw_with_font(
+                draw, (x + gap, y + (title_size - size) - 2),
+                phrase, font, PHRASE)
             return True
         size -= 2
     return False
@@ -306,20 +510,13 @@ def _gradient_image(width, height, c1=GRADIENT_FROM, c2=GRADIENT_TO):
 
 def _gradient_text(img, xy, text, size, bold=True):
     """文字マスクに左シアン→右ピンクのグラデーションを合成して描く。"""
-    font, stroke = _font(size, bold)
-    probe = ImageDraw.Draw(img)
-    box = probe.textbbox(xy, text, font=font, stroke_width=stroke)
-    width = max(box[2] - box[0], 1)
-    height = max(box[3] - box[1], 1)
+    runs = _segment_runs(text, size, bold)
+    width = max(int(_runs_width(runs)) + 2, 1)
+    ascent, descent = runs[0][1].getmetrics() if runs else (size, 0)
+    height = max(ascent + descent, 1)
     mask = Image.new("L", (width, height), 0)
-    ImageDraw.Draw(mask).text(
-        (xy[0] - box[0], xy[1] - box[1]),
-        text,
-        font=font,
-        fill=255,
-        stroke_width=stroke,
-    )
-    img.paste(_gradient_image(width, height), (box[0], box[1]), mask)
+    _draw_runs(ImageDraw.Draw(mask), (0, 0), text, size, bold, 255)
+    img.paste(_gradient_image(width, height), (xy[0], xy[1]), mask)
 
 
 def _gradient_bar(img, x, y, w, h, frac):
@@ -360,8 +557,7 @@ def _base(height, title, subtitle=None, subtitle_phrase=None, panel=True):
     if subtitle:
         font, stroke, fitted = _fit_font(
             draw, subtitle, 27, RIGHT - LEFT)
-        draw.text((LEFT, 100), fitted, font=font, fill=MUTED,
-                  stroke_width=stroke)
+        _draw_with_font(draw, (LEFT, 100), fitted, font, MUTED)
         if fitted == subtitle:
             _draw_phrase_after(
                 draw, LEFT + _text_width(draw, fitted, font, stroke),
@@ -398,7 +594,7 @@ def _render_single(player, rate_mode="100"):
     font, stroke, lines = _wrap_lines(draw, title, 30, 508, bold=True)
     y = 104
     for line in lines:
-        draw.text((LEFT, y), line, font=font, fill=TEXT, stroke_width=stroke)
+        _draw_with_font(draw, (LEFT, y), line, font, TEXT)
         y += 42
     # フレーズは曲名の最終行の右横へ。曲名が省略されていたら出さない
     if lines and "…" not in lines[-1]:
@@ -558,8 +754,7 @@ def _render_medley(players, rate_mode="100"):
         title_text = f"{i}曲目  {title}"
         font, stroke, fitted = _fit_font(
             draw, title_text, title_size, RIGHT - 584, bold=True)
-        draw.text((584, y), fitted, font=font, fill=TEXT,
-                  stroke_width=stroke)
+        _draw_with_font(draw, (584, y), fitted, font, TEXT)
         if fitted == title_text:
             _draw_phrase_after(
                 draw, 584 + _text_width(draw, fitted, font, stroke),
@@ -869,8 +1064,8 @@ def _pill_badge(draw, right, y, label, fill):
     w = text_w + 36
     h = 40
     draw.rounded_rectangle([right - w, y, right, y + h], h // 2, fill=fill)
-    draw.text((right - w // 2, y + h // 2), label, font=font,
-              fill=BAR_TEXT_DARK, anchor="mm", stroke_width=stroke)
+    _draw_with_font(draw, (right - w // 2, y + h // 2), label, font,
+                    BAR_TEXT_DARK, anchor="mm")
     return w
 
 

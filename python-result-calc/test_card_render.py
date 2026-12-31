@@ -672,5 +672,46 @@ class RateMode101Test(unittest.TestCase):
                          "rate_mode": "102"})
 
 
+class FontFallbackTest(unittest.TestCase):
+    """主フォントに無い記号（♣等）をフォールバックで描く。"""
+
+    def test_club_sign_uses_fallback_font(self):
+        import card_render as cr
+        from unittest import mock
+        primary = cr._font_path(True)
+        fallbacks = cr._fallback_paths(True)
+        if not primary or not fallbacks:
+            self.skipTest("フォントが無い環境")
+        real_coverage = cr._coverage
+
+        def fake_coverage(path):
+            if path == primary:
+                # 主フォントに ♣・★・♪ が無い状況を再現する
+                return real_coverage(path) - {0x2663, 0x2605, 0x266A}
+            return real_coverage(path)
+
+        with mock.patch.object(cr, "_coverage", fake_coverage):
+            runs = cr._segment_runs("クローバー♣クラブ ★♪", 30, True)
+        joined = "".join(run for run, _font, _stroke in runs)
+        self.assertEqual(joined, "クローバー♣クラブ ★♪")
+        fallback_runs = [run for run, font, _s in runs
+                         if getattr(font, "path", None) in fallbacks]
+        self.assertTrue(any("♣" in run for run in fallback_runs))
+
+    def test_uncovered_emoji_is_omitted_not_tofu(self):
+        import card_render as cr
+        runs = cr._segment_runs("名前✨テスト", 30, False)
+        joined = "".join(run for run, _font, _stroke in runs)
+        # ✨ を収録する候補があれば残り、無ければ省略される。
+        # どちらでも豆腐（.notdef）描画にはならない。
+        self.assertIn("名前", joined)
+        self.assertIn("テスト", joined)
+
+    def test_render_club_title(self):
+        player = dict(SAMPLE, song_title="クローバー♣クラブ -C♣C-",
+                      song_difficulty="MASTER", first_phrase="")
+        png_size(render_card({"type": "single", "players": [player]}))
+
+
 if __name__ == "__main__":
     unittest.main()

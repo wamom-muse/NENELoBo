@@ -19,6 +19,13 @@ export const DIFFICULTY_SHORT = {
 export const EVENT_NAME = '新曲チャレンジ';
 export const REVIVAL_EVENT_NAME = '復刻チャレンジ';
 
+// カード・ボード描画のリビジョン。描画側（python-result-calc）の
+// 見た目が変わって既存投稿を描き直したいときに上げる。
+// ボードの内容ハッシュとカード装飾の判定ハッシュに含めることで、
+// 内容が同じでも次回更新で再描画される。
+// 2: 記号フォールバックフォント（♣等の豆腐修正）
+export const CARD_RENDER_REVISION = 2;
+
 /** ランキング種別。旧stateの記録は kind 無し＝新曲として扱う。 */
 export function rankingKind(ranking) {
   return ranking?.kind === 'revival' ? 'revival' : 'new';

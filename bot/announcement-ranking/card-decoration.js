@@ -13,6 +13,7 @@ import {
   eventCandidateForPlayer,
   maxPoints,
   rankingKind,
+  CARD_RENDER_REVISION,
 } from './logic.js';
 
 export function createCardDecoration(ctx) {
@@ -37,7 +38,9 @@ export function createCardDecoration(ctx) {
       custom_chart_confirmed: Boolean(player?.custom_chart_confirmed),
     }));
     return createHash('sha256')
-      .update(JSON.stringify({ type: state.type, players }))
+      .update(JSON.stringify({
+        type: state.type, players, renderRevision: CARD_RENDER_REVISION,
+      }))
       .digest('hex');
   }
 
@@ -145,12 +148,17 @@ export function createCardDecoration(ctx) {
             - maxPoints(ranking)) > 0.01
             || (existing.kind ?? 'new') !== rankingKind(ranking));
       });
-      if (recorded?.playersHash === playersHash && !staleScoring) continue;
+      // 描画リビジョンが古い装飾済みカード（豆腐修正前等）も付け直す
+      const staleRender = eligible.length > 0
+        && (cardState.event?.songs ?? []).length > 0
+        && cardState.event?.render_revision !== CARD_RENDER_REVISION;
+      if (recorded?.playersHash === playersHash
+          && !staleScoring && !staleRender) continue;
       const existingTitles = (cardState.event?.songs ?? [])
         .map((song) => song?.title).filter(Boolean).sort();
       const eligibleTitles = eligible
         .map(({ ranking }) => ranking.songTitle).sort();
-      if (!recorded && !staleScoring
+      if (!recorded && !staleScoring && !staleRender
           && JSON.stringify(existingTitles)
             === JSON.stringify(eligibleTitles)) {
         // 投稿時点で正しく装飾済み（順位は投稿時点の暫定値のまま）
@@ -189,6 +197,7 @@ export function createCardDecoration(ctx) {
           name: songs.every((song) => song.kind === 'revival')
             ? REVIVAL_EVENT_NAME : EVENT_NAME,
           songs,
+          render_revision: CARD_RENDER_REVISION,
         }
         : null;
       const payload = {
@@ -305,6 +314,7 @@ export function createCardDecoration(ctx) {
       name: songs.every((song) => song.kind === 'revival')
         ? REVIVAL_EVENT_NAME : EVENT_NAME,
       songs,
+      render_revision: CARD_RENDER_REVISION,
     };
   }
 

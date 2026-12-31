@@ -25,6 +25,7 @@ import {
   formatRankingMessage,
   formatReminderNotice,
   rankingKind,
+  CARD_RENDER_REVISION,
 } from './logic.js';
 
 const RANKING_FETCH_INTERVAL_MS = 2 * 60 * 1000;
@@ -256,6 +257,7 @@ export function createRankingBoard(ctx) {
     const hash = createHash('sha256')
       .update(JSON.stringify({
         payload, content, phase, jacket: jacketAssetStamp(ranking),
+        renderRevision: CARD_RENDER_REVISION,
       }))
       .digest('hex');
 

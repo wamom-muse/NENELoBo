@@ -11,6 +11,10 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         tesseract-ocr \
         libtesseract5 \
+        # カード描画で M PLUS 1 に無い記号（♣・★・♪等）の
+        # フォールバック用 DejaVu Sans / Bold（約2.3MB）。
+        # card_render.py が欠落グリフだけこのフォントで描く。
+        fonts-dejavu-core \
         # tesseractが依存する可能性のある主要なライブラリ (状況に応じて調整)
         libleptonica-dev \
         # numpy/torchがビルドを必要とする場合（通常は不要だが、エラーが出る場合のみ追加）
