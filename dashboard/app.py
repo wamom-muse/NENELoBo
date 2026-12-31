@@ -196,6 +196,14 @@ def create_app(config=None):
         # 起動直後の全走査で通常リクエストと競合しないよう少し待つ
         "best_ledger_autobuild_delay_seconds": int(os.environ.get(
             "BEST_LEDGER_AUTOBUILD_DELAY_SECONDS", "60")),
+        # ランキング有効ギルド許可リストとユーザー一覧。
+        # 正は bot 側設定・メンバー一覧で、bot が内部APIで同期する
+        "ranking_guilds_path": (
+            Path(os.environ["RANKING_GUILDS_PATH"])
+            if os.environ.get("RANKING_GUILDS_PATH") else None),
+        "user_directory_path": (
+            Path(os.environ["USER_DIRECTORY_PATH"])
+            if os.environ.get("USER_DIRECTORY_PATH") else None),
     }
     if config:
         cfg.update(config)
@@ -203,6 +211,14 @@ def create_app(config=None):
         cfg["best_ledger_path"] = (
             Path(cfg["db_path"]).parent / "best-ledger.json")
     cfg["best_ledger_path"] = Path(cfg["best_ledger_path"])
+    if not cfg.get("ranking_guilds_path"):
+        cfg["ranking_guilds_path"] = (
+            Path(cfg["db_path"]).parent / "ranking-guilds.json")
+    cfg["ranking_guilds_path"] = Path(cfg["ranking_guilds_path"])
+    if not cfg.get("user_directory_path"):
+        cfg["user_directory_path"] = (
+            Path(cfg["db_path"]).parent / "user-directory.json")
+    cfg["user_directory_path"] = Path(cfg["user_directory_path"])
     app.config["DASH"] = cfg
 
     secret = os.environ.get("DASHBOARD_SESSION_SECRET", "")
@@ -428,8 +444,19 @@ def create_app(config=None):
     # キャッシュ。差分更新は持たず、鮮度（既定1時間）を過ぎたら
     # 裏スレッドで再構築する。修正・削除は再構築で必ず反映され、
     # 古い行が残らない代わりに、反映は最大で鮮度分だけ遅れる。
+    # 台帳に入れるのはランキング有効ギルド（bot が同期する
+    # 許可リスト）のデータだけ。未同期の間は空に保つ安全側。
+    # 表示名はユーザー一覧（別ファイル）で持ち、参照時に join する。
     ledger_state = {"ledger": None, "building": False}
     ledger_lock = threading.Lock()
+    sync_state = {
+        # None は未同期。同期後は [{guild_id, result_channel_id}]
+        "ranking_guilds": best_ledger_mod.load_ranking_guilds(
+            cfg["ranking_guilds_path"]),
+        "directory": best_ledger_mod.load_directory(
+            cfg["user_directory_path"]),
+    }
+    sync_lock = threading.Lock()
 
     def current_ledger():
         if ledger_state["ledger"] is None:
@@ -437,10 +464,26 @@ def create_app(config=None):
                 cfg["best_ledger_path"])
         return ledger_state["ledger"]
 
+    def ranking_guild_ids():
+        guilds = sync_state["ranking_guilds"]
+        if guilds is None:
+            return None
+        return sorted(g["guild_id"] for g in guilds)
+
     def rebuild_best_ledger():
         """全走査して台帳を作り直す。呼び出し側で ledger_lock を
         保持すること。マスターデータが読めないときは既存台帳を
-        空で上書きせず None を返す。"""
+        空で上書きせず None を返す。許可リスト未同期の間は
+        他ギルドのデータを入れないよう空の台帳を書く。"""
+        ranking_guilds = sync_state["ranking_guilds"]
+        if ranking_guilds is None:
+            ledger = best_ledger_mod.make_ledger(
+                [], 0, ranking_guild_ids=None)
+            best_ledger_mod.save_ledger(cfg["best_ledger_path"], ledger)
+            ledger_state["ledger"] = ledger
+            app.logger.info(
+                "ランキング有効ギルド未同期のため台帳は空です")
+            return ledger
         _titles, table = song_data()
         if not table:
             app.logger.warning(
@@ -455,8 +498,11 @@ def create_app(config=None):
             decorate_entries(all_entries[i:i + 500], now)
         rows = best_ledger_mod.build_rows(
             all_entries, table,
-            song_ids=best_ledger_mod.load_song_ids(cfg["assets_dir"]))
-        ledger = best_ledger_mod.make_ledger(rows, len(all_entries))
+            song_ids=best_ledger_mod.load_song_ids(cfg["assets_dir"]),
+            ranking_guilds=ranking_guilds)
+        ledger = best_ledger_mod.make_ledger(
+            rows, len(all_entries),
+            ranking_guild_ids=ranking_guild_ids())
         best_ledger_mod.save_ledger(cfg["best_ledger_path"], ledger)
         ledger_state["ledger"] = ledger
         app.logger.info(
@@ -478,8 +524,12 @@ def create_app(config=None):
         return True
 
     def ledger_is_stale():
-        age = best_ledger_mod.ledger_age_seconds(current_ledger())
-        return age is None or age > cfg["best_ledger_max_age_seconds"]
+        ledger = current_ledger()
+        age = best_ledger_mod.ledger_age_seconds(ledger)
+        if age is None or age > cfg["best_ledger_max_age_seconds"]:
+            return True
+        # 許可リストが構築時と変わっていたら鮮度内でも再構築する
+        return ledger.get("ranking_guild_ids") != ranking_guild_ids()
 
     def ensure_ledger_fresh_async():
         if ledger_is_stale() and not ledger_state["building"]:
@@ -1412,6 +1462,10 @@ def create_app(config=None):
         rows = best_ledger_mod.query_rows(
             ledger, guild_id, channel_id, song_title=song_title,
             song_id=song_id, limit=limit)
+        # 表示名と在籍状態はユーザー一覧から join する
+        # （保存は別。脱退済み・未知はセカイの住人表示）
+        rows = best_ledger_mod.join_display_names(
+            rows, sync_state["directory"], guild_id)
         return {
             "rows": rows,
             "built_at": ledger.get("built_at") if ledger else None,
@@ -1452,6 +1506,55 @@ def create_app(config=None):
             target=run_ledger_rebuild, daemon=True,
             name="best-ledger-rebuild").start()
         return True
+
+    @app.route("/internal/best-ledger/guilds", methods=["POST"])
+    def internal_best_ledger_guilds():
+        """ランキング有効ギルド許可リストの同期（bot から）。
+        正は bot 側設定。変わったら台帳を裏で再構築し、
+        対象外ギルドの行を消す。"""
+        guard = internal_guard()
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        guilds = best_ledger_mod.normalize_ranking_guilds(
+            body.get("guilds"))
+        if guilds is None:
+            return {"error": "invalid_params"}, 400
+        with sync_lock:
+            changed = sync_state["ranking_guilds"] != guilds
+            if changed:
+                best_ledger_mod.save_ranking_guilds(
+                    cfg["ranking_guilds_path"], guilds)
+                sync_state["ranking_guilds"] = guilds
+        if changed:
+            run_ledger_rebuild_async()
+        return {
+            "ok": True,
+            "changed": changed,
+            "guild_ids": [g["guild_id"] for g in guilds],
+        }
+
+    @app.route("/internal/user-directory/sync", methods=["POST"])
+    def internal_user_directory_sync():
+        """ユーザー一覧の同期（bot から）。ランキング有効ギルドの
+        メンバー全一覧を受け取り、載っていない既存ユーザーを
+        脱退（present=false）にする。空・不正なペイロードは
+        前回状態を維持したまま弾く。"""
+        guard = internal_guard()
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        guild_id = str(body.get("guild_id") or "")
+        members = best_ledger_mod.normalize_members(body.get("members"))
+        if not guild_id.isdigit() or len(guild_id) > 32 \
+                or members is None:
+            return {"error": "invalid_params"}, 400
+        with sync_lock:
+            present, departed = best_ledger_mod.apply_member_sync(
+                sync_state["directory"], guild_id, members)
+            best_ledger_mod.save_directory(
+                cfg["user_directory_path"], sync_state["directory"])
+        return {"ok": True, "present": present, "departed": departed}
 
     @app.route("/internal/send", methods=["POST"])
     def internal_send():
