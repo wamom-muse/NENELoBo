@@ -32,6 +32,7 @@ import { createTempChannelTickets } from './tickets.js';
 import { createTempChannelVoiceRooms } from './voice-rooms.js';
 import { createTempChannelVoiceCommands } from './voice-commands.js';
 import { createTempChannelLifecycle } from './lifecycle.js';
+import { createNoopIdentity } from '../identity/service.js';
 
 export function createTempChannelsService(client, config, deps = {}) {
   const store = deps.store ?? new TempChannelsStore(config.dataDir);
@@ -108,6 +109,8 @@ export function createTempChannelsService(client, config, deps = {}) {
   const ctx = {
     client,
     config,
+    // アカウント統合。連携アカウントは1人として扱う（未注入時は全員単独）。
+    identity: deps.identity ?? createNoopIdentity(),
     store,
     state,
     save,

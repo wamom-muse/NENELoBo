@@ -9,6 +9,7 @@ import { initLevel } from './level/index.js';
 import { initTempChannels } from './temp-channels/index.js';
 import { initPomodoro } from './pomodoro/index.js';
 import { initAutomod } from './automod/index.js';
+import { initIdentity } from './identity/index.js';
 
 // クライアントの作成
 // GuildMembers / Partials.GuildMember は認証（verify）機能用。
@@ -55,10 +56,17 @@ initVerify(client).catch((e) => {
   console.error('[verify] 初期化で予期しないエラー:', e);
 });
 
+// アカウント統合（identity）機能。複数アカウントを1人として扱う連携基盤で、
+// level / temp-channels より先に作って両方へ deps で渡す。
+// IDENTITY_ENABLED=0 で無効化（全員「自分自身が代表」の従来動作）。
+const identity = initIdentity(client);
+
 // レベル（level）機能。LEVEL_* 未設定なら無効化されて従来通り起動する。
 // 初期化失敗でも本体は落とさない（initLevel 内で握る）。
 // ポモドーロ完遂EXPの付与口として service を後段へ渡す。
-const levelReady = initLevel(client).catch((e) => {
+const levelReady = initLevel(client, process.env, {
+  identity: identity.service,
+}).catch((e) => {
   console.error('[level] 初期化で予期しないエラー:', e);
   return null;
 });
@@ -67,7 +75,9 @@ const levelReady = initLevel(client).catch((e) => {
 // Discord 上の管理者コマンドで行う。TEMP_CHANNELS_ENABLED=0 で無効化。
 // 初期化失敗でも本体は落とさない（initTempChannels 内で握る）。
 // service はポモドーロの入室時ダッシュボード用に部屋照会口として渡す。
-const tempChannelsReady = initTempChannels(client).catch((e) => {
+const tempChannelsReady = initTempChannels(client, process.env, {
+  identity: identity.service,
+}).catch((e) => {
   console.error('[temp-channels] 初期化で予期しないエラー:', e);
   return null;
 });
