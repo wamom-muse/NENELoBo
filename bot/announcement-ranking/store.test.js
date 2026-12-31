@@ -152,3 +152,33 @@ test('旧ランキング設定channelIdは両チャンネルへ移行する', (t
   assert.equal(g2.resultChannelId, 'old-ch');
   assert.equal(g2.boardChannelId, 'board-ch');
 });
+
+test('復刻設定が無い旧stateは新曲チャレンジONのギルドでONへ移行する', (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
+    version: 1,
+    cursorMs: 0,
+    guilds: {
+      g1: {
+        ranking: {
+          enabled: true, resultChannelId: 'r', boardChannelId: 'b',
+        },
+      },
+      g2: { ranking: { enabled: false } },
+      g3: {
+        ranking: {
+          enabled: true, resultChannelId: 'r', boardChannelId: 'b',
+        },
+        revival: { enabled: false },
+      },
+    },
+  }));
+  const store = new AnnouncementRankingStore(dir, { env: {} });
+  store.load({ initialCursorMs: 0 });
+  assert.equal(store.guildSettings('g1').revival.enabled, true);
+  assert.equal(store.guildSettings('g2').revival.enabled, false);
+  // 明示OFFは上書きしない
+  assert.equal(store.guildSettings('g3').revival.enabled, false);
+  assert.equal(canEnableAction(store.guildSettings('g1'), 'revival').ok, true);
+  assert.equal(canEnableAction(store.guildSettings('g2'), 'revival').ok, false);
+});
