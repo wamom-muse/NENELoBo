@@ -383,6 +383,41 @@ class LabelingAppTest(unittest.TestCase):
             {"exact": 1, "mismatch": 1, "unknown": 1})
         self.assertEqual(data["queue"][0]["draft_origin"], "mismatch")
 
+    def test_boxes_queue_only_labeled_images(self):
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        label = {"song_title": "Calc.",
+                 "players": [dict(COUNTS, difficulty="MASTER")],
+                 "source": "manual"}
+        match_pred = {"results": [dict(
+            COUNTS, song_title="Calc.", song_difficulty="MASTER")]}
+        # 通常入力済み・座標未入力 -> 出る
+        self.write_image("a_labeled.png", label=label,
+                         prediction=match_pred)
+        # 通常未入力（下書きありでも）-> 出ない
+        self.write_image("b_unlabeled_draft.png", prediction=match_pred)
+        (_IMAGES / "b_unlabeled_draft.png.boxes-draft.json").write_text(
+            json.dumps({"boxes": [box], "draft_origin": "exact"}),
+            encoding="utf-8")
+        # 通常未入力・座標入力済み -> 出ないし進捗にも数えない
+        self.write_image("c_unlabeled_done.png", prediction=match_pred)
+        (_IMAGES / "c_unlabeled_done.png.boxes.json").write_text(
+            json.dumps({"boxes": [box]}), encoding="utf-8")
+        # 通常入力済み・座標入力済み -> 進捗の分子に入る
+        self.write_image("d_both_done.png", label=label,
+                         prediction=match_pred)
+        (_IMAGES / "d_both_done.png.boxes.json").write_text(
+            json.dumps({"boxes": [box]}), encoding="utf-8")
+        labeling_app._invalidate_list_cache()
+        data = self.client.get("/api/boxes-queue").get_json()
+        self.assertEqual([q["name"] for q in data["queue"]],
+                         ["a_labeled.png"])
+        self.assertEqual(data["queue_total"], 1)
+        self.assertEqual(data["boxes_draft"], 0)
+        self.assertEqual(data["labeled"], 2)
+        self.assertEqual(data["boxes_done"], 1)
+        self.assertEqual(data["boxes_total"], 2)
+
     def test_index_box_mode_auto_switch_shortcuts_and_draft_progress(self):
         html = self.client.get("/").get_data(as_text=True)
         # 描画確定（pointerup + mode='draw'）でのクラス自動切替
@@ -605,15 +640,19 @@ class LabelingAppTest(unittest.TestCase):
             data = self.client.get(path).get_json()
             self.assertEqual(data["total"], 4, path)
             self.assertEqual(data["labeled"], 2, path)
-            self.assertEqual(data["boxes_done"], 2, path)
+            # 座標進捗は通常入力済みが対象。座標のみ（b）は数えない
+            self.assertEqual(data["boxes_done"], 1, path)
+            self.assertEqual(data["boxes_total"], 2, path)
 
     def test_index_progress_5050_and_ranking_breakdown_ui(self):
         html = self.client.get("/").get_data(as_text=True)
         # 50/50 進捗計算・総合主表示・内訳・折り返し可能なスタイル
-        self.assertIn("function setProgress(labeled, boxesDone, total", html)
-        self.assertIn("((l / t + b / t) / 2 * 100)", html)
+        self.assertIn(
+            "function setProgress(labeled, boxesDone, total, boxesTotal",
+            html)
+        self.assertIn("((l / t + (bt > 0 ? b / bt : 0)) / 2 * 100)", html)
         self.assertIn("総合進捗: ${pct.toFixed(1)}%", html)
-        self.assertIn("通常 ${l}/${t}件・座標 ${b}/${t}件", html)
+        self.assertIn("通常 ${l}/${t}件・座標 ${b}/${bt}件", html)
         self.assertIn("flex-wrap: wrap", html.split("#progress {", 1)[1].split("}", 1)[0])
         # ランキング内訳併記と textContent による安全な描画
         ranking_fn = html.split("async function loadRanking()", 1)[1].split(
