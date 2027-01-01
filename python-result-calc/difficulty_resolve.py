@@ -33,7 +33,7 @@ def assets_dir():
 
 
 def _load_master_difficulties(directory):
-    """(曲名, 難易度大文字, playLevel, totalNoteCount) のリストを返す。
+    """(曲名, 難易度大文字, playLevel, totalNoteCount, isPlus) のリスト。
 
     読めなければ空リスト（呼び出し側は「引けない」として扱う）。
     """
@@ -55,20 +55,25 @@ def _load_master_difficulties(directory):
         if title and difficulty:
             entries.append(
                 (title, str(difficulty).upper(),
-                 d.get("playLevel"), d.get("totalNoteCount"))
+                 d.get("playLevel"), d.get("totalNoteCount"),
+                 d.get("isPlus") is True)
             )
     return entries
 
 
 def load_level_map(directory=None):
-    """(曲名, 難易度) -> playLevel の表。レベル表示は描画時にここから引く。"""
+    """(曲名, 難易度) -> 表示用レベルの表。isPlus なら「29+」文字列。
+
+    レベル表示は描画時にここから引く。数値として使う箇所は無い
+    （点数計算は dashboard / bot 側が数値の playLevel で行う）。
+    """
     directory = directory or assets_dir()
     if directory not in _level_map_cache:
         level_map = {
-            (title, difficulty): play_level
-            for title, difficulty, play_level, _ in _load_master_difficulties(
-                directory
-            )
+            (title, difficulty): (
+                f"{play_level}+" if is_plus else play_level)
+            for title, difficulty, play_level, _, is_plus
+            in _load_master_difficulties(directory)
             if play_level is not None
         }
         logging.info(f"レベル表を読み込んだ: {len(level_map)} 件 ({directory})")
@@ -81,9 +86,8 @@ def load_total_notes_map(directory=None):
     directory = directory or assets_dir()
     if directory not in _total_notes_map_cache:
         total_map = {}
-        for title, difficulty, _, total_notes in _load_master_difficulties(
-            directory
-        ):
+        for title, difficulty, _, total_notes, _ in (
+                _load_master_difficulties(directory)):
             if total_notes:
                 total_map.setdefault(title, {})[difficulty] = total_notes
         logging.info(f"総ノーツ数表を読み込んだ: {len(total_map)} 件 ({directory})")
