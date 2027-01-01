@@ -566,7 +566,7 @@ let myRole = 'owner';
 let queueItems = [];
 let queueOrder = localStorage.getItem('labelingQueueOrder') || 'default';
 // 座標入力モード: キューが座標未入力優先（不一致・例外レイアウト先行）に
-// 切り替わり、画像上に矩形レイヤーが出る。通常ラベリングとは独立。
+// 切り替わり、画像上に矩形レイヤーが出る。対象は通常入力済みの画像だけ。
 let boxMode = false;
 let labelBoxes = [];        // 編集中の矩形（原画像正規化座標）
 let boxBaseVersion = null;
@@ -774,11 +774,13 @@ async function loadNotResult() {
     });
   } catch (e) { /* 申告一覧は補助表示 */ }
 }
-function setProgress(labeled, boxesDone, total, extra = '') {
+function setProgress(labeled, boxesDone, total, boxesTotal, extra = '') {
   const l = Number(labeled) || 0;
   const b = Number(boxesDone) || 0;
   const t = Number(total) || 0;
-  const pct = t > 0 ? ((l / t + b / t) / 2 * 100) : 0;
+  // 座標の対象は通常入力済みだけなので分母は boxesTotal（=通常入力済み件数）
+  const bt = Number(boxesTotal) || 0;
+  const pct = t > 0 ? ((l / t + (bt > 0 ? b / bt : 0)) / 2 * 100) : 0;
   document.getElementById('progressBar').style.width = pct.toFixed(1) + '%';
   const el = document.getElementById('progress');
   el.textContent = '';
@@ -787,7 +789,7 @@ function setProgress(labeled, boxesDone, total, extra = '') {
   el.appendChild(main);
   const detail = document.createElement('span');
   detail.className = 'progress-sub';
-  detail.textContent = `（通常 ${l}/${t}件・座標 ${b}/${t}件）`;
+  detail.textContent = `（通常 ${l}/${t}件・座標 ${b}/${bt}件）`;
   el.appendChild(detail);
   if (extra) {
     const ex = document.createElement('span');
@@ -813,9 +815,11 @@ async function refresh(opts = {}) {
     if (boxMode) {
       boxDraftCount = data.boxes_draft || 0;
       setProgress(data.labeled || 0, data.boxes_done || 0, data.total || 0,
+        data.boxes_total || 0,
         `座標未入力 ${data.queue_total} 件（下書きあり ${data.boxes_draft || 0} 件${boxesDraftBreakdown(data)}）`);
     } else {
       setProgress(data.labeled || 0, data.boxes_done || 0, data.total || 0,
+        data.boxes_total || 0,
         `未入力 ${data.total_unlabeled} 件`);
     }
     // リストは非表示（開いたら先頭画像を即表示）なので描画しない。
@@ -831,11 +835,13 @@ async function refresh(opts = {}) {
     setProgress(queueData.labeled ?? data.labeled ?? 0,
       queueData.boxes_done ?? data.boxes_done ?? 0,
       queueData.total || data.total || 0,
+      queueData.boxes_total ?? data.boxes_total ?? 0,
       `座標未入力 ${queueData.queue_total} 件（下書きあり ${queueData.boxes_draft || 0} 件${boxesDraftBreakdown(queueData)}）`);
   } else {
     setProgress(data.labeled || 0,
       data.boxes_done ?? queueData.boxes_done ?? 0,
       data.total || 0,
+      data.boxes_total ?? queueData.boxes_total ?? 0,
       `未入力 ${queueData.total_unlabeled} 件`);
   }
   queueItems = queueData.queue || [];
