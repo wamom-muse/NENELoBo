@@ -407,9 +407,8 @@ def _difficulty_text(player):
     level = load_level_map().get((player.get("song_title"), difficulty))
     if level is None:
         return difficulty
-    # APPEND はゲーム内表記に合わせて Lv.31+ のように「+」を付ける
-    plus = "+" if difficulty == "APPEND" else ""
-    return f"{difficulty} Lv.{level}{plus}"
+    # isPlus の曲はレベル表に「29+」形式で入っている（難易度問わず）
+    return f"{difficulty} Lv.{level}"
 
 
 def _first_phrase(player):
