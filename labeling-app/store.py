@@ -59,6 +59,64 @@ def append_audit(action, image, old=None, new=None, discord_edit=None):
     return record
 
 
+def read_recent_audit_history(limit=50, user_id=None, chunk_size=65536):
+    """監査ログ末尾から保存履歴（label_save / boxes_save）をチャンク読みで取得。
+
+    ファイル全体を読まず末尾から逆順にチャンク読みし、必要件数に達したら止める。
+    user_id が指定された場合は該当ユーザーの記録のみ返す。
+    """
+    if limit <= 0 or not AUDIT_LOG_PATH.is_file():
+        return []
+    target_uid = None if user_id is None else str(user_id)
+    results = []
+    try:
+        with open(AUDIT_LOG_PATH, "rb") as f:
+            pos = f.seek(0, os.SEEK_END)
+            carry = b""
+            while pos > 0 and len(results) < limit:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                buf = f.read(read_size) + carry
+                lines = buf.split(b"\n")
+                if pos > 0:
+                    carry = lines[0]
+                    complete = lines[1:]
+                else:
+                    carry = b""
+                    complete = lines
+                for raw in reversed(complete):
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        record = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    action = record.get("action")
+                    if action not in ("label_save", "boxes_save"):
+                        continue
+                    image = record.get("image")
+                    if not image:
+                        continue
+                    if target_uid is not None and str(record.get("user_id") or "") != target_uid:
+                        continue
+                    results.append({
+                        "at": record.get("at") or "",
+                        "image": image,
+                        "action": action,
+                        "kind": "通常" if action == "label_save" else "座標",
+                        "username": record.get("username") or "",
+                    })
+                    if len(results) >= limit:
+                        break
+    except OSError:
+        return []
+    return results
+
+
 def load_not_result():
     try:
         with open(NOT_RESULT_PATH, encoding="utf-8") as f:
