@@ -160,6 +160,11 @@ class NightlyPublishTest(unittest.TestCase):
         test_dataset_export.write_json(
             images / "01.png.json", test_dataset_export.make_label())
         sha = hashlib.sha256(img_bytes).hexdigest()
+        img_bytes2 = test_dataset_export.make_png_bytes(160, 90, seed=8)
+        (images / "02.png").write_bytes(img_bytes2)
+        test_dataset_export.write_json(
+            images / "02.png.json", test_dataset_export.make_label())
+        sha2 = hashlib.sha256(img_bytes2).hexdigest()
         record = {
             "trace": {
                 "trace_version": 1,
@@ -190,9 +195,40 @@ class NightlyPublishTest(unittest.TestCase):
             "label": test_dataset_export.make_label(),
             "line": 1,
         }
+        record2 = {
+            "trace": {
+                "trace_version": 1,
+                "image_id": f"sha256:{sha2}",
+                "image": {"width": 160, "height": 90},
+                "chart_type": {
+                    "chart_type": "official",
+                    "chart_type_reasons": ["difficulty_pill_no_logo"],
+                    "custom_chart_confirmed": False,
+                },
+                "regions": {
+                    "perfect_labels": [
+                        {"x0": 0.2, "y0": 0.3, "x1": 0.35, "y1": 0.36},
+                    ],
+                    "miss_labels": [],
+                },
+                "final": {
+                    "results": [dict(
+                        test_dataset_export.COUNTS,
+                        perfect=1,  # 不一致
+                        player=1,
+                        song_title=test_dataset_export.SECRET_SONG,
+                        song_difficulty="MASTER",
+                    )],
+                },
+            },
+            "label": test_dataset_export.make_label(),
+            "line": 2,
+        }
         trace_file = root / "traces.jsonl"
         trace_file.write_text(
-            json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+            "\n".join(json.dumps(r, ensure_ascii=False)
+                      for r in (record, record2)) + "\n",
+            encoding="utf-8")
 
         call_order = []
         orig_build_site = nightly_publish.nightly_report_site.build_site
@@ -249,19 +285,35 @@ class NightlyPublishTest(unittest.TestCase):
         drop_text = drop_file.read_text(encoding="utf-8")
         self.assertIn("集計全文", drop_text)
         self.assertIn("== trace 自動取り込みサマリ ==", drop_text)
-        self.assertIn("座標下書き: 生成=1", drop_text)
-        self.assertIn("創作譜面フラグ: custom自動入力=1", drop_text)
+        self.assertIn(
+            "座標下書き: 生成=2 (完全一致由来=1, 不一致由来=1", drop_text)
+        self.assertIn(
+            "譜面種別: 自動入力=2 (official=1, custom=1", drop_text)
         self.assertNotIn(test_dataset_export.SECRET_SONG, drop_text)
         self.assertNotIn("01.png", drop_text)
+        self.assertNotIn("02.png", drop_text)
         self.assertTrue((images / "01.png.boxes-draft.json").is_file())
+        self.assertTrue((images / "02.png.boxes-draft.json").is_file())
         label_after = json.loads(
             (images / "01.png.json").read_text(encoding="utf-8"))
         self.assertEqual(label_after["chart_type"], "custom")
+        self.assertEqual(label_after["chart_type_source"], "auto")
+        label_after2 = json.loads(
+            (images / "02.png.json").read_text(encoding="utf-8"))
+        self.assertEqual(label_after2["chart_type"], "official")
+        self.assertEqual(label_after2["chart_type_source"], "auto")
         payload = json.loads(run_file.read_text(encoding="utf-8"))
         self.assertEqual(payload["trace_import"]["status"], "ok")
-        self.assertEqual(payload["trace_import"]["boxes"]["written"], 1)
-        self.assertEqual(payload["trace_import"]["chart_type"]["updated"], 1)
-        self.assertIn("座標下書き: 生成=1", out_buf.getvalue())
+        self.assertEqual(payload["trace_import"]["boxes"]["written"], 2)
+        self.assertEqual(payload["trace_import"]["boxes"]["written_exact"], 1)
+        self.assertEqual(
+            payload["trace_import"]["boxes"]["written_mismatch"], 1)
+        self.assertEqual(payload["trace_import"]["chart_type"]["updated"], 2)
+        self.assertEqual(
+            payload["trace_import"]["chart_type"]["updated_official"], 1)
+        self.assertEqual(
+            payload["trace_import"]["chart_type"]["updated_custom"], 1)
+        self.assertIn("座標下書き: 生成=2", out_buf.getvalue())
 
     def test_publish_disabled_by_env_var(self):
         tmp = tempfile.TemporaryDirectory()
