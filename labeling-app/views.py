@@ -671,9 +671,11 @@ def api_boxes_queue():
         rank(e), e["skipped"],
         e["ocr_at"] if e["ocr_at"] is not None else float("inf"),
         e["name"]))
+    boxes_draft = sum(1 for e in queue if e["has_draft"])
     return jsonify({
         "total": total,
         "boxes_done": done,
+        "boxes_draft": boxes_draft,
         "queue": queue[:limit],
         "queue_total": len(queue),
     })
