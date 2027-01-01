@@ -36,8 +36,31 @@ COORDINATE_SPACE = "original_image_normalized"
 CROP_COORDINATE_SPACE = "center_crop_5_3_normalized"
 BOX_CLASSES = ("PERFECT", "MISS")
 BOX_SOURCES = ("manual", "auto")
+DRAFT_ORIGINS = ("exact", "mismatch")
 MAX_BOXES = 20  # 5人 × PERFECT/MISS = 10 が上限想定。余裕を持たせる
 MIN_BOX_SIZE = 0.001
+
+
+def normalize_draft_origin(value):
+    """下書き由来を exact / mismatch へ正規化する。該当しなければ None。"""
+    if not isinstance(value, str):
+        return None
+    s = value.strip().lower()
+    return s if s in DRAFT_ORIGINS else None
+
+
+def get_draft_origin(container):
+    """下書き dict から由来（exact / mismatch / None）を取り出す。
+
+    旧形式の下書き（draft_origin 欄なし）は None を返し互換を保つ。
+    """
+    if not isinstance(container, dict):
+        return None
+    for key in ("draft_origin", "origin"):
+        origin = normalize_draft_origin(container.get(key))
+        if origin is not None:
+            return origin
+    return None
 
 
 def _num(value):
@@ -198,7 +221,7 @@ def _boxes_from_container(container, width, height):
 
 
 def extract_draft(draft_sidecar, prediction, width=None, height=None):
-    """下書き矩形を取り出す。{boxes, source} か None。
+    """下書き矩形を取り出す。{boxes, source, draft_origin} か None。
 
     draft_sidecar: <画像名>.boxes-draft.json の中身（無ければ None）
     prediction:    <画像名>.ocr.json の中身（無ければ None）
@@ -207,7 +230,11 @@ def extract_draft(draft_sidecar, prediction, width=None, height=None):
                               (prediction, "prediction")):
         boxes = _boxes_from_container(container, width, height)
         if boxes:
-            return {"boxes": boxes, "source": source}
+            return {
+                "boxes": boxes,
+                "source": source,
+                "draft_origin": get_draft_origin(container),
+            }
     return None
 
 
