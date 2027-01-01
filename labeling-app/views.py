@@ -5,8 +5,9 @@ add_url_rule で行う（Blueprint の接頭辞を付けない）。
 """
 import json
 import os
+import re
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from flask import jsonify, render_template_string, request, send_from_directory
@@ -29,8 +30,8 @@ from store import (
     _cached_list_images, _purge_claims_locked, append_audit, boxes_draft_path,
     boxes_path, boxes_version, label_version, list_images, load_json_file,
     load_name_hashes, load_not_result, load_prediction, prediction_path,
-    release_claim, safe_image_path, save_not_result, sidecar_path,
-    total_notes_map,
+    read_recent_audit_history, release_claim, safe_image_path, save_not_result,
+    sidecar_path, total_notes_map,
 )
 from templates import INDEX_HTML
 
@@ -72,6 +73,108 @@ def api_images():
         "boxes_done": boxes_done,
         "images": out,
     })
+
+
+_IMAGE_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+_QUERY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+LABELED_SEARCH_MAX_DAYS = 7
+LABELED_SEARCH_MAX_LIMIT = 200
+HISTORY_MAX_LIMIT = 200
+
+
+def _parse_image_date(name):
+    m = _IMAGE_DATE_RE.match(name)
+    if not m:
+        return None
+    try:
+        return date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def api_labeled():
+    """指定日を中心に前後N日の入力済み画像一覧を返す。
+
+    _cached_list_images() を再利用し、HDD全走査を増やさない。
+    ラベルサイドカーからの曲名読込は日付一致・上限内の件数だけに限定する。
+    """
+    raw_date = (request.args.get("date") or "").strip()
+    if not raw_date:
+        target_date = datetime.now(JST).date()
+    else:
+        if not _QUERY_DATE_RE.match(raw_date):
+            return jsonify({"error": "date は YYYY-MM-DD 形式で指定してください"}), 400
+        try:
+            target_date = date.fromisoformat(raw_date)
+        except ValueError:
+            return jsonify({"error": "date が不正な日付です"}), 400
+    try:
+        days = int(request.args.get("days", 2))
+    except ValueError:
+        days = 2
+    days = max(0, min(days, LABELED_SEARCH_MAX_DAYS))
+    try:
+        limit = int(request.args.get("limit", LABELED_SEARCH_MAX_LIMIT))
+    except ValueError:
+        limit = LABELED_SEARCH_MAX_LIMIT
+    limit = max(1, min(limit, LABELED_SEARCH_MAX_LIMIT))
+
+    start_date = target_date - timedelta(days=days)
+    end_date = target_date + timedelta(days=days)
+
+    matched = []
+    for item in _cached_list_images():
+        if not (item["labeled"] or item.get("has_boxes")):
+            continue
+        img_date = _parse_image_date(item["name"])
+        if img_date is None or not (start_date <= img_date <= end_date):
+            continue
+        matched.append(item)
+    matched.sort(key=lambda i: i["name"])
+    total = len(matched)
+    selected = matched[:limit]
+
+    out = []
+    for item in selected:
+        song_title = ""
+        if item["labeled"]:
+            label = load_json_file(sidecar_path(item["name"]))
+            if isinstance(label, dict):
+                song_title = str(label.get("song_title") or "")
+        entry = {
+            "name": item["name"],
+            "labeled": bool(item["labeled"]),
+            "has_boxes": bool(item.get("has_boxes")),
+            "has_draft": bool(item.get("has_draft")),
+            "source": item.get("source"),
+            "song_title": song_title,
+        }
+        out.append(entry)
+    return jsonify({
+        "date": target_date.isoformat(),
+        "days": days,
+        "from": start_date.isoformat(),
+        "to": end_date.isoformat(),
+        "total": total,
+        "limit": limit,
+        "images": out,
+    })
+
+
+def api_history():
+    """監査ログ末尾から最近の保存履歴（label_save / boxes_save）を返す。
+
+    owner は全体、member は自分の分のみ（申告一覧の権限方針と揃える）。
+    """
+    try:
+        limit = int(request.args.get("limit", 50))
+    except ValueError:
+        limit = 50
+    limit = max(1, min(limit, HISTORY_MAX_LIMIT))
+    a = actor()
+    user_id = None if a.get("role") == "owner" else str(a.get("id") or "")
+    items = read_recent_audit_history(limit=limit, user_id=user_id)
+    return jsonify({"items": items})
 
 
 def api_me():
@@ -1078,6 +1181,8 @@ ROUTES = [
     ("/favicon.ico", 'favicon', favicon, None),
     ("/", 'index', index, None),
     ("/api/images", 'api_images', api_images, None),
+    ("/api/labeled", 'api_labeled', api_labeled, ["GET"]),
+    ("/api/history", 'api_history', api_history, ["GET"]),
     ("/api/me", 'api_me', api_me, None),
     ("/api/queue", 'api_queue', api_queue, None),
     ("/api/claims/<name>", 'api_claim', api_claim, ["POST"]),
