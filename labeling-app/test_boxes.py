@@ -101,6 +101,27 @@ class ExtractDraftTest(unittest.TestCase):
             {"boxes": [{"class": "GREAT", "x0": 0, "y0": 0,
                         "x1": 0.1, "y1": 0.1}]}, None))
 
+    def test_draft_origin_and_legacy_compatibility(self):
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        # 新形式 exact / mismatch
+        got_exact = boxes.extract_draft(
+            {"boxes": [box], "draft_origin": "exact"}, None)
+        self.assertEqual(got_exact["draft_origin"], "exact")
+        got_mismatch = boxes.extract_draft(
+            {"boxes": [box], "draft_origin": "MISMATCH"}, None)
+        self.assertEqual(got_mismatch["draft_origin"], "mismatch")
+        # 旧形式（draft_origin なし）も読めて draft_origin は None
+        got_legacy = boxes.extract_draft({"boxes": [box]}, None)
+        self.assertIsNotNone(got_legacy)
+        self.assertIsNone(got_legacy["draft_origin"])
+        # 不正な draft_origin は None として互換を保つ
+        got_invalid = boxes.extract_draft(
+            {"boxes": [box], "draft_origin": "other"}, None)
+        self.assertIsNone(got_invalid["draft_origin"])
+        self.assertIsNone(boxes.normalize_draft_origin(None))
+        self.assertIsNone(boxes.normalize_draft_origin("invalid"))
+
 
 class MismatchTest(unittest.TestCase):
     LABEL = {"song_title": "Calc.", "players": [

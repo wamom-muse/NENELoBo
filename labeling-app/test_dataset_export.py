@@ -656,17 +656,17 @@ class ImportTracesTest(unittest.TestCase):
         images = data_dir / "images"
         images.mkdir(parents=True)
 
-        # 1. 完全一致 (trace.image あり) -> 下書き生成
+        # 1. 完全一致 (trace.image あり) -> exact 下書き生成
         b1 = make_png_bytes(160, 90, seed=1)
         (images / "01_match.png").write_bytes(b1)
         write_json(images / "01_match.png.json", make_label())
 
-        # 2. 完全一致 (trace.image なし -> 画像ヘッダから寸法取得) -> 下書き生成
+        # 2. 完全一致 (trace.image なし -> 画像ヘッダから寸法取得) -> exact 下書き生成
         b2 = make_png_bytes(120, 240, seed=2)
         (images / "02_header_dim.png").write_bytes(b2)
         write_json(images / "02_header_dim.png.json", make_label())
 
-        # 3. 予測不一致 -> 下書き生成しない
+        # 3. 予測不一致 (矩形あり) -> mismatch 下書き生成
         b3 = make_png_bytes(160, 90, seed=3)
         (images / "03_mismatch.png").write_bytes(b3)
         write_json(images / "03_mismatch.png.json", make_label())
@@ -678,7 +678,7 @@ class ImportTracesTest(unittest.TestCase):
         human_box = make_box_sidecar("04_has_boxes.png", source="manual")
         write_json(images / "04_has_boxes.png.boxes.json", human_box)
 
-        # 5. 下書き既存 (.boxes-draft.json) -> 上書きしない
+        # 5. 旧形式下書き既存 (.boxes-draft.json、draft_originなし) -> 上書きしない
         b5 = make_png_bytes(160, 90, seed=5)
         (images / "05_has_draft.png").write_bytes(b5)
         write_json(images / "05_has_draft.png.json", make_label())
@@ -723,30 +723,40 @@ class ImportTracesTest(unittest.TestCase):
         self.assertEqual(summary["skipped_records"]["no_label"], 1)
         self.assertEqual(summary["skipped_records"]["duplicate_image"], 1)
 
-        self.assertEqual(summary["boxes"]["written"], 2)
+        self.assertEqual(summary["boxes"]["written"], 3)
+        self.assertEqual(summary["boxes"]["written_exact"], 2)
+        self.assertEqual(summary["boxes"]["written_mismatch"], 1)
+        self.assertEqual(summary["boxes"]["replaced_mismatch_with_exact"], 0)
         self.assertEqual(summary["boxes"]["failed"], 0)
-        self.assertEqual(summary["boxes"]["skipped"]["mismatch"], 1)
         self.assertEqual(summary["boxes"]["skipped"]["has_boxes"], 1)
         self.assertEqual(summary["boxes"]["skipped"]["has_draft"], 1)
         self.assertEqual(summary["boxes"]["skipped"]["no_boxes"], 1)
 
-        # 01 / 02 は下書き生成され、座標往復が一致する
+        # 01 / 02 は exact 下書き生成され、座標往復が一致する
         d1 = json.loads(
             (images / "01_match.png.boxes-draft.json").read_text("utf-8"))
         self.assertEqual(d1["image"], "01_match.png")
         self.assertEqual(d1["coordinate_space"], boxes.COORDINATE_SPACE)
         self.assertEqual(d1["source"], "auto")
+        self.assertEqual(d1["draft_origin"], "exact")
         self.assertEqual(len(d1["boxes"]), 2)
         back1 = boxes.to_center_crop_box(d1["boxes"][0], 2532, 1170)
         self.assertAlmostEqual(back1["x0"], 0.22, places=5)
 
         d2 = json.loads(
             (images / "02_header_dim.png.boxes-draft.json").read_text("utf-8"))
+        self.assertEqual(d2["draft_origin"], "exact")
         back2 = boxes.to_center_crop_box(d2["boxes"][0], 120, 240)
         self.assertAlmostEqual(back2["y0"], 0.34, places=5)
 
-        # 03 / 04 / 06 は下書きなし、04 / 05 は既存内容が不変
-        self.assertFalse((images / "03_mismatch.png.boxes-draft.json").exists())
+        # 03 は mismatch 由来で下書き生成される
+        d3 = json.loads(
+            (images / "03_mismatch.png.boxes-draft.json").read_text("utf-8"))
+        self.assertEqual(d3["source"], "auto")
+        self.assertEqual(d3["draft_origin"], "mismatch")
+        self.assertEqual(len(d3["boxes"]), 2)
+
+        # 04 / 06 は下書きなし、04 / 05 は既存内容が不変
         self.assertFalse(
             (images / "04_has_boxes.png.boxes-draft.json").exists())
         self.assertEqual(
@@ -763,11 +773,100 @@ class ImportTracesTest(unittest.TestCase):
 
         # プライバシー: 集計テキスト・JSONに曲名やファイル名、個人情報が出ない
         text = dataset_export.render_import_traces_summary(summary)
+        self.assertIn("完全一致由来=2", text)
+        self.assertIn("不一致由来=1", text)
         json_text = json.dumps(summary, ensure_ascii=False)
         for secret in (SECRET_SONG, SECRET_USER_ID, SECRET_USERNAME,
                        "01_match.png", "03_mismatch.png"):
             self.assertNotIn(secret, text)
             self.assertNotIn(secret, json_text)
+
+    def test_existing_draft_replacement_matrix(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data_dir = root / "labeling"
+        images = data_dir / "images"
+        images.mkdir(parents=True)
+
+        old_box = [{"class": "PERFECT", "x0": 0.1, "y0": 0.1,
+                    "x1": 0.2, "y1": 0.2, "source": "auto"}]
+
+        def setup_img(name, seed, existing_origin):
+            data = make_png_bytes(160, 90, seed=seed)
+            (images / name).write_bytes(data)
+            write_json(images / (name + ".json"), make_label())
+            draft = {
+                "image": name,
+                "coordinate_space": boxes.COORDINATE_SPACE,
+                "boxes": old_box,
+                "source": "auto",
+            }
+            if existing_origin is not None:
+                draft["draft_origin"] = existing_origin
+            write_json(images / (name + ".boxes-draft.json"), draft)
+            return data, draft
+
+        # 1. 既存 mismatch + 新 exact -> 置き換え可
+        b_m2e, _ = setup_img("01_m2e.png", 41, "mismatch")
+        # 2. 既存 mismatch + 新 mismatch -> 置き換えない
+        b_m2m, orig_m2m = setup_img("02_m2m.png", 42, "mismatch")
+        # 3. 既存 exact + 新 exact -> 置き換えない
+        b_e2e, orig_e2e = setup_img("03_e2e.png", 43, "exact")
+        # 4. 既存 exact + 新 mismatch -> 置き換えない
+        b_e2m, orig_e2m = setup_img("04_e2m.png", 44, "exact")
+        # 5. 既存旧形式 (draft_originなし) + 新 exact -> 置き換えない
+        b_l2e, orig_l2e = setup_img("05_l2e.png", 45, None)
+        # 6. 既存 mismatch + 新 exact だが矩形なし -> 既存を壊さずスキップ
+        b_m2empty, orig_m2empty = setup_img("06_m2empty.png", 46, "mismatch")
+
+        trace_file = root / "replace.jsonl"
+        _write_jsonl(trace_file, [
+            _make_trace_envelope(b_m2e, width=160, height=90),
+            _make_trace_envelope(
+                b_m2m, counts=dict(COUNTS, perfect=1), width=160, height=90),
+            _make_trace_envelope(b_e2e, width=160, height=90),
+            _make_trace_envelope(
+                b_e2m, counts=dict(COUNTS, perfect=1), width=160, height=90),
+            _make_trace_envelope(b_l2e, width=160, height=90),
+            _make_trace_envelope(
+                b_m2empty, width=160, height=90,
+                regions={"perfect_labels": [], "miss_labels": []}),
+        ])
+
+        s1 = dataset_export.import_traces(
+            trace_file, data_dir, enable_chart_type=False)
+        self.assertEqual(s1["boxes"]["written"], 1)
+        self.assertEqual(s1["boxes"]["written_exact"], 1)
+        self.assertEqual(s1["boxes"]["written_mismatch"], 0)
+        self.assertEqual(s1["boxes"]["replaced_mismatch_with_exact"], 1)
+        self.assertEqual(s1["boxes"]["skipped"]["has_draft"], 4)
+        self.assertEqual(s1["boxes"]["skipped"]["no_boxes"], 1)
+
+        after_m2e = json.loads(
+            (images / "01_m2e.png.boxes-draft.json").read_text("utf-8"))
+        self.assertEqual(after_m2e["draft_origin"], "exact")
+        self.assertEqual(len(after_m2e["boxes"]), 2)
+
+        for fname, orig in (
+                ("02_m2m.png.boxes-draft.json", orig_m2m),
+                ("03_e2e.png.boxes-draft.json", orig_e2e),
+                ("04_e2m.png.boxes-draft.json", orig_e2m),
+                ("05_l2e.png.boxes-draft.json", orig_l2e),
+                ("06_m2empty.png.boxes-draft.json", orig_m2empty)):
+            self.assertEqual(
+                json.loads((images / fname).read_text("utf-8")), orig, fname)
+
+        # 2回目実行: 置換済みの 01_m2e も exact になったので一切書き換わらない（冪等）
+        snap_m2e = (images / "01_m2e.png.boxes-draft.json").read_bytes()
+        s2 = dataset_export.import_traces(
+            trace_file, data_dir, enable_chart_type=False)
+        self.assertEqual(s2["boxes"]["written"], 0)
+        self.assertEqual(s2["boxes"]["replaced_mismatch_with_exact"], 0)
+        self.assertEqual(s2["boxes"]["skipped"]["has_draft"], 5)
+        self.assertEqual(s2["boxes"]["skipped"]["no_boxes"], 1)
+        self.assertEqual(
+            (images / "01_m2e.png.boxes-draft.json").read_bytes(), snap_m2e)
 
     def test_chart_type_rules_and_field_preservation(self):
         tmp = tempfile.TemporaryDirectory()
@@ -792,44 +891,84 @@ class ImportTracesTest(unittest.TestCase):
             images / "02_custom_bottom.png.json",
             make_label(quality_extra={"chart_type": "unknown"}))
 
-        # 3. 予測行に custom_chart_confirmed=True だが既に official -> 上書きしない
+        # 3. 既に人間設定 official（旧形式: chart_type_sourceなし）-> customでも上書きしない
         b3 = make_png_bytes(160, 90, seed=13)
-        (images / "03_already_official.png").write_bytes(b3)
+        (images / "03_legacy_official.png").write_bytes(b3)
         orig_label3 = make_label(quality_extra={"chart_type": "official"})
-        write_json(images / "03_already_official.png.json", orig_label3)
+        write_json(images / "03_legacy_official.png.json", orig_label3)
 
-        # 4. 既に custom -> 上書きしない（already_set）
+        # 4. 既に人間設定 official (chart_type_source="manual") -> customでも上書きしない
         b4 = make_png_bytes(160, 90, seed=14)
-        (images / "04_already_custom.png").write_bytes(b4)
-        write_json(
-            images / "04_already_custom.png.json",
-            make_label(quality_extra={"chart_type": "custom"}))
+        (images / "04_manual_official.png").write_bytes(b4)
+        orig_label4 = make_label(quality_extra={
+            "chart_type": "official", "chart_type_source": "manual"})
+        write_json(images / "04_manual_official.png.json", orig_label4)
 
-        # 5. official 判定 -> 絶対に official を自動入力しない
+        # 5. 自動入力済み official (chart_type_source="auto") + custom確定 -> customへ更新
         b5 = make_png_bytes(160, 90, seed=15)
-        (images / "05_official_trace.png").write_bytes(b5)
-        orig_label5 = make_label()
-        write_json(images / "05_official_trace.png.json", orig_label5)
+        (images / "05_auto_official_to_custom.png").write_bytes(b5)
+        orig_label5 = make_label(quality_extra={
+            "chart_type": "official", "chart_type_source": "auto"})
+        write_json(images / "05_auto_official_to_custom.png.json", orig_label5)
 
-        # 6. total_notes_mismatch のみ（疑いのみ） -> 入力しない
+        # 6. 自動入力済み official + official判定 -> 冪等スキップ
         b6 = make_png_bytes(160, 90, seed=16)
-        (images / "06_suspected_only.png").write_bytes(b6)
-        orig_label6 = make_label()
-        write_json(images / "06_suspected_only.png.json", orig_label6)
+        (images / "06_auto_official_same.png").write_bytes(b6)
+        orig_label6 = make_label(quality_extra={
+            "chart_type": "official", "chart_type_source": "auto"})
+        write_json(images / "06_auto_official_same.png.json", orig_label6)
+
+        # 7. 未設定 + official判定 -> official + chart_type_source="auto"
+        b7 = make_png_bytes(160, 90, seed=17)
+        (images / "07_official_new.png").write_bytes(b7)
+        orig_label7 = make_label(quality_extra={"extra_keep": 123})
+        write_json(images / "07_official_new.png.json", orig_label7)
+
+        # 8. 既に custom（auto） + official判定 -> 上書きしない
+        b8 = make_png_bytes(160, 90, seed=18)
+        (images / "08_auto_custom_vs_official.png").write_bytes(b8)
+        orig_label8 = make_label(quality_extra={
+            "chart_type": "custom", "chart_type_source": "auto"})
+        write_json(images / "08_auto_custom_vs_official.png.json", orig_label8)
+
+        # 9. 既に custom（manual） + official判定 -> 上書きしない
+        b9 = make_png_bytes(160, 90, seed=19)
+        (images / "09_manual_custom_vs_official.png").write_bytes(b9)
+        orig_label9 = make_label(quality_extra={
+            "chart_type": "custom", "chart_type_source": "manual"})
+        write_json(
+            images / "09_manual_custom_vs_official.png.json", orig_label9)
+
+        # 10. total_notes_mismatch のみ（疑いのみ） -> unknown扱いで入力しない
+        b10 = make_png_bytes(160, 90, seed=20)
+        (images / "10_suspected_only.png").write_bytes(b10)
+        orig_label10 = make_label()
+        write_json(images / "10_suspected_only.png.json", orig_label10)
+
+        # 11. unknown 判定 -> 入力しない
+        b11 = make_png_bytes(160, 90, seed=21)
+        (images / "11_unknown.png").write_bytes(b11)
+        orig_label11 = make_label()
+        write_json(images / "11_unknown.png.json", orig_label11)
 
         trace_file = root / "chart_traces.jsonl"
+        official_meta = {
+            "chart_type": {
+                "chart_type": "official",
+                "chart_type_reasons": ["difficulty_pill_no_logo"],
+                "custom_chart_confirmed": False,
+            },
+        }
+        custom_meta = {
+            "chart_type": {
+                "chart_type": "custom",
+                "chart_type_reasons": ["difficulty_logo"],
+                "custom_chart_confirmed": True,
+            },
+        }
         _write_jsonl(trace_file, [
             _make_trace_envelope(
-                b1,
-                counts=dict(COUNTS, perfect=0),  # 不一致でも custom 反映される
-                chart_top={
-                    "chart_type": {
-                        "chart_type": "custom",
-                        "chart_type_reasons": ["difficulty_logo"],
-                        "custom_chart_confirmed": True,
-                    },
-                },
-            ),
+                b1, counts=dict(COUNTS, perfect=0), chart_top=custom_meta),
             _make_trace_envelope(
                 b2,
                 chart_final={
@@ -845,27 +984,22 @@ class ImportTracesTest(unittest.TestCase):
                     "custom_chart_confirmed": True,
                 },
             ),
+            _make_trace_envelope(b4, chart_top=custom_meta),
+            _make_trace_envelope(b5, chart_top=custom_meta),
+            _make_trace_envelope(b6, chart_top=official_meta),
             _make_trace_envelope(
-                b4,
-                chart_top={"custom_chart_confirmed": True},
-            ),
-            _make_trace_envelope(
-                b5,
-                chart_top={
-                    "chart_type": {
-                        "chart_type": "official",
-                        "chart_type_reasons": ["difficulty_pill_no_logo"],
-                        "custom_chart_confirmed": False,
-                    },
-                },
+                b7,
+                chart_top=official_meta,
                 chart_row={
                     "chart_type": "official",
                     "chart_type_reasons": ["difficulty_pill_no_logo"],
                     "custom_chart_confirmed": False,
                 },
             ),
+            _make_trace_envelope(b8, chart_top=official_meta),
+            _make_trace_envelope(b9, chart_top=official_meta),
             _make_trace_envelope(
-                b6,
+                b10,
                 chart_top={
                     "chart_type": "custom",
                     "chart_type_reasons": ["total_notes_mismatch"],
@@ -878,6 +1012,16 @@ class ImportTracesTest(unittest.TestCase):
                     "custom_chart_confirmed": False,
                 },
             ),
+            _make_trace_envelope(
+                b11,
+                chart_top={
+                    "chart_type": {
+                        "chart_type": "unknown",
+                        "chart_type_reasons": [],
+                        "custom_chart_confirmed": False,
+                    },
+                },
+            ),
         ])
 
         summary = dataset_export.import_traces(
@@ -885,39 +1029,188 @@ class ImportTracesTest(unittest.TestCase):
 
         self.assertFalse(summary["boxes_enabled"])
         self.assertEqual(summary["boxes"]["written"], 0)
-        self.assertEqual(summary["chart_type"]["updated"], 2)
-        self.assertEqual(summary["chart_type"]["skipped"]["already_set"], 2)
-        self.assertEqual(summary["chart_type"]["skipped"]["not_custom"], 2)
+        self.assertEqual(summary["chart_type"]["updated"], 4)
+        self.assertEqual(summary["chart_type"]["updated_official"], 1)
+        self.assertEqual(summary["chart_type"]["updated_custom"], 3)
+        self.assertEqual(
+            summary["chart_type"]["upgraded_official_to_custom"], 1)
+        self.assertEqual(summary["chart_type"]["skipped"]["already_manual"], 2)
+        self.assertEqual(
+            summary["chart_type"]["skipped"]["already_auto_official"], 1)
+        self.assertEqual(summary["chart_type"]["skipped"]["already_custom"], 2)
+        self.assertEqual(summary["chart_type"]["skipped"]["unknown"], 2)
 
-        # 1: custom が入り、他のフィールドは一切変わらない
+        # 1: custom + auto が入り、他のフィールドは一切変わらない
         after1 = json.loads(
             (images / "01_custom_dict.png.json").read_text("utf-8"))
         self.assertEqual(after1["chart_type"], "custom")
+        self.assertEqual(after1["chart_type_source"], "auto")
         after1_without_ct = {
-            k: v for k, v in after1.items() if k != "chart_type"}
+            k: v for k, v in after1.items()
+            if k not in ("chart_type", "chart_type_source")}
         self.assertEqual(after1_without_ct, orig_label1)
 
-        # 2: unknown -> custom
+        # 2: unknown -> custom + auto
         after2 = json.loads(
             (images / "02_custom_bottom.png.json").read_text("utf-8"))
         self.assertEqual(after2["chart_type"], "custom")
+        self.assertEqual(after2["chart_type_source"], "auto")
 
-        # 3: official は上書きされない
-        after3 = json.loads(
-            (images / "03_already_official.png.json").read_text("utf-8"))
-        self.assertEqual(after3, orig_label3)
+        # 3 & 4: 人間設定 official は上書きされない
+        self.assertEqual(
+            json.loads(
+                (images / "03_legacy_official.png.json").read_text("utf-8")),
+            orig_label3)
+        self.assertEqual(
+            json.loads(
+                (images / "04_manual_official.png.json").read_text("utf-8")),
+            orig_label4)
 
-        # 5: official 判定は入力しない
+        # 5: 自動 official -> custom 確定で更新される
         after5 = json.loads(
-            (images / "05_official_trace.png.json").read_text("utf-8"))
-        self.assertEqual(after5, orig_label5)
-        self.assertNotIn("chart_type", after5)
+            (images / "05_auto_official_to_custom.png.json").read_text("utf-8"))
+        self.assertEqual(after5["chart_type"], "custom")
+        self.assertEqual(after5["chart_type_source"], "auto")
 
-        # 6: total_notes_mismatch のみは入力しない
-        after6 = json.loads(
-            (images / "06_suspected_only.png.json").read_text("utf-8"))
-        self.assertEqual(after6, orig_label6)
-        self.assertNotIn("chart_type", after6)
+        # 6: 自動 official 同士は不変
+        self.assertEqual(
+            json.loads(
+                (images / "06_auto_official_same.png.json").read_text("utf-8")),
+            orig_label6)
+
+        # 7: official 自動入力 + 他フィールド保持
+        after7 = json.loads(
+            (images / "07_official_new.png.json").read_text("utf-8"))
+        self.assertEqual(after7["chart_type"], "official")
+        self.assertEqual(after7["chart_type_source"], "auto")
+        self.assertEqual(after7["extra_keep"], 123)
+
+        # 8 & 9: custom（auto/manual問わず）は official で上書きされない
+        self.assertEqual(
+            json.loads(
+                (images / "08_auto_custom_vs_official.png.json").read_text(
+                    "utf-8")),
+            orig_label8)
+        self.assertEqual(
+            json.loads(
+                (images / "09_manual_custom_vs_official.png.json").read_text(
+                    "utf-8")),
+            orig_label9)
+
+        # 10 & 11: total_notes_mismatch 疑いのみ / unknown は入力しない
+        self.assertEqual(
+            json.loads(
+                (images / "10_suspected_only.png.json").read_text("utf-8")),
+            orig_label10)
+        self.assertEqual(
+            json.loads((images / "11_unknown.png.json").read_text("utf-8")),
+            orig_label11)
+
+        text = dataset_export.render_import_traces_summary(summary)
+        self.assertIn("譜面種別: 自動入力=4 (official=1, custom=3", text)
+        self.assertIn("うち自動official→custom更新=1", text)
+        self.assertIn("判定unknown=2", text)
+        self.assertIn("人間設定済み=2", text)
+        self.assertIn("既にcustom=2", text)
+        self.assertIn("既に自動official=1", text)
+
+    def test_failure_reasons_recorded_and_rendered(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data_dir = root / "labeling"
+        images = data_dir / "images"
+        images.mkdir(parents=True)
+
+        b1 = make_png_bytes(160, 90, seed=55)
+        (images / "fail.png").write_bytes(b1)
+        write_json(images / "fail.png.json", make_label())
+        trace_file = root / "fail.jsonl"
+        _write_jsonl(trace_file, [
+            _make_trace_envelope(
+                b1, chart_top={"chart_type": "official"}),
+        ])
+        # 先にインデックスキャッシュだけ作ってから書き込み失敗を模擬する
+        dataset_export.build_image_sha256_index(data_dir)
+        with mock.patch.object(
+                dataset_export, "_atomic_write_bytes",
+                side_effect=OSError("disk full")):
+            summary = dataset_export.import_traces(trace_file, data_dir)
+
+        self.assertEqual(summary["boxes"]["failed"], 1)
+        self.assertEqual(
+            summary["boxes"]["failure_reasons"], {"write_error": 1})
+        self.assertEqual(summary["chart_type"]["failed"], 1)
+        self.assertEqual(
+            summary["chart_type"]["failure_reasons"], {"write_error": 1})
+        text = dataset_export.render_import_traces_summary(summary)
+        self.assertIn("失敗理由: write_error=1", text)
+        self.assertNotIn("fail.png", text)
+
+    def test_inventory_and_manifest_distinguish_draft_origin(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data_dir = root / "labeling"
+        images = data_dir / "images"
+        images.mkdir(parents=True)
+
+        # exact draft のみ（未確定）
+        b1 = make_png_bytes(160, 90, seed=61)
+        (images / "01_exact.png").write_bytes(b1)
+        write_json(images / "01_exact.png.json", make_label())
+        write_json(
+            images / "01_exact.png.boxes-draft.json",
+            dataset_export.build_draft_payload(
+                "01_exact.png",
+                [{"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+                  "x1": 0.3, "y1": 0.25}],
+                draft_origin="exact"))
+
+        # mismatch draft のみ（未確定: has_boxes は False で教師正解扱いされない）
+        b2 = make_png_bytes(160, 90, seed=62)
+        (images / "02_mismatch.png").write_bytes(b2)
+        write_json(images / "02_mismatch.png.json", make_label())
+        write_json(
+            images / "02_mismatch.png.boxes-draft.json",
+            dataset_export.build_draft_payload(
+                "02_mismatch.png",
+                [{"class": "MISS", "x0": 0.1, "y0": 0.6,
+                  "x1": 0.3, "y1": 0.65}],
+                draft_origin="mismatch"))
+
+        # legacy draft（draft_origin なし）
+        b3 = make_png_bytes(160, 90, seed=63)
+        (images / "03_legacy.png").write_bytes(b3)
+        write_json(images / "03_legacy.png.json", make_label())
+        write_json(
+            images / "03_legacy.png.boxes-draft.json",
+            make_box_sidecar("03_legacy.png", source="auto"))
+
+        records = dataset_export.load_annotated_records(data_dir)
+        inv = dataset_export.build_inventory(records)
+        self.assertEqual(inv["boxes"]["has_boxes"], 0)
+        self.assertEqual(inv["boxes"]["has_draft_boxes"], 3)
+        self.assertEqual(
+            inv["boxes"]["draft_by_origin"],
+            {"exact": 1, "mismatch": 1, "unknown": 1})
+        inv_text = dataset_export.render_inventory_text(inv)
+        self.assertIn("完全一致=1 / 要確認(不一致)=1 / 由来不明=1", inv_text)
+
+        manifest = dataset_export.build_export_manifest(records)
+        self.assertEqual(manifest["boxes_counts"]["has_boxes"], 0)
+        self.assertEqual(
+            manifest["boxes_counts"]["draft_by_origin"],
+            {"exact": 1, "mismatch": 1, "unknown": 1})
+        by_rel = {r["relative_path"]: r for r in manifest["records"]}
+        self.assertFalse(by_rel["images/02_mismatch.png"]["has_boxes"])
+        self.assertTrue(by_rel["images/02_mismatch.png"]["has_draft_boxes"])
+        self.assertEqual(
+            by_rel["images/02_mismatch.png"]["draft_boxes_origin"], "mismatch")
+        self.assertEqual(
+            by_rel["images/01_exact.png"]["draft_boxes_origin"], "exact")
+        self.assertEqual(
+            by_rel["images/03_legacy.png"]["draft_boxes_origin"], "unknown")
 
     def test_idempotency_and_sha256_index_cache(self):
         tmp = tempfile.TemporaryDirectory()
@@ -938,22 +1231,30 @@ class ImportTracesTest(unittest.TestCase):
         _write_jsonl(trace_file, [
             _make_trace_envelope(
                 b1, chart_top={"custom_chart_confirmed": True}),
-            _make_trace_envelope(b2),
+            _make_trace_envelope(
+                b2, counts=dict(COUNTS, perfect=99),
+                chart_top={"chart_type": "official"}),
         ])
 
-        # 1回目: 全件ハッシュ・キャッシュ生成・下書き2件・custom 1件
+        # 1回目: 全件ハッシュ・キャッシュ生成・下書き2件(exact1+mismatch1)・譜面2件(custom1+official1)
         s1 = dataset_export.import_traces(trace_file, data_dir)
         self.assertEqual(s1["index"]["total_images"], 2)
         self.assertEqual(s1["index"]["hashed"], 2)
         self.assertEqual(s1["index"]["cache_hits"], 0)
         self.assertTrue(s1["index"]["cache_updated"])
         self.assertEqual(s1["boxes"]["written"], 2)
-        self.assertEqual(s1["chart_type"]["updated"], 1)
+        self.assertEqual(s1["boxes"]["written_exact"], 1)
+        self.assertEqual(s1["boxes"]["written_mismatch"], 1)
+        self.assertEqual(s1["chart_type"]["updated"], 2)
+        self.assertEqual(s1["chart_type"]["updated_custom"], 1)
+        self.assertEqual(s1["chart_type"]["updated_official"], 1)
 
         cache_file = data_dir / dataset_export.IMAGE_SHA256_INDEX_FILENAME
         self.assertTrue(cache_file.is_file())
         snap_draft_a = (images / "a.png.boxes-draft.json").read_bytes()
+        snap_draft_b = (images / "b.png.boxes-draft.json").read_bytes()
         snap_label_a = (images / "a.png.json").read_bytes()
+        snap_label_b = (images / "b.png.json").read_bytes()
 
         # 2回目: _sha256_file が一切呼ばれず、書き込みも0件（完全冪等）
         with mock.patch.object(
@@ -966,10 +1267,15 @@ class ImportTracesTest(unittest.TestCase):
         self.assertEqual(s2["boxes"]["written"], 0)
         self.assertEqual(s2["boxes"]["skipped"]["has_draft"], 2)
         self.assertEqual(s2["chart_type"]["updated"], 0)
-        self.assertEqual(s2["chart_type"]["skipped"]["already_set"], 1)
+        self.assertEqual(s2["chart_type"]["skipped"]["already_custom"], 1)
+        self.assertEqual(
+            s2["chart_type"]["skipped"]["already_auto_official"], 1)
         self.assertEqual(
             (images / "a.png.boxes-draft.json").read_bytes(), snap_draft_a)
+        self.assertEqual(
+            (images / "b.png.boxes-draft.json").read_bytes(), snap_draft_b)
         self.assertEqual((images / "a.png.json").read_bytes(), snap_label_a)
+        self.assertEqual((images / "b.png.json").read_bytes(), snap_label_b)
 
         # 新規画像1件追加: 追加分1件だけハッシュされ、既存2件はキャッシュヒット
         b3 = make_png_bytes(160, 90, seed=23)
@@ -1027,8 +1333,9 @@ class ImportTracesTest(unittest.TestCase):
         self.assertNotIn(
             "chart_type",
             json.loads((images / "x.png.json").read_text("utf-8")))
-        self.assertIn("生成予定=1", buf.getvalue())
-        self.assertIn("custom自動入力予定=1", buf.getvalue())
+        self.assertIn("生成予定=1 (完全一致由来=1, 不一致由来=0", buf.getvalue())
+        self.assertIn(
+            "譜面種別: 自動入力予定=1 (official=0, custom=1", buf.getvalue())
 
         # --no-chart-type で下書きだけ書く
         buf2 = io.StringIO()
@@ -1042,6 +1349,7 @@ class ImportTracesTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         out2 = json.loads(buf2.getvalue())
         self.assertEqual(out2["boxes"]["written"], 1)
+        self.assertEqual(out2["boxes"]["written_exact"], 1)
         self.assertFalse(out2["chart_type_enabled"])
         self.assertTrue((images / "x.png.boxes-draft.json").is_file())
         self.assertNotIn(
@@ -1060,8 +1368,10 @@ class ImportTracesTest(unittest.TestCase):
         # 最小PNGヘッダ＋末尾に固有コメント相当バイトを足して1000件を高速合成
         base_png = make_png_bytes(16, 9, seed=1)
         envelopes = []
-        expected_drafts = 0
+        expected_exact = 0
+        expected_mismatch = 0
         expected_custom = 0
+        expected_official = 0
         for i in range(total):
             name = f"img_{i:04d}.png"
             data = base_png + f"#{i:04d}".encode("ascii")
@@ -1079,17 +1389,28 @@ class ImportTracesTest(unittest.TestCase):
 
             mismatch = (i % 5 == 2)
             is_custom = (i % 10 in (0, 1))
-            if not mismatch and (i % 5 != 0):
-                expected_drafts += 1
+            is_official = (i % 10 in (2, 3))
+            if i % 5 != 0:
+                if mismatch:
+                    expected_mismatch += 1
+                else:
+                    expected_exact += 1
             if is_custom and (i % 10 != 1):
                 expected_custom += 1
+            elif is_official:
+                expected_official += 1
+
+            chart_top = None
+            if is_custom:
+                chart_top = {"custom_chart_confirmed": True}
+            elif is_official:
+                chart_top = {"chart_type": "official"}
 
             envelopes.append(_make_trace_envelope(
                 data,
                 title=f"Song-{i % 20}",
                 counts=(dict(COUNTS, perfect=99) if mismatch else COUNTS),
-                chart_top=(
-                    {"custom_chart_confirmed": True} if is_custom else None),
+                chart_top=chart_top,
             ))
 
         trace_file = root / "traces-1000.jsonl"
@@ -1100,8 +1421,15 @@ class ImportTracesTest(unittest.TestCase):
         self.assertEqual(s1["processed"], total)
         self.assertEqual(s1["index"]["total_images"], total)
         self.assertEqual(s1["index"]["hashed"], total)
-        self.assertEqual(s1["boxes"]["written"], expected_drafts)
-        self.assertEqual(s1["chart_type"]["updated"], expected_custom)
+        self.assertEqual(
+            s1["boxes"]["written"], expected_exact + expected_mismatch)
+        self.assertEqual(s1["boxes"]["written_exact"], expected_exact)
+        self.assertEqual(s1["boxes"]["written_mismatch"], expected_mismatch)
+        self.assertEqual(
+            s1["chart_type"]["updated"], expected_custom + expected_official)
+        self.assertEqual(s1["chart_type"]["updated_custom"], expected_custom)
+        self.assertEqual(
+            s1["chart_type"]["updated_official"], expected_official)
 
         # 2回目はキャッシュヒット1000件・再ハッシュ0件・冪等
         with mock.patch.object(

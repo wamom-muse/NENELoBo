@@ -100,6 +100,7 @@ class LabelingAppTest(unittest.TestCase):
         self.assertNotIn("difficulty", label)
         self.assertNotIn("level", label)
         self.assertEqual(label["chart_type"], "custom")
+        self.assertEqual(label["chart_type_source"], "manual")
         self.assertEqual(
             [p["difficulty"] for p in label["players"]],
             ["MASTER", "EXPERT", None, None, "APPEND"])
@@ -262,6 +263,55 @@ class LabelingAppTest(unittest.TestCase):
             "boxes": [moved], "base_version": version})
         self.assertEqual(resp.get_json()["saved"]["source"], "manual")
 
+    def test_boxes_draft_origin_preserved_on_get_and_save(self):
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        self.write_image("m.png")
+        (_IMAGES / "m.png.boxes-draft.json").write_text(
+            json.dumps({
+                "image": "m.png",
+                "coordinate_space": "original_image_normalized",
+                "boxes": [box],
+                "source": "auto",
+                "draft_origin": "mismatch",
+            }),
+            encoding="utf-8")
+        got = self.client.get("/api/boxes/m.png").get_json()
+        self.assertEqual(got["draft"]["source"], "draft-sidecar")
+        self.assertEqual(got["draft"]["draft_origin"], "mismatch")
+        # そのまま確定 -> auto-confirmed + draft_origin=mismatch
+        resp = self.client.post("/api/boxes/m.png", json={"boxes": [box]})
+        saved = resp.get_json()["saved"]
+        self.assertEqual(saved["source"], "auto-confirmed")
+        self.assertEqual(saved["draft_origin"], "mismatch")
+        # 修正して保存 -> manual + draft_origin=mismatch で由来を追える
+        moved = dict(box, x0=0.12)
+        resp2 = self.client.post("/api/boxes/m.png", json={"boxes": [moved]})
+        saved2 = resp2.get_json()["saved"]
+        self.assertEqual(saved2["source"], "manual")
+        self.assertEqual(saved2["draft_origin"], "mismatch")
+
+    def test_label_chart_type_source_manual_and_unknown(self):
+        self.write_image("u.png")
+        # unknown 保存では chart_type_source を付けない（夜間自動入力の対象に残る）
+        r1 = self.client.post("/api/labels/u.png", json={
+            "song_title": "Calc.",
+            "chart_type": "unknown",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+        })
+        self.assertEqual(r1.status_code, 200)
+        self.assertNotIn("chart_type_source", r1.get_json()["label"])
+        # official をUIで設定したら chart_type_source="manual"
+        r2 = self.client.post("/api/labels/u.png", json={
+            "song_title": "Calc.",
+            "chart_type": "official",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+        })
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.get_json()["label"]["chart_type"], "official")
+        self.assertEqual(
+            r2.get_json()["label"]["chart_type_source"], "manual")
+
     def test_boxes_queue_priority_and_exclusions(self):
         label = {"song_title": "Calc.",
                  "players": [dict(COUNTS, difficulty="MASTER")],
@@ -302,19 +352,24 @@ class LabelingAppTest(unittest.TestCase):
         mismatch_pred = {"results": [dict(
             COUNTS, perfect=1, song_title="Calc.",
             song_difficulty="MASTER")]}
-        # 不一致・下書きなし（オーナー先頭）
+        # 不一致・要確認下書きあり（オーナー先頭）
         self.write_image("a_ng.png", label=label, prediction=mismatch_pred)
-        # 下書きファイルあり（未入力）
+        (_IMAGES / "a_ng.png.boxes-draft.json").write_text(
+            json.dumps({"boxes": [box], "draft_origin": "mismatch"}),
+            encoding="utf-8")
+        # 完全一致下書きファイルあり（未入力）
         self.write_image("b_draft.png", label=label, prediction=match_pred)
         (_IMAGES / "b_draft.png.boxes-draft.json").write_text(
-            json.dumps({"boxes": [box]}), encoding="utf-8")
-        # 予測に下書き矩形あり（未入力）
+            json.dumps({"boxes": [box], "draft_origin": "exact"}),
+            encoding="utf-8")
+        # 予測に下書き矩形あり（未入力・由来なし）
         self.write_image("c_pred_draft.png", label=label, prediction={
             **match_pred, "label_boxes": [box]})
         # 座標入力済みは下書きがあっても boxes_draft に含めない
         self.write_image("d_done.png", label=label, prediction=match_pred)
         (_IMAGES / "d_done.png.boxes-draft.json").write_text(
-            json.dumps({"boxes": [box]}), encoding="utf-8")
+            json.dumps({"boxes": [box], "draft_origin": "exact"}),
+            encoding="utf-8")
         (_IMAGES / "d_done.png.boxes.json").write_text(
             json.dumps({"boxes": [box]}), encoding="utf-8")
         labeling_app._invalidate_list_cache()
@@ -322,7 +377,11 @@ class LabelingAppTest(unittest.TestCase):
         self.assertEqual(len(data["queue"]), 1)
         self.assertEqual(data["queue_total"], 3)
         self.assertEqual(data["boxes_done"], 1)
-        self.assertEqual(data["boxes_draft"], 2)
+        self.assertEqual(data["boxes_draft"], 3)
+        self.assertEqual(
+            data["boxes_draft_by_origin"],
+            {"exact": 1, "mismatch": 1, "unknown": 1})
+        self.assertEqual(data["queue"][0]["draft_origin"], "mismatch")
 
     def test_index_box_mode_auto_switch_shortcuts_and_draft_progress(self):
         html = self.client.get("/").get_data(as_text=True)
@@ -343,9 +402,12 @@ class LabelingAppTest(unittest.TestCase):
         self.assertIn("Tab/P/M: クラス切替", html)
         self.assertIn("Enter: 保存して次へ", html)
         self.assertIn("N: スキップ", html)
-        # 進捗表示（オーナー・メンバー両経路で下書き件数を出す）
+        # 進捗表示（オーナー・メンバー両経路で下書き件数と由来別内訳を出す）
         self.assertGreaterEqual(html.count("下書きあり ${"), 2)
         self.assertGreaterEqual(html.count("boxes_draft"), 2)
+        self.assertIn("下書き（完全一致）", html)
+        self.assertIn("下書き（要確認）", html)
+        self.assertIn("boxes_draft_by_origin", html)
 
     def test_index_box_mode_layout_and_draft_panel(self):
         html = self.client.get("/").get_data(as_text=True)
@@ -694,6 +756,35 @@ class CommunityLabelingTest(unittest.TestCase):
             self.delete("/api/not-result/null-diff.png").status_code, 200)
         queue = self.get("/api/queue").get_json()
         self.assertIn("null-diff.png", [i["name"] for i in queue["queue"]])
+
+    def test_member_boxes_queue_prefers_exact_over_mismatch_draft(self):
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        label = {"song_title": "Calc.",
+                 "players": [dict(COUNTS, difficulty="MASTER")],
+                 "source": "manual"}
+        self.write_image("a_mismatch.png", label=label,
+                         prediction=self.prediction(perfect=1))
+        (_IMAGES / "a_mismatch.png.boxes-draft.json").write_text(
+            json.dumps({"boxes": [box], "draft_origin": "mismatch"}),
+            encoding="utf-8")
+        self.write_image("b_exact.png", label=label,
+                         prediction=self.prediction())
+        (_IMAGES / "b_exact.png.boxes-draft.json").write_text(
+            json.dumps({"boxes": [box], "draft_origin": "exact"}),
+            encoding="utf-8")
+        labeling_app._invalidate_list_cache()
+        member_q = self.get("/api/boxes-queue").get_json()
+        self.assertEqual(
+            [q["name"] for q in member_q["queue"]],
+            ["b_exact.png", "a_mismatch.png"])
+        self.assertEqual(
+            member_q["boxes_draft_by_origin"],
+            {"exact": 1, "mismatch": 1, "unknown": 0})
+        owner_q = self.get("/api/boxes-queue", role="owner").get_json()
+        self.assertEqual(
+            [q["name"] for q in owner_q["queue"]],
+            ["a_mismatch.png", "b_exact.png"])
 
     def test_sync_message_without_discord_info_never_posts(self):
         # discord 情報が無い予測では、Discord API を一切叩かず skipped
