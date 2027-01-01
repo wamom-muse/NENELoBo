@@ -802,6 +802,7 @@ function renumber() {
 function syncBoxLayer() {
   const view = document.getElementById('view');
   const layer = document.getElementById('boxLayer');
+  if (!view || !layer) return;
   // img 要素の表示矩形にレイヤーを重ねる。矩形は%配置なので
   // ウィンドウサイズが変わっても正規化座標のまま追従する
   layer.style.left = view.offsetLeft + 'px';
@@ -852,12 +853,12 @@ function renderBoxes() {
       <span class="boxTag">${b.class}</span>
       <span class="boxHandle" data-handle="${i}"></span>
     </div>`).join('');
-  syncBoxLayer();
   boxStatusText();
   document.getElementById('boxClassPerfect').className =
     'sub boxClassBtn' + (drawClass === 'PERFECT' ? ' active-perfect' : '');
   document.getElementById('boxClassMiss').className =
     'sub boxClassBtn' + (drawClass === 'MISS' ? ' active-miss' : '');
+  syncBoxLayer();
 }
 async function loadBoxes(name) {
   labelBoxes = [];
@@ -882,6 +883,7 @@ async function loadBoxes(name) {
   renderBoxes();
 }
 function pointerToNormalized(ev) {
+  syncBoxLayer();
   const layer = document.getElementById('boxLayer');
   const rect = layer.getBoundingClientRect();
   // 回転・拡大が掛かっていても中心からの逆回転で原画像座標に戻す
@@ -901,6 +903,23 @@ let boxDrag = null;
 let boxSelectedViaClick = false;
 function setupBoxLayer() {
   const layer = document.getElementById('boxLayer');
+  const applyBoxDrag = (ev) => {
+    const b = labelBoxes[boxDrag.index];
+    if (!b) return null;
+    const p = pointerToNormalized(ev);
+    if (boxDrag.mode === 'draw') {
+      b.x0 = Math.min(boxDrag.sx, p.x); b.x1 = Math.max(boxDrag.sx, p.x);
+      b.y0 = Math.min(boxDrag.sy, p.y); b.y1 = Math.max(boxDrag.sy, p.y);
+    } else if (boxDrag.mode === 'move') {
+      b.x0 = Math.min(1 - boxDrag.w, Math.max(0, p.x - boxDrag.dx));
+      b.y0 = Math.min(1 - boxDrag.h, Math.max(0, p.y - boxDrag.dy));
+      b.x1 = b.x0 + boxDrag.w; b.y1 = b.y0 + boxDrag.h;
+    } else if (boxDrag.mode === 'resize') {
+      b.x1 = Math.max(b.x0 + 0.002, p.x);
+      b.y1 = Math.max(b.y0 + 0.002, p.y);
+    }
+    return b;
+  };
   layer.addEventListener('pointerdown', (ev) => {
     if (!boxMode || !current) return;
     ev.preventDefault();
@@ -930,25 +949,16 @@ function setupBoxLayer() {
   });
   layer.addEventListener('pointermove', (ev) => {
     if (!boxDrag) return;
-    const p = pointerToNormalized(ev);
-    const b = labelBoxes[boxDrag.index];
-    if (!b) return;
-    if (boxDrag.mode === 'draw') {
-      b.x0 = Math.min(boxDrag.sx, p.x); b.x1 = Math.max(boxDrag.sx, p.x);
-      b.y0 = Math.min(boxDrag.sy, p.y); b.y1 = Math.max(boxDrag.sy, p.y);
-    } else if (boxDrag.mode === 'move') {
-      b.x0 = Math.min(1 - boxDrag.w, Math.max(0, p.x - boxDrag.dx));
-      b.y0 = Math.min(1 - boxDrag.h, Math.max(0, p.y - boxDrag.dy));
-      b.x1 = b.x0 + boxDrag.w; b.y1 = b.y0 + boxDrag.h;
-    } else if (boxDrag.mode === 'resize') {
-      b.x1 = Math.max(b.x0 + 0.002, p.x);
-      b.y1 = Math.max(b.y0 + 0.002, p.y);
-    }
+    if (!applyBoxDrag(ev)) return;
     renderBoxes();
   });
   const finish = (ev) => {
     if (!boxDrag) return;
     const dragMode = boxDrag.mode;
+    if (ev && ev.type === 'pointerup'
+        && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+      applyBoxDrag(ev);
+    }
     const b = labelBoxes[boxDrag.index];
     let discarded = false;
     // クリックだけの極小矩形は捨てる
@@ -966,11 +976,20 @@ function setupBoxLayer() {
   };
   layer.addEventListener('pointerup', finish);
   layer.addEventListener('pointercancel', finish);
-  document.getElementById('view').addEventListener('load', () => {
-    syncBoxLayer();
-    applyRotation();
-  });
+  const view = document.getElementById('view');
+  const imageWrap = document.getElementById('imageWrap');
+  if (view) {
+    view.addEventListener('load', () => {
+      syncBoxLayer();
+      applyRotation();
+    });
+  }
   window.addEventListener('resize', syncBoxLayer);
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => syncBoxLayer());
+    if (view) ro.observe(view);
+    if (imageWrap) ro.observe(imageWrap);
+  }
 }
 function setNextDrawClass(cls) {
   drawClass = cls;
