@@ -5,7 +5,7 @@
   inventory      教師データの集計（テキスト/JSON、muse-drop配置可）
   manifest       has_boxes / has_draft_boxes と holdout 注記付き split manifest 書き出し
   drafts         result-calc へ trace=1 で再送し、完全一致画像の座標下書きを生成
-  import-traces  夜間検証trace JSONL から座標下書きと創作譜面フラグを自動入力
+  import-traces  夜間検証trace JSONL から座標下書きと譜面種別を自動入力
 
 プライバシー:
   inventory / drafts / import-traces の集計および muse-drop 配置には、
@@ -165,6 +165,28 @@ def write_drop_text(drop_dir, filename, text):
     return drop_file
 
 
+def _read_draft_origin(path):
+    """下書き JSON から由来（exact / mismatch / None）を読む。読めなければ None。"""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return label_boxes.get_draft_origin(data)
+
+
+def _draft_origin_counts(records):
+    counts = {"exact": 0, "mismatch": 0, "unknown": 0}
+    for r in records:
+        if not r.get("has_draft_boxes"):
+            continue
+        origin = r.get("draft_boxes_origin")
+        if origin in ("exact", "mismatch"):
+            counts[origin] += 1
+        else:
+            counts["unknown"] += 1
+    return counts
+
+
 def _scan_box_flags_for_dir(images_dir, prefix):
     """tuning_dataset._scan_directory と同じ順序で座標サイドカー有無を走査する。"""
     images_dir = Path(images_dir)
@@ -195,11 +217,15 @@ def _scan_box_flags_for_dir(images_dir, prefix):
                 has_draft = draft_entry.is_file()
             except OSError:
                 has_draft = False
+        draft_origin = None
+        if has_draft:
+            draft_origin = _read_draft_origin(draft_entry.path) or "unknown"
         flags.append({
             "relative_path": tuning_dataset._redacted_relative_path(
                 prefix, name),
             "has_boxes": has_boxes,
             "has_draft_boxes": has_draft,
+            "draft_boxes_origin": draft_origin,
         })
     return flags
 
@@ -246,6 +272,7 @@ def load_annotated_records(data_dir, assets_dir=None,
         for record, flag in zip(records, box_flags):
             record["has_boxes"] = flag["has_boxes"]
             record["has_draft_boxes"] = flag["has_draft_boxes"]
+            record["draft_boxes_origin"] = flag["draft_boxes_origin"]
     else:
         # 走査中にファイル増減があった場合のフォールバック
         by_rel = {}
@@ -256,6 +283,8 @@ def load_annotated_records(data_dir, assets_dir=None,
             flag = queue.pop(0) if queue else None
             record["has_boxes"] = bool(flag and flag["has_boxes"])
             record["has_draft_boxes"] = bool(flag and flag["has_draft_boxes"])
+            record["draft_boxes_origin"] = (
+                flag["draft_boxes_origin"] if flag else None)
 
     tuning_dataset.assign_groups(records, near_duplicate_threshold)
     tuning_dataset.assign_splits(records, dataset_version)
@@ -303,6 +332,10 @@ def build_inventory(records, dataset_version=tuning_dataset.DATASET_VERSION):
         if r.get("has_boxes") and r.get("has_draft_boxes"))
     neither_boxes = len(records) - boxes_only - draft_only - both_boxes
 
+    draft_by_origin = _draft_origin_counts(records)
+    draft_only_by_origin = _draft_origin_counts(
+        [r for r in records if not r.get("has_boxes")])
+
     by_split_boxes = {}
     for sp in ("dev", "validation", "test"):
         sp_records = [r for r in records if r.get("split") == sp]
@@ -311,6 +344,7 @@ def build_inventory(records, dataset_version=tuning_dataset.DATASET_VERSION):
             "has_boxes": sum(1 for r in sp_records if r.get("has_boxes")),
             "has_draft_boxes": sum(
                 1 for r in sp_records if r.get("has_draft_boxes")),
+            "draft_by_origin": _draft_origin_counts(sp_records),
         }
 
     all_groups = {r.get("group_id") for r in records if r.get("group_id")}
@@ -347,6 +381,8 @@ def build_inventory(records, dataset_version=tuning_dataset.DATASET_VERSION):
         "boxes": {
             "has_boxes": has_boxes_count,
             "has_draft_boxes": has_draft_count,
+            "draft_by_origin": draft_by_origin,
+            "draft_only_by_origin": draft_only_by_origin,
             "boxes_only": boxes_only,
             "draft_only": draft_only,
             "both": both_boxes,
@@ -391,6 +427,10 @@ def render_inventory_text(inv):
         f"({_pct(boxes['has_boxes'], total)})",
         f"  下書きあり (.boxes-draft.json): {boxes['has_draft_boxes']} "
         f"({_pct(boxes['has_draft_boxes'], total)})",
+        f"  下書き由来内訳: "
+        f"完全一致={boxes['draft_by_origin']['exact']} / "
+        f"要確認(不一致)={boxes['draft_by_origin']['mismatch']} / "
+        f"由来不明={boxes['draft_by_origin']['unknown']}",
         f"  確定のみ: {boxes['boxes_only']} / "
         f"下書きのみ: {boxes['draft_only']} / "
         f"両方: {boxes['both']} / なし: {boxes['neither']}",
@@ -438,6 +478,7 @@ def build_export_manifest(records,
         "has_boxes": sum(1 for r in records if r.get("has_boxes")),
         "has_draft_boxes": sum(
             1 for r in records if r.get("has_draft_boxes")),
+        "draft_by_origin": _draft_origin_counts(records),
     }
     return manifest
 
@@ -464,7 +505,10 @@ def render_manifest_summary(manifest, output_path):
         f"データセット版: {manifest.get('dataset_version')}",
         f"レコード総数: {total} / グループ数: {manifest.get('group_count')}",
         f"座標入力済み: {manifest['boxes_counts']['has_boxes']} / "
-        f"下書きあり: {manifest['boxes_counts']['has_draft_boxes']}",
+        f"下書きあり: {manifest['boxes_counts']['has_draft_boxes']} "
+        f"(完全一致={manifest['boxes_counts']['draft_by_origin']['exact']}, "
+        f"要確認={manifest['boxes_counts']['draft_by_origin']['mismatch']}, "
+        f"不明={manifest['boxes_counts']['draft_by_origin']['unknown']})",
         f"注記: {manifest['split_notes']['policy']}",
         "",
         "[split別件数・比率]",
@@ -638,19 +682,28 @@ def is_full_match(pair, prediction, total_notes_map=None):
     return bool(details and details[0].get("full_match"))
 
 
-def build_draft_payload(image_name, box_list, generated_at=None):
+def build_draft_payload(image_name, box_list, generated_at=None,
+                        draft_origin=None):
     """<画像名>.boxes-draft.json へ保存するペイロードを組み立てる。"""
     validated = label_boxes.normalize_boxes(box_list)
     for b in validated:
         b["source"] = "auto"
     ts = generated_at or _now_jst().isoformat(timespec="seconds")
-    return {
+    payload = {
         "image": image_name,
         "coordinate_space": label_boxes.COORDINATE_SPACE,
         "boxes": validated,
         "source": "auto",
         "generated_at": ts,
     }
+    if draft_origin is not None:
+        normalized_origin = label_boxes.normalize_draft_origin(draft_origin)
+        if normalized_origin is None:
+            raise ValueError(
+                f"draft_origin は {label_boxes.DRAFT_ORIGINS} のいずれかです: "
+                f"{draft_origin!r}")
+        payload["draft_origin"] = normalized_origin
+    return payload
 
 
 def plan_draft_targets(images_dir, pairs, overwrite_drafts=False, limit=None):
@@ -809,7 +862,8 @@ def generate_drafts(data_dir, url, overwrite_drafts=False, limit=None,
             return True
 
         payload = build_draft_payload(
-            pair["image"], draft_boxes, generated_at=generated_at)
+            pair["image"], draft_boxes, generated_at=generated_at,
+            draft_origin="exact")
         draft_path = images_dir / (pair["image"] + ".boxes-draft.json")
         try:
             content = (
@@ -1103,15 +1157,9 @@ def _container_confirms_custom(container):
     return False
 
 
-def is_custom_chart_confirmed(trace):
-    """trace から創作譜面が確定しているか判定する。
-
-    custom_chart_confirmed=True、または chart_type="custom" かつ根拠に
-    difficulty_logo / bottom_indicator を含む場合のみ True。
-    total_notes_mismatch のみや official 判定は False。
-    """
+def _trace_chart_containers(trace):
     if not isinstance(trace, dict):
-        return False
+        return []
     containers = [trace]
     chart_meta = trace.get("chart_type")
     if isinstance(chart_meta, dict):
@@ -1124,7 +1172,37 @@ def is_custom_chart_confirmed(trace):
             for row in results:
                 if isinstance(row, dict):
                     containers.append(row)
-    return any(_container_confirms_custom(c) for c in containers)
+    return containers
+
+
+def is_custom_chart_confirmed(trace):
+    """trace から創作譜面が確定しているか判定する。
+
+    custom_chart_confirmed=True、または chart_type="custom" かつ根拠に
+    difficulty_logo / bottom_indicator を含む場合のみ True。
+    total_notes_mismatch のみや official 判定は False。
+    """
+    return any(_container_confirms_custom(c)
+               for c in _trace_chart_containers(trace))
+
+
+def detect_trace_chart_type(trace):
+    """trace から calc の譜面種別判定（custom / official / unknown）を返す。
+
+    custom は確定根拠（custom_chart_confirmed=True または
+    difficulty_logo / bottom_indicator）がある場合のみ custom とする。
+    total_notes_mismatch のみ（疑いのみ）は unknown とする。
+    """
+    if not isinstance(trace, dict):
+        return "unknown"
+    if is_custom_chart_confirmed(trace):
+        return "custom"
+    for container in _trace_chart_containers(trace):
+        chart_type = container.get("chart_type")
+        if isinstance(chart_type, str) and label_format.normalize_chart_type(
+                chart_type) == "official":
+            return "official"
+    return "unknown"
 
 
 def _select_image_name(names, image_entries):
@@ -1138,10 +1216,16 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
                          enable_chart_type=True, dry_run=False,
                          assets_dir=None, generated_at=None,
                          cache_path=None):
-    """読み込み済み trace レコード群から座標下書きと創作譜面フラグを自動入力する。
+    """読み込み済み trace レコード群から座標下書きと譜面種別を自動入力する。
 
     個人情報・曲名・ファイル名は集計サマリへ一切含めない。
-    既存の .boxes.json / .boxes-draft.json / 既設定 chart_type は上書きしない。
+    - 座標下書き: 完全一致かどうかによらず trace.regions から 1 件以上矩形が
+      取れた画像へ書き出し、由来（exact / mismatch）を記録する。
+      人間入力済み .boxes.json は上書きしない。既存下書きは、不一致由来を
+      完全一致由来で置き換える場合のみ更新する。
+    - 譜面種別: calc 判定の official / custom を chart_type_source="auto" で
+      自動入力する（unknown は書かない）。人間設定済みと custom は上書き
+      しない。自動入力された official は後から custom 確定したら更新する。
     """
     data_dir = Path(data_dir)
     images_dir = data_dir / "images"
@@ -1152,6 +1236,8 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
         if enable_boxes else None
     )
 
+    box_failure_reasons = Counter()
+    chart_failure_reasons = Counter()
     summary = {
         "dry_run": bool(dry_run),
         "boxes_enabled": bool(enable_boxes),
@@ -1167,12 +1253,18 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
         },
         "boxes": {
             "written": 0,
+            "written_exact": 0,
+            "written_mismatch": 0,
+            "replaced_mismatch_with_exact": 0,
             "planned": 0,
+            "planned_exact": 0,
+            "planned_mismatch": 0,
+            "planned_replace": 0,
             "failed": 0,
+            "failure_reasons": {},
             "skipped": {
                 "has_boxes": 0,
                 "has_draft": 0,
-                "mismatch": 0,
                 "no_dimensions": 0,
                 "no_boxes": 0,
                 "invalid_boxes": 0,
@@ -1180,11 +1272,20 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
         },
         "chart_type": {
             "updated": 0,
+            "updated_official": 0,
+            "updated_custom": 0,
+            "upgraded_official_to_custom": 0,
             "planned": 0,
+            "planned_official": 0,
+            "planned_custom": 0,
+            "planned_upgrade": 0,
             "failed": 0,
+            "failure_reasons": {},
             "skipped": {
-                "not_custom": 0,
-                "already_set": 0,
+                "unknown": 0,
+                "already_manual": 0,
+                "already_custom": 0,
+                "already_auto_official": 0,
             },
         },
         "index": index_stats,
@@ -1232,14 +1333,12 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
 
         summary["processed"] += 1
 
-        # (a) 座標下書き生成（完全一致かつ未入力・下書き未作成のみ）
+        # (a) 座標下書き生成（完全一致・不一致とも矩形1件以上なら生成）
         if enable_boxes:
             boxes_name = image_name + ".boxes.json"
             draft_name = image_name + ".boxes-draft.json"
             if boxes_name in image_entries:
                 summary["boxes"]["skipped"]["has_boxes"] += 1
-            elif draft_name in image_entries:
-                summary["boxes"]["skipped"]["has_draft"] += 1
             else:
                 final = trace.get("final")
                 results = (
@@ -1250,8 +1349,23 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
                 eval_label = label_format.normalize_label(
                     raw_label, total_notes_map)
                 pair = {"image": image_name, "label": eval_label}
-                if not is_full_match(pair, prediction, total_notes_map):
-                    summary["boxes"]["skipped"]["mismatch"] += 1
+                new_origin = (
+                    "exact"
+                    if is_full_match(pair, prediction, total_notes_map)
+                    else "mismatch"
+                )
+                replacing_mismatch = False
+                skip_existing_draft = False
+                if draft_name in image_entries:
+                    existing_origin = _read_draft_origin(
+                        images_dir / draft_name)
+                    if existing_origin == "mismatch" and new_origin == "exact":
+                        replacing_mismatch = True
+                    else:
+                        skip_existing_draft = True
+
+                if skip_existing_draft:
+                    summary["boxes"]["skipped"]["has_draft"] += 1
                 else:
                     width, height = _resolve_image_dimensions_from_file(
                         images_dir / image_name, trace)
@@ -1269,10 +1383,17 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
                                 summary["boxes"]["skipped"]["no_boxes"] += 1
                             else:
                                 summary["boxes"]["planned"] += 1
+                                if new_origin == "exact":
+                                    summary["boxes"]["planned_exact"] += 1
+                                else:
+                                    summary["boxes"]["planned_mismatch"] += 1
+                                if replacing_mismatch:
+                                    summary["boxes"]["planned_replace"] += 1
                                 if not dry_run:
                                     payload = build_draft_payload(
                                         image_name, draft_boxes,
-                                        generated_at=generated_at)
+                                        generated_at=generated_at,
+                                        draft_origin=new_origin)
                                     draft_path = images_dir / draft_name
                                     try:
                                         content = (
@@ -1285,24 +1406,57 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
                                             draft_path, content)
                                     except OSError:
                                         summary["boxes"]["failed"] += 1
+                                        box_failure_reasons["write_error"] += 1
                                     else:
                                         image_entries.add(draft_name)
                                         summary["boxes"]["written"] += 1
+                                        if new_origin == "exact":
+                                            summary["boxes"]["written_exact"] += 1
+                                        else:
+                                            summary["boxes"]["written_mismatch"] += 1
+                                        if replacing_mismatch:
+                                            summary["boxes"][
+                                                "replaced_mismatch_with_exact"
+                                            ] += 1
 
-        # (b) 創作譜面フラグ自動入力（custom確定かつ未設定/unknownのみ）
+        # (b) 譜面種別自動入力（official / custom。unknown は書かない）
         if enable_chart_type:
-            if not is_custom_chart_confirmed(trace):
-                summary["chart_type"]["skipped"]["not_custom"] += 1
+            detected = detect_trace_chart_type(trace)
+            if detected == "unknown":
+                summary["chart_type"]["skipped"]["unknown"] += 1
             else:
                 current_chart_type = label_format.normalize_chart_type(
                     raw_label.get("chart_type"))
-                if current_chart_type != "unknown":
-                    summary["chart_type"]["skipped"]["already_set"] += 1
+                current_source = label_format.normalize_chart_type_source(
+                    raw_label.get("chart_type_source"))
+                upgrading = False
+                should_write = False
+                if current_chart_type == "custom":
+                    summary["chart_type"]["skipped"]["already_custom"] += 1
+                elif current_chart_type == "official":
+                    if current_source != "auto":
+                        summary["chart_type"]["skipped"]["already_manual"] += 1
+                    elif detected == "custom":
+                        upgrading = True
+                        should_write = True
+                    else:
+                        summary["chart_type"]["skipped"][
+                            "already_auto_official"] += 1
                 else:
+                    should_write = True
+
+                if should_write:
                     summary["chart_type"]["planned"] += 1
+                    if detected == "official":
+                        summary["chart_type"]["planned_official"] += 1
+                    else:
+                        summary["chart_type"]["planned_custom"] += 1
+                    if upgrading:
+                        summary["chart_type"]["planned_upgrade"] += 1
                     if not dry_run:
                         updated_label = dict(raw_label)
-                        updated_label["chart_type"] = "custom"
+                        updated_label["chart_type"] = detected
+                        updated_label["chart_type_source"] = "auto"
                         try:
                             content = json.dumps(
                                 updated_label, ensure_ascii=False, indent=2
@@ -1310,16 +1464,28 @@ def import_trace_records(records, data_dir, *, enable_boxes=True,
                             _atomic_write_bytes(label_path, content)
                         except OSError:
                             summary["chart_type"]["failed"] += 1
+                            chart_failure_reasons["write_error"] += 1
                         else:
                             summary["chart_type"]["updated"] += 1
+                            if detected == "official":
+                                summary["chart_type"]["updated_official"] += 1
+                            else:
+                                summary["chart_type"]["updated_custom"] += 1
+                            if upgrading:
+                                summary["chart_type"][
+                                    "upgraded_official_to_custom"] += 1
 
+    summary["boxes"]["failure_reasons"] = dict(
+        sorted(box_failure_reasons.items()))
+    summary["chart_type"]["failure_reasons"] = dict(
+        sorted(chart_failure_reasons.items()))
     return summary
 
 
 def import_traces(trace_paths, data_dir, *, enable_boxes=True,
                   enable_chart_type=True, dry_run=False, assets_dir=None,
                   generated_at=None, cache_path=None):
-    """1つ以上の trace JSONL ファイルから座標下書きと創作譜面フラグを自動入力する。"""
+    """1つ以上の trace JSONL ファイルから座標下書きと譜面種別を自動入力する。"""
     if isinstance(trace_paths, (str, Path)):
         paths = [trace_paths]
     else:
@@ -1370,36 +1536,58 @@ def render_import_traces_summary(summary):
         if summary.get("dry_run"):
             lines.append(
                 f"座標下書き: 生成予定={bx['planned']} "
+                f"(完全一致由来={bx['planned_exact']}, "
+                f"不一致由来={bx['planned_mismatch']}, "
+                f"うち不一致置換={bx['planned_replace']}) "
                 "(dry-run: 書き込みなし)")
         else:
             lines.append(
-                f"座標下書き: 生成={bx['written']}, 失敗={bx['failed']}")
+                f"座標下書き: 生成={bx['written']} "
+                f"(完全一致由来={bx['written_exact']}, "
+                f"不一致由来={bx['written_mismatch']}, "
+                f"うち不一致置換={bx['replaced_mismatch_with_exact']}), "
+                f"失敗={bx['failed']}")
         lines.append(
             "  スキップ内訳: "
             f"人間入力済み={bx_sk['has_boxes']}, "
             f"下書き既存={bx_sk['has_draft']}, "
-            f"不一致={bx_sk['mismatch']}, "
             f"矩形なし={bx_sk['no_boxes']}, "
             f"寸法不明={bx_sk['no_dimensions']}, "
             f"矩形不正={bx_sk['invalid_boxes']}")
+        if bx.get("failure_reasons"):
+            reasons = ", ".join(
+                f"{k}={v}" for k, v in bx["failure_reasons"].items())
+            lines.append(f"  失敗理由: {reasons}")
     else:
         lines.append("座標下書き: 無効 (--no-boxes)")
 
     if summary.get("chart_type_enabled"):
         if summary.get("dry_run"):
             lines.append(
-                f"創作譜面フラグ: custom自動入力予定={ct['planned']} "
+                f"譜面種別: 自動入力予定={ct['planned']} "
+                f"(official={ct['planned_official']}, "
+                f"custom={ct['planned_custom']}, "
+                f"うち自動official→custom更新={ct['planned_upgrade']}) "
                 "(dry-run: 書き込みなし)")
         else:
             lines.append(
-                f"創作譜面フラグ: custom自動入力={ct['updated']}, "
+                f"譜面種別: 自動入力={ct['updated']} "
+                f"(official={ct['updated_official']}, "
+                f"custom={ct['updated_custom']}, "
+                f"うち自動official→custom更新={ct['upgraded_official_to_custom']}), "
                 f"失敗={ct['failed']}")
         lines.append(
             "  スキップ内訳: "
-            f"custom確定でない={ct_sk['not_custom']}, "
-            f"既にchart_type設定済み={ct_sk['already_set']}")
+            f"判定unknown={ct_sk['unknown']}, "
+            f"人間設定済み={ct_sk['already_manual']}, "
+            f"既にcustom={ct_sk['already_custom']}, "
+            f"既に自動official={ct_sk['already_auto_official']}")
+        if ct.get("failure_reasons"):
+            reasons = ", ".join(
+                f"{k}={v}" for k, v in ct["failure_reasons"].items())
+            lines.append(f"  失敗理由: {reasons}")
     else:
-        lines.append("創作譜面フラグ: 無効 (--no-chart-type)")
+        lines.append("譜面種別: 無効 (--no-chart-type)")
 
     return "\n".join(lines)
 
@@ -1634,7 +1822,7 @@ def build_parser():
     # import-traces
     p_imp = sub.add_parser(
         "import-traces",
-        help="夜間検証trace JSONL から座標下書きと創作譜面フラグを自動入力する")
+        help="夜間検証trace JSONL から座標下書きと譜面種別を自動入力する")
     p_imp.add_argument(
         "traces", nargs="+",
         help="検証trace JSONL パス（複数指定可）")
@@ -1652,7 +1840,7 @@ def build_parser():
         help="座標下書きの自動生成を行わない")
     p_imp.add_argument(
         "--no-chart-type", action="store_true",
-        help="創作譜面フラグの自動入力を行わない")
+        help="譜面種別の自動入力を行わない")
     p_imp.add_argument(
         "--json", action="store_true",
         help="集計サマリを JSON 形式で出力する")
