@@ -194,3 +194,85 @@ test('/gacha 1連は開示演出なしで大きい行を即時表示する', asy
   assert.ok(!kinds.includes('edit'));
   assert.match(interaction.calls[0][1], /\n# \S+$/);
 });
+
+test('/songpick は BAN/PICK オプションと拡張された count 選択肢を持ち、総数25以下', () => {
+  const songpick = commands.find((c) => c.name === 'songpick');
+  assert.ok(songpick);
+  assert.ok(songpick.options.length <= 25);
+
+  const byName = Object.fromEntries(songpick.options.map((o) => [o.name, o]));
+  assert.deepEqual(
+    byName.count.choices.map((c) => c.value),
+    [1, 3, 5, 7, 10],
+  );
+  assert.equal(byName.banpick.type, 5); // BOOLEAN
+  assert.equal(byName.players.type, 4); // INTEGER
+  assert.equal(byName.players.min_value, 2);
+  assert.equal(byName.players.max_value, 5);
+  for (const name of ['participant_1', 'participant_2', 'participant_3', 'participant_4']) {
+    assert.ok(byName[name], `${name} が定義されていること`);
+    assert.equal(byName[name].type, 6); // USER
+  }
+});
+
+test('/songpick で banpick なしに players / participant_* を指定すると ephemeral エラーになる', async () => {
+  const calls = [];
+  const interaction = {
+    commandName: 'songpick',
+    user: { id: 'host-1' },
+    options: {
+      getSubcommand: () => null,
+      getString: () => null,
+      getInteger: (name) => (name === 'players' ? 3 : null),
+      getBoolean: () => null,
+      getUser: () => null,
+    },
+    isAutocomplete: () => false,
+    isButton: () => false,
+    isChatInputCommand: () => true,
+    async reply(payload) { calls.push(['reply', payload]); },
+  };
+  await handleInteraction({ ws: { ping: 42 } }, interaction);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].ephemeral, true);
+  assert.match(calls[0][1].content, /banpick/);
+});
+
+test('/songpick で banpick=true かつ count=1 は ephemeral エラーになる', async () => {
+  const calls = [];
+  const interaction = {
+    commandName: 'songpick',
+    user: { id: 'host-1' },
+    options: {
+      getSubcommand: () => null,
+      getString: () => null,
+      getInteger: (name) => (name === 'count' ? 1 : null),
+      getBoolean: (name) => (name === 'banpick' ? true : null),
+      getUser: () => null,
+    },
+    isAutocomplete: () => false,
+    isButton: () => false,
+    isChatInputCommand: () => true,
+    async reply(payload) { calls.push(['reply', payload]); },
+  };
+  await handleInteraction({ ws: { ping: 42 } }, interaction);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].ephemeral, true);
+  assert.match(calls[0][1].content, /3曲以上/);
+});
+
+test('期限切れ・存在しない banpick ボタン押下は ephemeral で案内して終了する', async () => {
+  const calls = [];
+  const interaction = {
+    customId: 'banpick|nonexistent|v|1',
+    user: { id: 'u1' },
+    isAutocomplete: () => false,
+    isButton: () => true,
+    isChatInputCommand: () => false,
+    async reply(payload) { calls.push(['reply', payload]); },
+  };
+  await handleInteraction({ ws: { ping: 42 } }, interaction);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].ephemeral, true);
+  assert.match(calls[0][1].content, /期限切れ|終了/);
+});
