@@ -123,7 +123,7 @@ def write_master_fixture(directory):
             {"musicId": 1, "musicDifficulty": "expert",
              "playLevel": 28, "totalNoteCount": 1126},
             {"musicId": 1, "musicDifficulty": "master",
-             "playLevel": 32, "totalNoteCount": 1295},
+             "playLevel": 32, "isPlus": True, "totalNoteCount": 1295},
             {"musicId": 1, "musicDifficulty": "append",
              "playLevel": 31, "totalNoteCount": 1495},
             # 曲名が引けない行は無視される
@@ -139,9 +139,10 @@ class MasterDataLoadTest(unittest.TestCase):
             self.assertEqual(
                 load_total_notes_map(tmp),
                 {TITLE: {"EXPERT": 1126, "MASTER": 1295, "APPEND": 1495}})
+            # isPlus の MASTER だけ「32+」文字列になる
             self.assertEqual(
                 load_level_map(tmp),
-                {(TITLE, "EXPERT"): 28, (TITLE, "MASTER"): 32,
+                {(TITLE, "EXPERT"): 28, (TITLE, "MASTER"): "32+",
                  (TITLE, "APPEND"): 31})
 
     def test_missing_master_data_is_empty(self):
@@ -155,7 +156,7 @@ class MasterDataLoadTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {ASSETS_DIR_ENV: tmp}):
                 self.assertEqual(assets_dir(), tmp)
                 self.assertEqual(
-                    load_level_map()[(TITLE, "MASTER")], 32)
+                    load_level_map()[(TITLE, "MASTER")], "32+")
 
 
 if __name__ == "__main__":

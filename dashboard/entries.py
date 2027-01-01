@@ -185,13 +185,17 @@ def infer_difficulty(song_title, player, song_table):
 def attach_levels(entry, song_table):
     """players[] にマスター由来の level を付ける（表示/API用のみ）。
 
-    曲名×難易度で引けなければ None。保存はしない。
+    曲名×難易度で引けなければ None。保存はしない。isPlus の曲は
+    「29+」の文字列で付ける（送信側は + を落として数値化する）。
     """
     song_table = song_table or {}
     for player in entry.get("players") or []:
         info = song_table.get(
             (entry.get("song_title"), player.get("difficulty"))) or {}
-        player["level"] = info.get("level")
+        level = info.get("level")
+        if level is not None and info.get("plus"):
+            level = f"{level}+"
+        player["level"] = level
     return entry
 
 
@@ -616,7 +620,8 @@ def days_left(entry, now=None):
 def load_song_data(assets_dir):
     """musics.json / musicDifficulties.json から曲データ表を作る。
 
-    戻り値: (titles, {(曲名, 難易度): {"level": int, "total_notes": int}})
+    戻り値: (titles, {(曲名, 難易度): {"level": int, "plus": bool,
+    "total_notes": int}})。level は数値のまま（点数計算用）。
     読めない場合は空を返す（検証をスキップする）。
     """
     assets_dir = Path(assets_dir)
@@ -639,6 +644,7 @@ def load_song_data(assets_dir):
         if title and difficulty:
             table[(title, difficulty)] = {
                 "level": d.get("playLevel"),
+                "plus": d.get("isPlus") is True,
                 "total_notes": d.get("totalNoteCount"),
             }
     return titles, table

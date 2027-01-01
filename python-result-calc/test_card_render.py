@@ -48,7 +48,7 @@ def setUpModule():
               encoding="utf-8") as f:
         json.dump([
             {"musicId": 1, "musicDifficulty": "append",
-             "playLevel": 31, "totalNoteCount": 1495},
+             "playLevel": 31, "isPlus": True, "totalNoteCount": 1495},
             {"musicId": 1, "musicDifficulty": "master",
              "playLevel": 32, "totalNoteCount": 1295},
             {"musicId": 1, "musicDifficulty": "expert",
@@ -556,7 +556,7 @@ class RenderCardTest(unittest.TestCase):
 
 class DifficultyTextTest(unittest.TestCase):
     def test_level_from_master_data(self):
-        # APPEND は Lv.31+ 表記を維持
+        # isPlus の APPEND は Lv.31+、isPlus でない MASTER/EXPERT は + なし
         self.assertEqual(_difficulty_text(SAMPLE), "APPEND Lv.31+")
         self.assertEqual(
             _difficulty_text(dict(SAMPLE, song_difficulty="MASTER")),

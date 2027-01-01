@@ -526,7 +526,7 @@ class DashboardFlowTest(unittest.TestCase):
         ], ensure_ascii=False), encoding="utf-8")
         (self.assets / "musicDifficulties.json").write_text(json.dumps([
             {"musicId": 272, "musicDifficulty": "append",
-             "playLevel": 31, "totalNoteCount": 1633},
+             "playLevel": 31, "isPlus": True, "totalNoteCount": 1633},
             {"musicId": 627, "musicDifficulty": "append",
              "playLevel": 29, "totalNoteCount": 938},
             {"musicId": 9999, "musicDifficulty": "master",
@@ -749,7 +749,8 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertNotIn("difficulty", entry)
         self.assertNotIn("level", entry)
         self.assertEqual(entry["players"][0]["difficulty"], "APPEND")
-        self.assertEqual(entry["players"][0]["level"], 31)
+        # isPlus 曲は表示用に「31+」文字列で返る
+        self.assertEqual(entry["players"][0]["level"], "31+")
         self.assertFalse(entry["locked"])
         # 他人にはエントリ内容を返さない（author_id の照合用のみ）
         resp = self.internal("POST", "/internal/entries/by-message", {
@@ -1129,13 +1130,13 @@ class DashboardFlowTest(unittest.TestCase):
                                          "miss": 0}]}, ensure_ascii=False))
         self.login()
         html = self.client.get("/").get_data(as_text=True)
-        self.assertIn("APPEND Lv.31", html)
+        self.assertIn("APPEND Lv.31+", html)
         self.assertNotIn("Lv.99", html)
         resp = self.internal("POST", "/internal/entries/by-message",
                              {"user_id": USER, "message_id": "20"})
         player0 = resp.get_json()["entries"][0]["players"][0]
         self.assertEqual((player0["difficulty"], player0["level"]),
-                         ("APPEND", 31))
+                         ("APPEND", "31+"))
         # 旧corrected複数人: トップ難易度は配らず逆引き
         calc_key = self.calc_multi_entry()
         store.upsert_entry_state(calc_key, USER, status="confirmed",

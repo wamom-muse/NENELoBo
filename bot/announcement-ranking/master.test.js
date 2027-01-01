@@ -10,7 +10,7 @@ const musics = [
 const difficulties = [
   { musicId: 1, musicDifficulty: 'master', playLevel: 30, totalNoteCount: 1000 },
   { musicId: 2, musicDifficulty: 'easy', playLevel: 5, totalNoteCount: 100 },
-  { musicId: 2, musicDifficulty: 'master', playLevel: 31, totalNoteCount: 1100 },
+  { musicId: 2, musicDifficulty: 'master', playLevel: 31, isPlus: true, totalNoteCount: 1100 },
   { musicId: 2, musicDifficulty: 'append', playLevel: 32, totalNoteCount: 1200 },
   { musicId: 3, musicDifficulty: 'master', playLevel: 28, totalNoteCount: 900 },
 ];
@@ -21,7 +21,10 @@ test('未公開曲も解決でき、難易度と総ノーツ数が付く', () =>
   assert.equal(song.id, 2);
   assert.equal(song.publishedAt, 9999999999999);
   assert.equal(song.difficulties.MASTER.totalNotes, 1100);
+  assert.equal(song.difficulties.MASTER.level, 31);
+  assert.equal(song.difficulties.MASTER.plus, true);
   assert.equal(song.difficulties.APPEND.level, 32);
+  assert.equal(song.difficulties.APPEND.plus, false);
 });
 
 test('空白の表記揺れは正規化一致で解決する', () => {

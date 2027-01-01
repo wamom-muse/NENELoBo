@@ -88,6 +88,7 @@ export function buildCatalog(data, nowMs = Date.now()) {
     }
     difficultiesByMusic.get(diff.musicId)[diff.musicDifficulty] = {
       level: diff.playLevel,
+      plus: diff.isPlus === true,
       notes: diff.totalNoteCount,
     };
   }
@@ -195,6 +196,12 @@ export function resolveCollaboration(catalog, input) {
 
 // --- 表示 ---
 
+// 難易度エントリのレベル表示（例: 29 / 29+）。数値計算には level を使う。
+export function formatLevel(entry) {
+  if (!entry || entry.level == null) return '';
+  return `${entry.level}${entry.plus ? '+' : ''}`;
+}
+
 export function formatSec(sec) {
   if (sec == null) return null;
   const minutes = Math.floor(sec / 60);
@@ -237,7 +244,7 @@ export function buildSongEmbed(song, conditions, candidateCount) {
   const levelText = DIFFICULTIES
     .filter(d => song.difficulties[d])
     .map(d => {
-      const text = `${DIFFICULTY_LABELS[d]} ${song.difficulties[d].level}`;
+      const text = `${DIFFICULTY_LABELS[d]} ${formatLevel(song.difficulties[d])}`;
       return d === difficulty ? `**${text}**` : text;
     })
     .join(' / ');
