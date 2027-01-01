@@ -20,7 +20,7 @@ export function normalizeSongTitle(title) {
 /**
  * 生マスターデータから楽曲索引を作る純粋関数。
  * 戻り値: { byTitle: Map<title, song>, byNormalizedTitle: Map<norm, song[]> }
- * song: { id, title, publishedAt, jacket, difficulties: { EASY: {level,totalNotes}, ... } }
+ * song: { id, title, publishedAt, jacket, difficulties: { EASY: {level,plus,totalNotes}, ... } }
  */
 export function buildSongIndex(musics, musicDifficulties, extras = {}) {
   const difficultiesByMusic = new Map();
@@ -34,6 +34,7 @@ export function buildSongIndex(musics, musicDifficulties, extras = {}) {
     }
     difficultiesByMusic.get(diff.musicId)[difficulty] = {
       level: diff.playLevel ?? null,
+      plus: diff.isPlus === true,
       totalNotes: diff.totalNoteCount,
     };
   }
