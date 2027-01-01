@@ -551,6 +551,8 @@ def save_boxes(name):
         "source": "auto-confirmed" if confirmed_draft else "manual",
         "updated_at": datetime.now(JST).isoformat(timespec="seconds"),
     }
+    if draft and draft.get("draft_origin"):
+        record["draft_origin"] = draft["draft_origin"]
     if a.get("id"):
         record["updated_by"] = {
             "id": str(a["id"]), "username": a.get("username") or ""}
@@ -608,6 +610,7 @@ def _boxes_queue_item(item):
         "has_prediction": item["has_prediction"],
         "cached": item.get("cached", False),
         "has_draft": bool(draft),
+        "draft_origin": draft.get("draft_origin") if draft else None,
         "mismatch": bool(mismatch),
         "exception": any(r in reasons
                          for r in ("multi", "versus", "portrait")),
@@ -661,8 +664,8 @@ def api_boxes_queue():
         return 2 if e["labeled"] else 1
 
     def easy_rank(e):
-        # 下書きあり（確認だけ）→ 整合性OK → それ以外
-        if e["has_draft"]:
+        # 完全一致・旧形式の下書きあり（確認だけ）→ 整合性OK → 不一致・例外
+        if e["has_draft"] and e.get("draft_origin") != "mismatch":
             return 0
         return 2 if (e["mismatch"] or e["exception"]) else 1
 
@@ -672,10 +675,23 @@ def api_boxes_queue():
         e["ocr_at"] if e["ocr_at"] is not None else float("inf"),
         e["name"]))
     boxes_draft = sum(1 for e in queue if e["has_draft"])
+    boxes_draft_exact = sum(
+        1 for e in queue
+        if e["has_draft"] and e.get("draft_origin") == "exact")
+    boxes_draft_mismatch = sum(
+        1 for e in queue
+        if e["has_draft"] and e.get("draft_origin") == "mismatch")
+    boxes_draft_unknown = (
+        boxes_draft - boxes_draft_exact - boxes_draft_mismatch)
     return jsonify({
         "total": total,
         "boxes_done": done,
         "boxes_draft": boxes_draft,
+        "boxes_draft_by_origin": {
+            "exact": boxes_draft_exact,
+            "mismatch": boxes_draft_mismatch,
+            "unknown": boxes_draft_unknown,
+        },
         "queue": queue[:limit],
         "queue_total": len(queue),
     })
@@ -762,6 +778,8 @@ def save_label(name):
         # ocr-confirmed = OCR 予測をそのまま確定 / manual = 人間が入力・修正
         "source": body.get("source") if body.get("source") in ("ocr-confirmed", "manual") else "manual",
     }
+    if chart_type != "unknown":
+        label["chart_type_source"] = "manual"
     a = actor()
     if a.get("id"):
         label["labeled_by"] = {
