@@ -45,6 +45,7 @@ def index():
 def api_images():
     items = _cached_list_images()
     labeled = sum(1 for i in items if i["labeled"])
+    boxes_done = sum(1 for i in items if i.get("has_boxes"))
     a = actor()
     uid = str(a.get("id") or "")
     now = time.monotonic()
@@ -65,7 +66,12 @@ def api_images():
             i = {**i, "claimed_by": claim.get("username") or "",
                  "claimed_by_me": claim["user_id"] == uid}
         out.append(i)
-    return jsonify({"total": len(items), "labeled": labeled, "images": out})
+    return jsonify({
+        "total": len(items),
+        "labeled": labeled,
+        "boxes_done": boxes_done,
+        "images": out,
+    })
 
 
 def api_me():
@@ -148,6 +154,7 @@ def api_queue():
     total_unlabeled = 0
     total_images = 0
     total_labeled = 0
+    total_boxes_done = 0
     labeled_hashes = set()
     items_all = _cached_list_images()
     for item in items_all:
@@ -155,6 +162,8 @@ def api_queue():
             labeled_hashes.add(name_hash[item["name"]])
     for item in items_all:
         total_images += 1
+        if item.get("has_boxes"):
+            total_boxes_done += 1
         if item["labeled"]:
             total_labeled += 1
             continue
@@ -208,6 +217,7 @@ def api_queue():
     return jsonify({
         "total": total_images,
         "labeled": total_labeled,
+        "boxes_done": total_boxes_done,
         "total_unlabeled": total_unlabeled,
         "not_result_count": len(not_result),
         "tier_counts": {str(k): len(v) for k, v in tiers.items()},
@@ -314,7 +324,7 @@ def api_not_result_clear(name):
 
 
 def api_ranking():
-    """貢献ランキング（監査ログのラベル保存件数から集計）。"""
+    """貢献ランキング（監査ログの通常ラベル・座標保存件数から集計）。"""
     # 監査ログ全読み集計は重く、表示もそんなに見ないので1日1回だけ。
     # 保存で監査ログが伸びても破棄しない。再起動直後の初回は集計する。
     now = time.monotonic()
@@ -336,21 +346,46 @@ def api_ranking():
             record = json.loads(line)
         except ValueError:
             continue
-        if record.get("action") != "label_save" or not record.get("user_id"):
+        action = record.get("action")
+        if action not in ("label_save", "boxes_save") or not record.get("user_id"):
             continue
         uid = str(record["user_id"])
         entry = per_user.setdefault(uid, {
-            "user_id": uid, "username": record.get("username") or "",
-            "saves": 0, "images": set(),
+            "user_id": uid,
+            "username": record.get("username") or "",
+            "label_saves": 0,
+            "boxes_saves": 0,
+            "label_images": set(),
+            "boxes_images": set(),
         })
-        entry["saves"] += 1
-        if record.get("image"):
-            entry["images"].add(record["image"])
+        if action == "label_save":
+            entry["label_saves"] += 1
+            if record.get("image"):
+                entry["label_images"].add(record["image"])
+        else:
+            # boxes_save は auto-confirmed / manual どちらも確認した貢献として数える
+            entry["boxes_saves"] += 1
+            if record.get("image"):
+                entry["boxes_images"].add(record["image"])
         if record.get("username"):
             entry["username"] = record["username"]
-    ranking = sorted(
-        ({**e, "images": len(e["images"])} for e in per_user.values()),
-        key=lambda e: (-e["images"], -e["saves"], e["username"]))
+    ranking = []
+    for e in per_user.values():
+        label_images = len(e["label_images"])
+        boxes_images = len(e["boxes_images"])
+        label_saves = e["label_saves"]
+        boxes_saves = e["boxes_saves"]
+        ranking.append({
+            "user_id": e["user_id"],
+            "username": e["username"],
+            "images": label_images + boxes_images,
+            "saves": label_saves + boxes_saves,
+            "label_images": label_images,
+            "boxes_images": boxes_images,
+            "label_saves": label_saves,
+            "boxes_saves": boxes_saves,
+        })
+    ranking.sort(key=lambda e: (-e["images"], -e["saves"], e["username"]))
     result = {"ranking": ranking}
     _ranking_cache.update(key=key, result=result, checked_at=now)
     return jsonify(result)
@@ -643,6 +678,7 @@ def api_boxes_queue():
         skipped = set(_skipped.get(uid, {}))
     items_all = _cached_list_images()
     total = len(items_all)
+    labeled = sum(1 for i in items_all if i["labeled"])
     done = sum(1 for i in items_all if i.get("has_boxes"))
     queue = []
     for item in items_all:
@@ -685,6 +721,7 @@ def api_boxes_queue():
         boxes_draft - boxes_draft_exact - boxes_draft_mismatch)
     return jsonify({
         "total": total,
+        "labeled": labeled,
         "boxes_done": done,
         "boxes_draft": boxes_draft,
         "boxes_draft_by_origin": {
