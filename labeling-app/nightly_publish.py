@@ -63,7 +63,33 @@ def _drop_filename(run_id):
     return f"{prefix}{safe_run_id[:max_run_id]}{suffix}"
 
 
-def _write_drop_file(drop_dir, run_id, analysis):
+def _render_trace_import_section(import_summary):
+    """trace 自動取り込み後処理の結果を muse-drop 追記用テキストにする。"""
+    if not isinstance(import_summary, dict):
+        return ""
+    status = import_summary.get("status")
+    if status == "ok":
+        return dataset_export.render_import_traces_summary(import_summary)
+    if status == "skipped":
+        reason = import_summary.get("reason") or "unknown"
+        return (
+            "== trace 自動取り込みサマリ ==\n"
+            f"状態: スキップ (理由: {reason})"
+        )
+    if status == "failed":
+        error = import_summary.get("error") or import_summary.get(
+            "error_type") or "unknown"
+        return (
+            "== trace 自動取り込みサマリ ==\n"
+            f"状態: 失敗 ({error})"
+        )
+    return (
+        "== trace 自動取り込みサマリ ==\n"
+        f"状態: {status or 'unknown'}"
+    )
+
+
+def _write_drop_file(drop_dir, run_id, analysis, import_summary=None):
     drop_path = Path(drop_dir)
     drop_file = drop_path / _drop_filename(run_id)
     if not drop_path.is_dir():
@@ -71,8 +97,13 @@ def _write_drop_file(drop_dir, run_id, analysis):
             f"muse-drop配置先がディレクトリではない: {drop_path}"
             "（prod composeのmountとlabeling-app再作成を確認）",
             drop_file=drop_file)
-    # 手作業の `trace_analyze.py ... > ~/muse-drop/...txt` と同じ内容。
-    content = (trace_analyze.render_text(analysis) + "\n").encode("utf-8")
+    # 手作業の `trace_analyze.py ... > ~/muse-drop/...txt` と同じ内容の末尾へ
+    # trace 自動取り込みサマリを追記する。
+    text = trace_analyze.render_text(analysis)
+    section = _render_trace_import_section(import_summary)
+    if section:
+        text = text.rstrip("\n") + "\n\n" + section
+    content = (text + "\n").encode("utf-8")
     if len(content) > DROP_MAX_BYTES:
         raise DropWriteError(
             f"集計全文がdrop-cat上限を超える: {len(content)} bytes"
@@ -116,7 +147,7 @@ def _resolve_data_dir(data_dir, runs_dir):
 
 def _run_trace_import_postprocess(records, *, runs_dir, data_dir=None,
                                   enabled=None, env=None):
-    """サイト公開・drop配置後の後処理として trace 自動取り込みを実行する。
+    """サイト公開後の後処理として trace 自動取り込みを実行する。
 
     失敗しても例外を外へ出さず、失敗内容を標準エラーと戻り値集計に残す。
     画像ディレクトリが無い環境では静かにスキップする。
@@ -184,24 +215,21 @@ def publish(trace_path, manifest_path, meta, runs_dir, site_dir,
         json.dumps(run_payload, ensure_ascii=False, indent=2),
         encoding="utf-8")
     summaries = nightly_report_site.build_site(runs_path, site_dir)
-    drop_file = None
-    drop_error = None
-    if drop_dir is not None:
-        try:
-            drop_file = _write_drop_file(drop_dir, run_id, analysis)
-        except DropWriteError as e:
-            # サイト公開は済んでいる。失敗を握り潰さず、公開済み
-            # 情報を持たせて呼び出し側へ伝える。ただし後処理の
-            # trace自動取り込みはdrop配置の成否と独立に実行する。
-            e.run_file = run_file
-            e.summaries = summaries
-            drop_error = e
     import_summary = _run_trace_import_postprocess(
         records, runs_dir=runs_dir, data_dir=data_dir,
         enabled=import_traces)
     _record_trace_import_summary(run_file, run_payload, import_summary)
-    if drop_error is not None:
-        raise drop_error
+    drop_file = None
+    if drop_dir is not None:
+        try:
+            drop_file = _write_drop_file(
+                drop_dir, run_id, analysis, import_summary=import_summary)
+        except DropWriteError as e:
+            # サイト公開と trace 自動取り込みは済んでいる。
+            # 失敗を握り潰さず、公開済み情報を持たせて呼び出し側へ伝える。
+            e.run_file = run_file
+            e.summaries = summaries
+            raise
     return run_file, summaries, drop_file
 
 
