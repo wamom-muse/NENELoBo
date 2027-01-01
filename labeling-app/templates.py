@@ -476,6 +476,7 @@ let labelBoxes = [];        // 編集中の矩形（原画像正規化座標）
 let boxBaseVersion = null;
 let boxDraft = null;        // 自動生成の下書き（あれば）
 let boxSavedSource = null;  // 保存済みの source
+let boxSavedDraftOrigin = null; // 保存済みの下書き由来（あれば）
 let selectedBox = -1;
 let drawClass = 'PERFECT';
 function queueUrl() {
@@ -513,9 +514,22 @@ function displayDate(name) {
   const m = String(name).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})/);
   return m ? `${m[1]}/${m[2]}/${m[3]} ${m[4]}:${m[5]}` : name;
 }
+function draftLabel(origin) {
+  if (origin === 'exact') return '下書き（完全一致）';
+  if (origin === 'mismatch') return '下書き（要確認）';
+  return '下書きあり';
+}
+function boxesDraftBreakdown(data) {
+  const by = (data && data.boxes_draft_by_origin) || {};
+  const parts = [];
+  if (by.exact) parts.push(`完全一致 ${by.exact}`);
+  if (by.mismatch) parts.push(`要確認 ${by.mismatch}`);
+  if (by.unknown) parts.push(`その他 ${by.unknown}`);
+  return parts.length ? `［${parts.join('・')}］` : '';
+}
 function badge(i) {
   if (boxMode && Array.isArray(i.reasons)) {
-    const tags = i.reasons.concat(i.has_draft ? ['下書きあり'] : []);
+    const tags = i.reasons.concat(i.has_draft ? [draftLabel(i.draft_origin)] : []);
     return tags.map(t => `<span class="badge pred">${t}</span>`).join(' ');
   }
   if (i.has_boxes) return '<span class="badge conf">座標済</span>';
@@ -668,7 +682,7 @@ async function refresh(opts = {}) {
     queueItems = data.queue || [];
     if (boxMode) {
       setProgress(data.boxes_done || 0, data.total || 0,
-        ` / 座標未入力 ${data.queue_total} 件（下書きあり ${data.boxes_draft || 0} 件）`);
+        ` / 座標未入力 ${data.queue_total} 件（下書きあり ${data.boxes_draft || 0} 件${boxesDraftBreakdown(data)}）`);
     } else {
       setProgress(data.labeled || 0, data.total || 0,
         ` / 未入力 ${data.total_unlabeled} 件`);
@@ -683,7 +697,7 @@ async function refresh(opts = {}) {
   ]);
   if (boxMode) {
     setProgress(queueData.boxes_done || 0, queueData.total || data.total,
-      ` / 座標未入力 ${queueData.queue_total} 件（下書きあり ${queueData.boxes_draft || 0} 件）`);
+      ` / 座標未入力 ${queueData.queue_total} 件（下書きあり ${queueData.boxes_draft || 0} 件${boxesDraftBreakdown(queueData)}）`);
   } else {
     setProgress(data.labeled, data.total);
   }
@@ -781,10 +795,25 @@ function boxStatusText() {
   labelBoxes.forEach(b => { counts[b.class] = (counts[b.class] || 0) + 1; });
   let state = '座標未入力';
   if (boxSavedSource) {
-    state = boxSavedSource === 'auto-confirmed'
-      ? '保存済み（下書き確定）' : '保存済み';
+    if (boxSavedSource === 'auto-confirmed') {
+      if (boxSavedDraftOrigin === 'exact') {
+        state = '保存済み（下書き確定・完全一致）';
+      } else if (boxSavedDraftOrigin === 'mismatch') {
+        state = '保存済み（下書き確定・要確認）';
+      } else {
+        state = '保存済み（下書き確定）';
+      }
+    } else {
+      state = '保存済み';
+    }
   } else if (boxDraft) {
-    state = '自動生成の下書きを表示中（確認して保存）';
+    if (boxDraft.draft_origin === 'exact') {
+      state = '下書き（完全一致）・確認して保存';
+    } else if (boxDraft.draft_origin === 'mismatch') {
+      state = '下書き（要確認）・位置を確認して保存';
+    } else {
+      state = '自動生成の下書きを表示中（確認して保存）';
+    }
   }
   document.getElementById('boxStatus').textContent =
     `${state} / PERFECT ${counts.PERFECT}・MISS ${counts.MISS}`;
@@ -811,6 +840,7 @@ async function loadBoxes(name) {
   boxBaseVersion = null;
   boxDraft = null;
   boxSavedSource = null;
+  boxSavedDraftOrigin = null;
   selectedBox = -1;
   try {
     const data = await (await api('/api/boxes/' + encodeURIComponent(name))).json();
@@ -820,6 +850,7 @@ async function loadBoxes(name) {
     if (data.saved && Array.isArray(data.saved.boxes)) {
       labelBoxes = data.saved.boxes;
       boxSavedSource = data.saved.source || 'manual';
+      boxSavedDraftOrigin = data.saved.draft_origin || null;
     } else if (boxDraft && Array.isArray(boxDraft.boxes)) {
       labelBoxes = boxDraft.boxes.map(b => ({ ...b }));
     }
@@ -947,6 +978,7 @@ async function saveBoxes() {
   }
   boxBaseVersion = j.version ?? boxBaseVersion;
   boxSavedSource = j.saved.source;
+  boxSavedDraftOrigin = j.saved.draft_origin || null;
   document.getElementById('msg').textContent =
     j.saved.source === 'auto-confirmed'
       ? '下書きのまま座標を確定したよ' : '座標を保存したよ';
@@ -1059,7 +1091,8 @@ async function select(name, opts = {}) {
     document.getElementById('song_title').value = res.label.song_title || '';
     document.getElementById('chart_type').value =
       res.label.chart_type || 'unknown';
-    document.getElementById('chartTypeHint').textContent = '';
+    document.getElementById('chartTypeHint').textContent =
+      res.label.chart_type_source === 'auto' ? '自動判定で入力済み' : '';
     (res.label.players || [{}]).forEach(p => addPlayerRow(p));
   } else {
     document.getElementById('song_title').value = '';

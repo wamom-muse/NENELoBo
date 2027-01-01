@@ -259,12 +259,22 @@ def _convert_players(rows, song_title, top_difficulty, total_notes_map, stats):
 
 
 CHART_TYPES = ("official", "custom", "unknown")
+CHART_TYPE_SOURCES = ("auto", "manual")
 
 
 def normalize_chart_type(value):
     if isinstance(value, str) and value.strip().lower() in CHART_TYPES:
         return value.strip().lower()
     return "unknown"
+
+
+def normalize_chart_type_source(value):
+    """譜面種別の由来を auto / manual へ正規化する。該当しなければ None。"""
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in CHART_TYPE_SOURCES:
+            return s
+    return None
 
 
 def normalize_label(label, total_notes_map=None):
@@ -293,6 +303,12 @@ def convert_label(label, total_notes_map=None):
     if "chart_type" in new_label:
         new_label["chart_type"] = normalize_chart_type(
             new_label["chart_type"])
+    if "chart_type_source" in new_label:
+        cts = normalize_chart_type_source(new_label["chart_type_source"])
+        if cts is not None:
+            new_label["chart_type_source"] = cts
+        else:
+            new_label.pop("chart_type_source", None)
     rows = label.get("players")
     if isinstance(rows, list):
         new_label["players"] = _convert_players(
