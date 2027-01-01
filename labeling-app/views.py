@@ -19,10 +19,11 @@ from evaluation import evaluate_pairs, load_pairs, replay_pairs
 import label_format
 from state import (
     AUDIT_LOG_PATH, CLAIM_TTL_SECONDS, DISCARDED_DIR, EVALUATE_CACHE_TTL,
-    IMAGE_EXTS, IMAGES_DIR, JST, MEDIUM_DIR, MUSICS_JSON, RANKING_CACHE_TTL,
+    IMAGE_EXTS, IMAGES_DIR, JST, MEDIUM_DIR, MUSICS_JSON,
     REPLAY_MAX, RESULT_CALC_URL,
     SKIP_TTL_SECONDS, THUMBS_DIR, _boxes_queue_cache, _claims,
-    _evaluate_cache, _image_size_cache, _ranking_cache, _skipped,
+    _evaluate_cache, _image_size_cache, _ranking_cache, _ranking_lock,
+    _skipped,
     _state_lock, _thumb_inflight, _thumb_lock, _thumb_semaphore,
     _tier_cache, _titles_cache,
 )
@@ -440,72 +441,105 @@ def api_not_result_clear(name):
     return jsonify({"ok": True})
 
 
+def _apply_ranking_record(per_user, record):
+    if not isinstance(record, dict):
+        return
+    action = record.get("action")
+    if action not in ("label_save", "boxes_save") or not record.get("user_id"):
+        return
+    uid = str(record["user_id"])
+    entry = per_user.setdefault(uid, {
+        "user_id": uid,
+        "username": record.get("username") or "",
+        "label_saves": 0,
+        "boxes_saves": 0,
+        "label_images": set(),
+        "boxes_images": set(),
+    })
+    if action == "label_save":
+        entry["label_saves"] += 1
+        if record.get("image"):
+            entry["label_images"].add(record["image"])
+    else:
+        # boxes_save は auto-confirmed / manual どちらも確認した貢献として数える
+        entry["boxes_saves"] += 1
+        if record.get("image"):
+            entry["boxes_images"].add(record["image"])
+    if record.get("username"):
+        entry["username"] = record["username"]
+
+
 def api_ranking():
-    """貢献ランキング（監査ログの通常ラベル・座標保存件数から集計）。"""
-    # 監査ログ全読み集計は重く、表示もそんなに見ないので1日1回だけ。
-    # 保存で監査ログが伸びても破棄しない。再起動直後の初回は集計する。
-    now = time.monotonic()
-    if _ranking_cache["result"] is not None and \
-            now - _ranking_cache["checked_at"] < RANKING_CACHE_TTL:
-        return jsonify(_ranking_cache["result"])
-    try:
-        st = AUDIT_LOG_PATH.stat()
-        key = (st.st_mtime, st.st_size)
-    except OSError:
-        key = None
-    per_user = {}
-    try:
-        lines = AUDIT_LOG_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
+    """貢献ランキング（監査ログの通常ラベル・座標保存件数から集計）。
+
+    初回だけ監査ログを全読みし、以降は前回読んだ位置から追記分だけを
+    集計する。保存直後や残量表示の更新に合わせて再取得しても、
+    監査ログ全体を読み直さずに最新順位を返せる。
+    """
+    with _ranking_lock:
         try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        action = record.get("action")
-        if action not in ("label_save", "boxes_save") or not record.get("user_id"):
-            continue
-        uid = str(record["user_id"])
-        entry = per_user.setdefault(uid, {
-            "user_id": uid,
-            "username": record.get("username") or "",
-            "label_saves": 0,
-            "boxes_saves": 0,
-            "label_images": set(),
-            "boxes_images": set(),
-        })
-        if action == "label_save":
-            entry["label_saves"] += 1
-            if record.get("image"):
-                entry["label_images"].add(record["image"])
-        else:
-            # boxes_save は auto-confirmed / manual どちらも確認した貢献として数える
-            entry["boxes_saves"] += 1
-            if record.get("image"):
-                entry["boxes_images"].add(record["image"])
-        if record.get("username"):
-            entry["username"] = record["username"]
-    ranking = []
-    for e in per_user.values():
-        label_images = len(e["label_images"])
-        boxes_images = len(e["boxes_images"])
-        label_saves = e["label_saves"]
-        boxes_saves = e["boxes_saves"]
-        ranking.append({
-            "user_id": e["user_id"],
-            "username": e["username"],
-            "images": label_images + boxes_images,
-            "saves": label_saves + boxes_saves,
-            "label_images": label_images,
-            "boxes_images": boxes_images,
-            "label_saves": label_saves,
-            "boxes_saves": boxes_saves,
-        })
-    ranking.sort(key=lambda e: (-e["images"], -e["saves"], e["username"]))
-    result = {"ranking": ranking}
-    _ranking_cache.update(key=key, result=result, checked_at=now)
-    return jsonify(result)
+            st = AUDIT_LOG_PATH.stat()
+            file_id = (st.st_dev, st.st_ino)
+            size = st.st_size
+        except OSError:
+            file_id = None
+            size = 0
+
+        offset = _ranking_cache.get("offset", 0)
+        per_user = _ranking_cache.get("per_user")
+        if not isinstance(per_user, dict):
+            per_user = {}
+        # ログの差し替え・切り詰め時は、古い集計を持ち越さず最初から読む。
+        if file_id != _ranking_cache.get("file_id") or size < offset:
+            offset = 0
+            per_user = {}
+
+        if file_id is not None and size > offset:
+            try:
+                with open(AUDIT_LOG_PATH, "rb") as f:
+                    f.seek(offset)
+                    chunk = f.read()
+            except OSError:
+                chunk = b""
+            # 追記途中の末尾行は次回に回し、完全な行だけを集計する。
+            complete, sep, _partial = chunk.rpartition(b"\n")
+            if sep:
+                for raw_line in complete.splitlines():
+                    try:
+                        record = json.loads(
+                            raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    _apply_ranking_record(per_user, record)
+                offset += len(complete) + len(sep)
+
+        ranking = []
+        for e in per_user.values():
+            label_images = len(e["label_images"])
+            boxes_images = len(e["boxes_images"])
+            label_saves = e["label_saves"]
+            boxes_saves = e["boxes_saves"]
+            ranking.append({
+                "user_id": e["user_id"],
+                "username": e["username"],
+                "images": label_images + boxes_images,
+                "saves": label_saves + boxes_saves,
+                "label_images": label_images,
+                "boxes_images": boxes_images,
+                "label_saves": label_saves,
+                "boxes_saves": boxes_saves,
+            })
+        ranking.sort(key=lambda e: (-e["images"], -e["saves"], e["username"]))
+        result = {"ranking": ranking}
+        _ranking_cache.update(
+            key=(file_id, offset),
+            result=result,
+            checked_at=time.monotonic(),
+            offset=offset,
+            per_user=per_user,
+            file_id=file_id,
+        )
+        return jsonify(result)
 
 
 def serve_image(name):
