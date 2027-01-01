@@ -426,7 +426,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div id="discarded" style="display:none"></div>
     </div>
     <div id="rankingBox">
-      <h2>貢献ランキング（1日1回更新）</h2>
+      <h2>貢献ランキング（随時更新）</h2>
       <div id="ranking" style="font-size:12px;color:var(--muted);padding:0 4px"></div>
     </div>
   </div>
@@ -799,10 +799,11 @@ function setProgress(labeled, boxesDone, total, boxesTotal, extra = '') {
   }
 }
 async function refresh(opts = {}) {
-  // light: 保存直後の切り替え用。ランキング・申告・対象外・精度評価は
-  // 重いので通常更新（初期表示と30分ごとの自動更新）だけに回す
+  // ランキングは残量・進捗と同じタイミングで更新する。サーバー側は
+  // 監査ログの追記分だけを集計するので、保存直後のlight更新でも軽い。
+  // 申告・対象外・精度評価は重いので通常更新だけに回す。
+  loadRanking();
   if (!opts.light) {
-    loadRanking();
     loadNotResult();
   }
   if (myRole === 'owner') {
@@ -1364,8 +1365,9 @@ async function select(name, opts = {}) {
   // 一覧の再取得はしない（サムネイル再読み込みの原因になる）
 }
 let autoRefreshCount = 0;
-// 自動更新は5分間隔、フル更新（ランキング・申告・精度含む）は
-// 6回に1回（30分ごと）まで落とす。非表示タブでは回さない。
+// 自動更新は5分間隔で残量・進捗・ランキングを更新し、フル更新
+// （申告・精度含む）は6回に1回（30分ごと）まで落とす。
+// 非表示タブでは回さない。
 // 保存直後のrefreshは従来通り即時。
 setInterval(() => {
   if (document.hidden) return;
@@ -1829,11 +1831,10 @@ async function init() {
     document.getElementById('headerRanking').style.display = '';
   }
   const data = await refresh({ light: true });
-  // 曲名候補・ランキング・申告・精度は初回描画の後で読み込む。
-  // 以前はここでフルrefreshしてキュー・一覧を二重取得していた
+  // 曲名候補・申告・精度は初回描画の後で読み込む。ランキングは
+  // refresh側で残量・進捗と一緒に取得済み。
   setTimeout(() => {
     loadTitles();
-    loadRanking();
     if (myRole === 'owner') { loadNotResult(); loadStats(); }
   }, 0);
   if (myRole !== 'owner' && queueItems.length > 0) select(queueItems[0].name);
