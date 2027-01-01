@@ -390,6 +390,8 @@ def _invalidate_list_cache():
     with _state_lock:
         _list_cache.update(at=0.0, items=None, dirty=False, patches={})
     _hash_cache_file.update(key=None, name_hash={})
-    _ranking_cache.update(key=None, result=None, checked_at=0.0)
+    _ranking_cache.update(
+        key=None, result=None, checked_at=0.0,
+        offset=0, per_user={}, file_id=None)
     _titles_cache.update(key=None, result=None)
     _evaluate_cache.update(key=None, result=None, checked_at=0.0)
