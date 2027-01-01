@@ -43,10 +43,22 @@ def index():
     return render_template_string(INDEX_HTML)
 
 
+def _boxes_progress(items):
+    """座標進捗の (完了数, 対象数)。
+
+    座標入力の対象は通常入力（ラベルサイドカー保存）が終わっている
+    画像だけ。通常未入力のまま座標だけ入っている画像は、通常入力が
+    終わるまで進捗の分子・分母どちらにも数えない（データは消さない）。
+    """
+    labeled_items = [i for i in items if i["labeled"]]
+    done = sum(1 for i in labeled_items if i.get("has_boxes"))
+    return done, len(labeled_items)
+
+
 def api_images():
     items = _cached_list_images()
     labeled = sum(1 for i in items if i["labeled"])
-    boxes_done = sum(1 for i in items if i.get("has_boxes"))
+    boxes_done, boxes_total = _boxes_progress(items)
     a = actor()
     uid = str(a.get("id") or "")
     now = time.monotonic()
@@ -71,6 +83,7 @@ def api_images():
         "total": len(items),
         "labeled": labeled,
         "boxes_done": boxes_done,
+        "boxes_total": boxes_total,
         "images": out,
     })
 
@@ -265,7 +278,7 @@ def api_queue():
             labeled_hashes.add(name_hash[item["name"]])
     for item in items_all:
         total_images += 1
-        if item.get("has_boxes"):
+        if item["labeled"] and item.get("has_boxes"):
             total_boxes_done += 1
         if item["labeled"]:
             total_labeled += 1
@@ -321,6 +334,7 @@ def api_queue():
         "total": total_images,
         "labeled": total_labeled,
         "boxes_done": total_boxes_done,
+        "boxes_total": total_labeled,
         "total_unlabeled": total_unlabeled,
         "not_result_count": len(not_result),
         "tier_counts": {str(k): len(v) for k, v in tiers.items()},
@@ -740,8 +754,6 @@ def _boxes_queue_item(item):
         reasons.append("versus")
     if width and height and height > width:
         reasons.append("portrait")
-    if not item["labeled"]:
-        reasons.append("未ラベル")
     result = {
         "name": name,
         "labeled": item["labeled"],
@@ -760,8 +772,10 @@ def _boxes_queue_item(item):
 
 
 def api_boxes_queue():
-    """座標未入力の優先キュー。
+    """座標未入力の優先キュー。対象は通常入力済みの画像だけ。
 
+    通常未入力の画像は下書きがあっても出さない（通常＋座標の両方が
+    終わった画像をデータセットとして先に増やすため）。
     オーナー: 不一致・例外レイアウト（難しいもの）を先に。
     鯖民: 下書き確認だけで済むもの・整合性OK（特定しやすいもの）を先に。
     既存ラベリングキューの役割割り当てと同じ考え方。
@@ -782,10 +796,12 @@ def api_boxes_queue():
     items_all = _cached_list_images()
     total = len(items_all)
     labeled = sum(1 for i in items_all if i["labeled"])
-    done = sum(1 for i in items_all if i.get("has_boxes"))
+    done, boxes_total = _boxes_progress(items_all)
     queue = []
     for item in items_all:
         name = item["name"]
+        if not item["labeled"]:
+            continue
         if item.get("has_boxes") or name in not_result:
             continue
         claim = claims.get(name)
@@ -797,10 +813,8 @@ def api_boxes_queue():
         queue.append(entry)
 
     def hard_rank(e):
-        # 不一致・例外レイアウトが最優先、次に未ラベル
-        if e["mismatch"] or e["exception"]:
-            return 0
-        return 2 if e["labeled"] else 1
+        # 不一致・例外レイアウトが最優先
+        return 0 if (e["mismatch"] or e["exception"]) else 1
 
     def easy_rank(e):
         # 完全一致・旧形式の下書きあり（確認だけ）→ 整合性OK → 不一致・例外
@@ -826,6 +840,7 @@ def api_boxes_queue():
         "total": total,
         "labeled": labeled,
         "boxes_done": done,
+        "boxes_total": boxes_total,
         "boxes_draft": boxes_draft,
         "boxes_draft_by_origin": {
             "exact": boxes_draft_exact,
