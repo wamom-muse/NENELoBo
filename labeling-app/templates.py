@@ -236,11 +236,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .boxClassBtn.active-perfect { background: #b97a00; color: #fff; }
   .boxClassBtn.active-miss { background: #c22e4a; color: #fff; }
   #boxStatus { font-size: 12px; color: var(--muted); }
+  #boxDraftSummary { font-size: 12px; color: var(--muted); }
   .boxShortcuts {
     display: flex; flex-wrap: wrap; gap: 4px 12px;
     font-size: 11px; color: var(--muted); margin-top: 4px;
   }
   #saveBoxes { background: var(--accent); color: #fff; }
+  /* 座標入力中は全幅で通常フォームを畳み、空いた縦スペースを画像表示に回す */
+  body.box-mode #form > .row { display: none; }
+  body.box-mode #form { padding: 8px 12px; flex-shrink: 0; }
+  body.box-mode #boxPanel { margin-top: 0; }
+  body.box-mode #imageWrap { flex: 1 1 auto; min-height: 0; }
   @media (max-width: 760px) {
     .layout { flex-direction: column; padding: 6px; gap: 6px; }
     /* 作業画面を先に出し、キュー・ランキングは下へ回す */
@@ -289,9 +295,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
     #players td input[type=number] { -moz-appearance: textfield; }
     button { padding: 10px 14px; }
-    /* 座標入力中は判定数フォームを畳んで画像を大きくする */
-    body.box-mode #form > .row { display: none; }
-    body.box-mode #imageWrap { min-height: 44dvh; }
+    /* 座標入力中はスマホ幅でも画像と座標パネルを扱いやすくする。
+       ヘッダー＋画像＋パネル＋リストが1画面に収まらないため、
+       座標モードだけ全体スクロールにしてパネルへ届くようにする */
+    body.box-mode { height: auto; min-height: 100dvh; overflow: auto; }
+    body.box-mode .layout { flex: none; }
+    body.box-mode #main { overflow: visible; flex: none; }
+    body.box-mode #editor { flex: none; }
+    body.box-mode #imageWrap { min-height: 44dvh; flex: none; }
+    body.box-mode #form { padding: 6px 8px; }
+    body.box-mode #boxPanel { padding: 6px 8px; }
+    body.box-mode #boxPanel .row { gap: 6px; }
   }
   /* スマホ横画面: 高さが足りず画像が潰れるため、全体をスクロール可能に */
   @media (orientation: landscape) and (max-height: 560px) {
@@ -299,6 +313,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .layout { flex: none; }
     #main { overflow: visible; }
     #imageWrap { min-height: 52dvh; flex: none; }
+    body.box-mode #imageWrap { min-height: 60dvh; flex: none; }
     #list { max-height: 92dvh; }
     header { padding: 4px 10px; }
     #form { padding: 6px 10px 8px; }
@@ -399,6 +414,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <button class="sub" id="boxDelete" type="button">選択を削除</button>
             <button id="saveBoxes" type="button">座標を保存して次へ</button>
             <span id="boxStatus"></span>
+            <span id="boxDraftSummary"></span>
           </div>
           <div style="font-size:12px;color:var(--muted);margin-top:4px">
             画像をドラッグで範囲指定。矩形はドラッグで移動、右下の丸でサイズ変更。
@@ -475,6 +491,7 @@ let boxMode = false;
 let labelBoxes = [];        // 編集中の矩形（原画像正規化座標）
 let boxBaseVersion = null;
 let boxDraft = null;        // 自動生成の下書き（あれば）
+let boxDraftCount = null;   // 座標未入力キュー内の下書きあり件数
 let boxSavedSource = null;  // 保存済みの source
 let selectedBox = -1;
 let drawClass = 'PERFECT';
@@ -667,8 +684,10 @@ async function refresh(opts = {}) {
     const data = await (await api(queueUrl())).json();
     queueItems = data.queue || [];
     if (boxMode) {
+      boxDraftCount = data.boxes_draft || 0;
       setProgress(data.boxes_done || 0, data.total || 0,
-        ` / 座標未入力 ${data.queue_total} 件（下書きあり ${data.boxes_draft || 0} 件）`);
+        ` / 座標未入力 ${data.queue_total} 件（下書きあり ${boxDraftCount} 件）`);
+      boxStatusText();
     } else {
       setProgress(data.labeled || 0, data.total || 0,
         ` / 未入力 ${data.total_unlabeled} 件`);
@@ -682,8 +701,10 @@ async function refresh(opts = {}) {
     (await api(queueUrl())).json(),
   ]);
   if (boxMode) {
+    boxDraftCount = queueData.boxes_draft || 0;
     setProgress(queueData.boxes_done || 0, queueData.total || data.total,
-      ` / 座標未入力 ${queueData.queue_total} 件（下書きあり ${queueData.boxes_draft || 0} 件）`);
+      ` / 座標未入力 ${queueData.queue_total} 件（下書きあり ${boxDraftCount} 件）`);
+    boxStatusText();
   } else {
     setProgress(data.labeled, data.total);
   }
@@ -779,7 +800,7 @@ function syncBoxLayer() {
 function boxStatusText() {
   const counts = { PERFECT: 0, MISS: 0 };
   labelBoxes.forEach(b => { counts[b.class] = (counts[b.class] || 0) + 1; });
-  let state = '座標未入力';
+  let state = '座標未入力・下書きなし（予測が完全一致した画像だけ自動生成されます）';
   if (boxSavedSource) {
     state = boxSavedSource === 'auto-confirmed'
       ? '保存済み（下書き確定）' : '保存済み';
@@ -788,6 +809,11 @@ function boxStatusText() {
   }
   document.getElementById('boxStatus').textContent =
     `${state} / PERFECT ${counts.PERFECT}・MISS ${counts.MISS}`;
+  const draftSummary = document.getElementById('boxDraftSummary');
+  if (draftSummary) {
+    draftSummary.textContent = boxDraftCount === null
+      ? '' : `キュー内: 下書きあり ${boxDraftCount} 件`;
+  }
 }
 function renderBoxes() {
   const layer = document.getElementById('boxLayer');
