@@ -45,7 +45,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
     padding: 8px 14px; background: var(--surface); border-bottom: 1px solid var(--border);
   }
   header h1 { font-size: 16px; margin: 0; white-space: nowrap; }
-  #progress { font-weight: bold; font-size: 13px; white-space: nowrap; }
+  #progress {
+    font-weight: bold; font-size: 13px;
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px;
+  }
+  #progress .progress-sub {
+    font-weight: normal; font-size: 12px; color: var(--muted);
+  }
   #stats {
     display: none; flex-basis: 100%; font-size: 12px; color: var(--muted);
     background: var(--surface-2); border-radius: 6px; padding: 6px 10px;
@@ -645,10 +651,23 @@ document.querySelector('#players tbody').addEventListener('change', updateComboR
 async function loadRanking() {
   try {
     const data = await (await api('/api/ranking')).json();
-    const rows = (data.ranking || []).slice(0, 20).map((r, i) =>
-      `<div>${i + 1}. ${r.username || r.user_id} — ${r.images}件</div>`).join('');
-    document.getElementById('ranking').innerHTML = rows || '（まだなし）';
-    const top = (data.ranking || []).slice(0, 3)
+    const list = data.ranking || [];
+    const el = document.getElementById('ranking');
+    el.textContent = '';
+    if (!list.length) {
+      el.textContent = '（まだなし）';
+    } else {
+      list.slice(0, 20).forEach((r, i) => {
+        const div = document.createElement('div');
+        const name = r.username || r.user_id;
+        const labelCount = r.label_images ?? r.images ?? 0;
+        const boxesCount = r.boxes_images ?? 0;
+        div.textContent =
+          `${i + 1}. ${name} — ${r.images}件（通常${labelCount}・座標${boxesCount}）`;
+        el.appendChild(div);
+      });
+    }
+    const top = list.slice(0, 3)
       .map((r, i) => `${i + 1}. ${r.username || r.user_id} ${r.images}件`)
       .join(' / ');
     document.getElementById('headerRanking').textContent =
@@ -677,11 +696,27 @@ async function loadNotResult() {
     });
   } catch (e) { /* 申告一覧は補助表示 */ }
 }
-function setProgress(labeled, total, extra = '') {
-  const pct = total > 0 ? (labeled / total * 100) : 0;
+function setProgress(labeled, boxesDone, total, extra = '') {
+  const l = Number(labeled) || 0;
+  const b = Number(boxesDone) || 0;
+  const t = Number(total) || 0;
+  const pct = t > 0 ? ((l / t + b / t) / 2 * 100) : 0;
   document.getElementById('progressBar').style.width = pct.toFixed(1) + '%';
-  document.getElementById('progress').textContent =
-    `進捗: ${labeled} / ${total} 件 入力済み（${pct.toFixed(1)}%）${extra}`;
+  const el = document.getElementById('progress');
+  el.textContent = '';
+  const main = document.createElement('span');
+  main.textContent = `総合進捗: ${pct.toFixed(1)}%`;
+  el.appendChild(main);
+  const detail = document.createElement('span');
+  detail.className = 'progress-sub';
+  detail.textContent = `（通常 ${l}/${t}件・座標 ${b}/${t}件）`;
+  el.appendChild(detail);
+  if (extra) {
+    const ex = document.createElement('span');
+    ex.className = 'progress-sub';
+    ex.textContent = extra;
+    el.appendChild(ex);
+  }
 }
 async function refresh(opts = {}) {
   // light: 保存直後の切り替え用。ランキング・申告・対象外・精度評価は
@@ -699,11 +734,11 @@ async function refresh(opts = {}) {
     queueItems = data.queue || [];
     if (boxMode) {
       boxDraftCount = data.boxes_draft || 0;
-      setProgress(data.boxes_done || 0, data.total || 0,
-        ` / 座標未入力 ${data.queue_total} 件（下書きあり ${data.boxes_draft || 0} 件${boxesDraftBreakdown(data)}）`);
+      setProgress(data.labeled || 0, data.boxes_done || 0, data.total || 0,
+        `座標未入力 ${data.queue_total} 件（下書きあり ${data.boxes_draft || 0} 件${boxesDraftBreakdown(data)}）`);
     } else {
-      setProgress(data.labeled || 0, data.total || 0,
-        ` / 未入力 ${data.total_unlabeled} 件`);
+      setProgress(data.labeled || 0, data.boxes_done || 0, data.total || 0,
+        `未入力 ${data.total_unlabeled} 件`);
     }
     // リストは非表示（開いたら先頭画像を即表示）なので描画しない。
     // サムネイル100件分の取得を初回から省ける
@@ -715,10 +750,15 @@ async function refresh(opts = {}) {
   ]);
   if (boxMode) {
     boxDraftCount = queueData.boxes_draft || 0;
-    setProgress(queueData.boxes_done || 0, queueData.total || data.total,
-      ` / 座標未入力 ${queueData.queue_total} 件（下書きあり ${queueData.boxes_draft || 0} 件${boxesDraftBreakdown(queueData)}）`);
+    setProgress(queueData.labeled ?? data.labeled ?? 0,
+      queueData.boxes_done ?? data.boxes_done ?? 0,
+      queueData.total || data.total || 0,
+      `座標未入力 ${queueData.queue_total} 件（下書きあり ${queueData.boxes_draft || 0} 件${boxesDraftBreakdown(queueData)}）`);
   } else {
-    setProgress(data.labeled, data.total);
+    setProgress(data.labeled || 0,
+      data.boxes_done ?? queueData.boxes_done ?? 0,
+      data.total || 0,
+      `未入力 ${queueData.total_unlabeled} 件`);
   }
   queueItems = queueData.queue || [];
   const mk = (items) => items.map(i => `
