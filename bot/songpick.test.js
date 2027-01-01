@@ -10,6 +10,7 @@ import {
   availableCollaborations,
   resolveCollaboration,
   buildSongEmbed,
+  formatLevel,
   encodeRerollId,
   decodeRerollId,
   loadCatalog,
@@ -32,11 +33,12 @@ function music(id, overrides = {}) {
   };
 }
 
-function difficulties(id, levels = { expert: 24, master: 29 }) {
+function difficulties(id, levels = { expert: 24, master: 29 }, plus = []) {
   return Object.entries(levels).map(([musicDifficulty, playLevel]) => ({
     musicId: id,
     musicDifficulty,
     playLevel,
+    isPlus: plus.includes(musicDifficulty),
     totalNoteCount: 1000,
   }));
 }
@@ -58,7 +60,7 @@ function sampleData() {
       ...difficulties(3),
       ...difficulties(4),
       ...difficulties(5),
-      ...difficulties(6, { expert: 26, master: 31, append: 33 }),
+      ...difficulties(6, { expert: 26, master: 31, append: 33 }, ['master']),
       ...difficulties(7),
     ],
     musicTags: [
@@ -88,6 +90,21 @@ test('buildCatalog: 未公開・削除曲・期間外限定曲を除外し、期
   assert.deepEqual(catalog.songs.map(s => s.id), [1, 5, 6]);
   assert.equal(catalog.songs[0].phrase, 'つうじ');
   assert.deepEqual(catalog.songs[2].tags, ['vocaloid', 'street']);
+});
+
+test('formatLevel: isPlus の難易度だけ + 表記になる', () => {
+  const catalog = buildCatalog(sampleData(), NOW);
+  const song = catalog.songs.find(s => s.id === 6);
+  assert.equal(song.difficulties.master.plus, true);
+  assert.equal(song.difficulties.append.plus, false);
+  assert.equal(formatLevel(song.difficulties.master), '31+');
+  assert.equal(formatLevel(song.difficulties.append), '33');
+  assert.equal(formatLevel(null), '');
+  // レベル範囲フィルタは数値のまま（31+ は Lv.31 として扱う）
+  assert.deepEqual(
+    filterSongs(catalog, { difficulty: 'master', levelMax: 31 })
+      .map(s => s.id),
+    [1, 5, 6]);
 });
 
 test('availableCollaborations: 今選べる曲があるコラボだけ返す', () => {
@@ -133,7 +150,7 @@ test('buildSongEmbed: レベル一覧・ノーツ・長さ・ジャケット参�
   assert.equal(embed.title, '🎵 コラボ曲');
   assert.match(embed.description, /東方Projectコラボ/);
   const byName = Object.fromEntries(embed.fields.map(f => [f.name, f.value]));
-  assert.match(byName['レベル'], /\*\*MASTER 31\*\*/);
+  assert.match(byName['レベル'], /\*\*MASTER 31\+\*\*/);
   assert.match(byName['レベル'], /APPEND 33/);
   assert.equal(byName['MASTER ノーツ'], '1,000');
   assert.equal(byName['長さ'], '約2:05');
