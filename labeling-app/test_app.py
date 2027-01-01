@@ -409,6 +409,30 @@ class LabelingAppTest(unittest.TestCase):
         self.assertIn("下書き（要確認）", html)
         self.assertIn("boxes_draft_by_origin", html)
 
+    def test_index_box_mode_layout_and_draft_panel(self):
+        html = self.client.get("/").get_data(as_text=True)
+        style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+        base_css, mobile_css = style.split("@media (max-width: 760px)", 1)
+        # 座標モードで通常フォーム行を隠すCSSがメディアクエリ外（全幅有効）にある
+        self.assertIn("body.box-mode #form > .row { display: none; }", base_css)
+        self.assertIn("body.box-mode #imageWrap", base_css)
+        self.assertIn(
+            "body.box-mode #imageWrap { min-height: 44dvh; flex: none; }",
+            mobile_css)
+        # スマホ座標モードは全体スクロールでパネルへ届く
+        self.assertIn("body.box-mode { height: auto;", mobile_css)
+        # 下書きなし時の理由文言（断定しない表現）と既存の矩形数表示
+        self.assertIn(
+            "座標未入力・下書きなし（予測が完全一致した画像だけ自動生成されます）",
+            html)
+        self.assertIn("PERFECT ${counts.PERFECT}・MISS ${counts.MISS}", html)
+        # 座標パネル側でもキュー内の下書き件数を表示する
+        box_panel = html.split('<div id="boxPanel">', 1)[1].split("</div>\n      </div>", 1)[0]
+        self.assertIn('id="boxDraftSummary"', box_panel)
+        self.assertIn("boxDraftCount = data.boxes_draft || 0", html)
+        self.assertIn("boxDraftCount = queueData.boxes_draft || 0", html)
+        self.assertIn("キュー内: 下書きあり ${boxDraftCount} 件", html)
+
     def test_evaluate_endpoint_coverage(self):
         self.write_image(
             "calc.png",
