@@ -236,6 +236,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .boxClassBtn.active-perfect { background: #b97a00; color: #fff; }
   .boxClassBtn.active-miss { background: #c22e4a; color: #fff; }
   #boxStatus { font-size: 12px; color: var(--muted); }
+  .boxShortcuts {
+    display: flex; flex-wrap: wrap; gap: 4px 12px;
+    font-size: 11px; color: var(--muted); margin-top: 4px;
+  }
   #saveBoxes { background: var(--accent); color: #fff; }
   @media (max-width: 760px) {
     .layout { flex-direction: column; padding: 6px; gap: 6px; }
@@ -398,6 +402,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div style="font-size:12px;color:var(--muted);margin-top:4px">
             画像をドラッグで範囲指定。矩形はドラッグで移動、右下の丸でサイズ変更。
+          </div>
+          <div class="boxShortcuts">
+            <span>Tab/P/M: クラス切替</span>
+            <span>Enter: 保存して次へ</span>
+            <span>N: スキップ</span>
+            <span>Del: 削除</span>
           </div>
         </div>
       </div>
@@ -658,7 +668,7 @@ async function refresh(opts = {}) {
     queueItems = data.queue || [];
     if (boxMode) {
       setProgress(data.boxes_done || 0, data.total || 0,
-        ` / 座標未入力 ${data.queue_total} 件`);
+        ` / 座標未入力 ${data.queue_total} 件（下書きあり ${data.boxes_draft || 0} 件）`);
     } else {
       setProgress(data.labeled || 0, data.total || 0,
         ` / 未入力 ${data.total_unlabeled} 件`);
@@ -673,7 +683,7 @@ async function refresh(opts = {}) {
   ]);
   if (boxMode) {
     setProgress(queueData.boxes_done || 0, queueData.total || data.total,
-      ` / 座標未入力 ${queueData.queue_total} 件`);
+      ` / 座標未入力 ${queueData.queue_total} 件（下書きあり ${queueData.boxes_draft || 0} 件）`);
   } else {
     setProgress(data.labeled, data.total);
   }
@@ -881,13 +891,20 @@ function setupBoxLayer() {
     }
     renderBoxes();
   });
-  const finish = () => {
+  const finish = (ev) => {
     if (!boxDrag) return;
+    const dragMode = boxDrag.mode;
     const b = labelBoxes[boxDrag.index];
+    let discarded = false;
     // クリックだけの極小矩形は捨てる
     if (b && (b.x1 - b.x0 < 0.004 || b.y1 - b.y0 < 0.004)) {
       labelBoxes.splice(boxDrag.index, 1);
       selectedBox = -1;
+      discarded = true;
+    }
+    // 新規描画が有効な矩形として確定したら、次に描くクラスを自動で交互切替する
+    if (ev && ev.type === 'pointerup' && dragMode === 'draw' && b && !discarded) {
+      drawClass = drawClass === 'PERFECT' ? 'MISS' : 'PERFECT';
     }
     boxDrag = null;
     renderBoxes();
@@ -899,6 +916,10 @@ function setupBoxLayer() {
     applyRotation();
   });
   window.addEventListener('resize', syncBoxLayer);
+}
+function setNextDrawClass(cls) {
+  drawClass = cls;
+  renderBoxes();
 }
 function setDrawClass(cls) {
   drawClass = cls;
@@ -943,12 +964,47 @@ document.getElementById('boxDelete').onclick = () => {
 };
 document.getElementById('saveBoxes').onclick = () => withBusy(saveBoxes);
 document.addEventListener('keydown', (ev) => {
-  if (!boxMode || (ev.key !== 'Delete' && ev.key !== 'Backspace')) return;
-  if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
-  if (selectedBox >= 0) {
-    labelBoxes.splice(selectedBox, 1);
-    selectedBox = -1;
-    renderBoxes();
+  if (!boxMode) return;
+  if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const active = document.activeElement;
+  const tag = active ? active.tagName : '';
+  if (/INPUT|SELECT|TEXTAREA/.test(tag) || (active && active.isContentEditable)) return;
+  if (document.getElementById('bulkPanel').classList.contains('open')) return;
+  if (ev.key === 'Tab') {
+    ev.preventDefault();
+    setNextDrawClass(drawClass === 'PERFECT' ? 'MISS' : 'PERFECT');
+    return;
+  }
+  const lower = ev.key.length === 1 ? ev.key.toLowerCase() : '';
+  if (lower === 'p') {
+    ev.preventDefault();
+    setNextDrawClass('PERFECT');
+    return;
+  }
+  if (lower === 'm') {
+    ev.preventDefault();
+    setNextDrawClass('MISS');
+    return;
+  }
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    if (ev.repeat || busyDepth > 0 || !current) return;
+    withBusy(saveBoxes);
+    return;
+  }
+  if (lower === 'n') {
+    ev.preventDefault();
+    if (ev.repeat || busyDepth > 0 || !current) return;
+    withBusy(skipCurrent);
+    return;
+  }
+  if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    if (selectedBox >= 0) {
+      ev.preventDefault();
+      labelBoxes.splice(selectedBox, 1);
+      selectedBox = -1;
+      renderBoxes();
+    }
   }
 });
 document.getElementById('boxModeBtn').onclick = () => withBusy(async () => {
@@ -1221,14 +1277,16 @@ document.getElementById('bulkSubmit').onclick = () => withBusy(async () => {
   document.getElementById('bulkPanel').classList.remove('open');
   await refresh();
 });
+async function skipCurrent() {
+  if (!current) return;
+  await api('/api/queue/skip', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ name: current }) });
+  await goNext();
+}
 document.getElementById('skip').onclick = () => {
   if (!current) return;
-  withBusy(async () => {
-    await api('/api/queue/skip', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ name: current }) });
-    await goNext();
-  });
+  withBusy(skipCurrent);
 };
 document.getElementById('notResultBtn').onclick = () => {
   if (!current) return;
