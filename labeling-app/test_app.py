@@ -433,6 +433,51 @@ class LabelingAppTest(unittest.TestCase):
         self.assertIn("boxDraftCount = queueData.boxes_draft || 0", html)
         self.assertIn("キュー内: 下書きあり ${boxDraftCount} 件", html)
 
+    def test_index_box_layer_sync_and_pointerup_regression(self):
+        html = self.client.get("/").get_data(as_text=True)
+        # 1. pointerToNormalized は計測前に必ず syncBoxLayer() で同期する
+        p2n = html.split("function pointerToNormalized(ev)", 1)[1].split(
+            "\nlet boxDrag", 1)[0]
+        self.assertIn("syncBoxLayer();", p2n)
+        self.assertIn("getBoundingClientRect()", p2n)
+        self.assertLess(
+            p2n.index("syncBoxLayer();"),
+            p2n.index("getBoundingClientRect()"))
+        self.assertIn("boxScale", p2n)
+        self.assertIn("-rotation * Math.PI / 180", p2n)
+        # 2. renderBoxes() は DOM 更新完了後に syncBoxLayer() を呼ぶ
+        rb = html.split("function renderBoxes()", 1)[1].split(
+            "\nasync function loadBoxes", 1)[0]
+        self.assertIn("boxStatusText();", rb)
+        self.assertIn("boxClassMiss", rb)
+        self.assertIn("syncBoxLayer();", rb)
+        self.assertGreater(
+            rb.index("syncBoxLayer();"),
+            rb.index("boxStatusText();"))
+        self.assertGreater(
+            rb.index("syncBoxLayer();"),
+            rb.index("boxClassMiss"))
+        # 3. ResizeObserver で #view と #imageWrap を監視しつつ window resize も残す
+        setup = html.split("function setupBoxLayer()", 1)[1].split(
+            "\nfunction setNextDrawClass", 1)[0]
+        self.assertIn("typeof ResizeObserver === 'function'", setup)
+        self.assertIn("new ResizeObserver(() => syncBoxLayer())", setup)
+        self.assertIn("ro.observe(view)", setup)
+        self.assertIn("ro.observe(imageWrap)", setup)
+        self.assertIn("window.addEventListener('resize', syncBoxLayer)", setup)
+        # 4. pointerup 時は極小判定・クラス切替の前に最終位置を反映し、pointercancel では反映しない
+        finish = setup.split("const finish = (ev) =>", 1)[1].split(
+            "layer.addEventListener('pointerup', finish);", 1)[0]
+        self.assertIn("ev.type === 'pointerup'", finish)
+        self.assertIn("applyBoxDrag(ev);", finish)
+        self.assertLess(
+            finish.index("applyBoxDrag(ev);"),
+            finish.index("b.x1 - b.x0 < 0.004"))
+        self.assertLess(
+            finish.index("b.x1 - b.x0 < 0.004"),
+            finish.index("ev.type === 'pointerup' && dragMode === 'draw'"))
+        self.assertIn("layer.addEventListener('pointercancel', finish);", setup)
+
     def test_evaluate_endpoint_coverage(self):
         self.write_image(
             "calc.png",
