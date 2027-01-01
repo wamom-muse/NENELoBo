@@ -282,6 +282,7 @@ class LabelingAppTest(unittest.TestCase):
         labeling_app._invalidate_list_cache()
         data = self.client.get("/api/boxes-queue").get_json()
         self.assertEqual(data["boxes_done"], 1)
+        self.assertEqual(data["boxes_draft"], 0)
         names = [q["name"] for q in data["queue"]]
         self.assertEqual(names, ["ng.png", "ok.png"])
         self.assertIn("不一致", data["queue"][0]["reasons"])
@@ -289,6 +290,62 @@ class LabelingAppTest(unittest.TestCase):
         self.assertIn('id="boxLayer"', html)
         self.assertIn('id="boxModeBtn"', html)
         self.assertIn("pointerToNormalized", html)
+
+    def test_boxes_queue_counts_drafts_before_limit(self):
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        label = {"song_title": "Calc.",
+                 "players": [dict(COUNTS, difficulty="MASTER")],
+                 "source": "manual"}
+        match_pred = {"results": [dict(
+            COUNTS, song_title="Calc.", song_difficulty="MASTER")]}
+        mismatch_pred = {"results": [dict(
+            COUNTS, perfect=1, song_title="Calc.",
+            song_difficulty="MASTER")]}
+        # 不一致・下書きなし（オーナー先頭）
+        self.write_image("a_ng.png", label=label, prediction=mismatch_pred)
+        # 下書きファイルあり（未入力）
+        self.write_image("b_draft.png", label=label, prediction=match_pred)
+        (_IMAGES / "b_draft.png.boxes-draft.json").write_text(
+            json.dumps({"boxes": [box]}), encoding="utf-8")
+        # 予測に下書き矩形あり（未入力）
+        self.write_image("c_pred_draft.png", label=label, prediction={
+            **match_pred, "label_boxes": [box]})
+        # 座標入力済みは下書きがあっても boxes_draft に含めない
+        self.write_image("d_done.png", label=label, prediction=match_pred)
+        (_IMAGES / "d_done.png.boxes-draft.json").write_text(
+            json.dumps({"boxes": [box]}), encoding="utf-8")
+        (_IMAGES / "d_done.png.boxes.json").write_text(
+            json.dumps({"boxes": [box]}), encoding="utf-8")
+        labeling_app._invalidate_list_cache()
+        data = self.client.get("/api/boxes-queue?limit=1").get_json()
+        self.assertEqual(len(data["queue"]), 1)
+        self.assertEqual(data["queue_total"], 3)
+        self.assertEqual(data["boxes_done"], 1)
+        self.assertEqual(data["boxes_draft"], 2)
+
+    def test_index_box_mode_auto_switch_shortcuts_and_draft_progress(self):
+        html = self.client.get("/").get_data(as_text=True)
+        # 描画確定（pointerup + mode='draw'）でのクラス自動切替
+        self.assertIn("ev.type === 'pointerup' && dragMode === 'draw'", html)
+        self.assertIn("drawClass = drawClass === 'PERFECT' ? 'MISS' : 'PERFECT'", html)
+        # ショートカットとガード（Tab/P/M/Enter/N + IME/修飾キー）
+        self.assertIn("function setNextDrawClass(", html)
+        self.assertIn("ev.key === 'Tab'", html)
+        self.assertIn("lower === 'p'", html)
+        self.assertIn("lower === 'm'", html)
+        self.assertIn("ev.key === 'Enter'", html)
+        self.assertIn("lower === 'n'", html)
+        self.assertIn("async function skipCurrent()", html)
+        self.assertIn("ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey", html)
+        # キー表示
+        self.assertIn("boxShortcuts", html)
+        self.assertIn("Tab/P/M: クラス切替", html)
+        self.assertIn("Enter: 保存して次へ", html)
+        self.assertIn("N: スキップ", html)
+        # 進捗表示（オーナー・メンバー両経路で下書き件数を出す）
+        self.assertGreaterEqual(html.count("下書きあり ${"), 2)
+        self.assertGreaterEqual(html.count("boxes_draft"), 2)
 
     def test_evaluate_endpoint_coverage(self):
         self.write_image(

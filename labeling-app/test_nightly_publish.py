@@ -75,9 +75,12 @@ class NightlyPublishTest(unittest.TestCase):
         self.assertEqual(len(summaries), 1)
         self.assertEqual(
             drop_file, drop_dir / "nightly-20261229-nightly-analyze.txt")
-        # 手作業リダイレクト（print(render_text(...))）と同じ末尾改行。
+        # 集計全文の末尾へ trace 自動取り込みサマリ（ここではスキップ理由）が付く。
         self.assertEqual(
-            drop_file.read_text(encoding="utf-8"), "集計全文\n2行目\n")
+            drop_file.read_text(encoding="utf-8"),
+            "集計全文\n2行目\n\n"
+            "== trace 自動取り込みサマリ ==\n"
+            "状態: スキップ (理由: images_dir_missing)\n")
         self.assertEqual(
             [p.name for p in drop_dir.iterdir()], [drop_file.name])
         payload = json.loads(run_file.read_text(encoding="utf-8"))
@@ -114,6 +117,11 @@ class NightlyPublishTest(unittest.TestCase):
         self.assertIn("mount", str(ctx.exception))
         self.assertTrue(ctx.exception.run_file.exists())
         self.assertFalse((root / "no-such-drop").exists())
+        payload = json.loads(
+            ctx.exception.run_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            payload["trace_import"],
+            {"status": "skipped", "reason": "images_dir_missing"})
 
     def test_drop_filename_is_drop_cat_safe(self):
         name = nightly_publish._drop_filename("2026/12:29 nightly")
@@ -138,7 +146,7 @@ class NightlyPublishTest(unittest.TestCase):
             payload["trace_import"],
             {"status": "skipped", "reason": "images_dir_missing"})
 
-    def test_publish_runs_trace_import_after_site_and_drop(self):
+    def test_publish_runs_trace_import_before_drop_and_appends_summary(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -235,9 +243,16 @@ class NightlyPublishTest(unittest.TestCase):
                 drop_dir=drop_dir)
 
         self.assertEqual(
-            call_order, ["build_site", "write_drop", "import_traces"])
+            call_order, ["build_site", "import_traces", "write_drop"])
         self.assertEqual(len(summaries), 1)
         self.assertTrue(drop_file.is_file())
+        drop_text = drop_file.read_text(encoding="utf-8")
+        self.assertIn("集計全文", drop_text)
+        self.assertIn("== trace 自動取り込みサマリ ==", drop_text)
+        self.assertIn("座標下書き: 生成=1", drop_text)
+        self.assertIn("創作譜面フラグ: custom自動入力=1", drop_text)
+        self.assertNotIn(test_dataset_export.SECRET_SONG, drop_text)
+        self.assertNotIn("01.png", drop_text)
         self.assertTrue((images / "01.png.boxes-draft.json").is_file())
         label_after = json.loads(
             (images / "01.png.json").read_text(encoding="utf-8"))
@@ -262,6 +277,9 @@ class NightlyPublishTest(unittest.TestCase):
                 side_effect=AssertionError("should be disabled")):
             run_file, _summaries, drop_file = self._publish(root, drop_dir)
         self.assertTrue(drop_file.is_file())
+        drop_text = drop_file.read_text(encoding="utf-8")
+        self.assertIn("== trace 自動取り込みサマリ ==", drop_text)
+        self.assertIn("状態: スキップ (理由: disabled)", drop_text)
         payload = json.loads(run_file.read_text(encoding="utf-8"))
         self.assertEqual(
             payload["trace_import"],
@@ -312,8 +330,12 @@ class NightlyPublishTest(unittest.TestCase):
         self.assertIn("disk boom", err_buf.getvalue())
         self.assertTrue(
             (root / "nightly-site" / "index.html").is_file())
-        self.assertTrue(
-            (drop_dir / "nightly-20261231-nightly-analyze.txt").is_file())
+        drop_file = drop_dir / "nightly-20261231-nightly-analyze.txt"
+        self.assertTrue(drop_file.is_file())
+        drop_text = drop_file.read_text(encoding="utf-8")
+        self.assertIn("集計全文", drop_text)
+        self.assertIn("== trace 自動取り込みサマリ ==", drop_text)
+        self.assertIn("状態: 失敗 (RuntimeError: disk boom)", drop_text)
         run_file = root / "nightly-runs" / "20261231-nightly.json"
         payload = json.loads(run_file.read_text(encoding="utf-8"))
         self.assertEqual(payload["trace_import"]["status"], "failed")
