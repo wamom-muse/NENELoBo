@@ -622,6 +622,88 @@ class LabelingAppTest(unittest.TestCase):
         self.assertIn("div.textContent =", ranking_fn)
         self.assertNotIn("innerHTML", ranking_fn)
 
+    def test_api_labeled_date_range_limit_and_validation(self):
+        import store
+        label_a = {"song_title": "Calc.", "source": "manual",
+                   "players": [dict(COUNTS, difficulty="MASTER")]}
+        label_b = {"song_title": "Tell Your World", "source": "ocr-confirmed",
+                   "players": [dict(COUNTS, difficulty="EXPERT")]}
+        # 範囲外（11/21, 11/27）
+        self.write_image("2026-11-21T23-59-59-000Z-old.png", label=label_a)
+        self.write_image("2026-11-27T00-00-00-000Z-new.png", label=label_a)
+        # 範囲内（11/22, 11/24, 11/26）
+        self.write_image("2026-11-22T10-00-00-000Z-1.png", label=label_a)
+        self.write_image("2026-11-24T12-30-00-000Z-2.png", label=label_b)
+        (_IMAGES / "2026-11-24T12-30-00-000Z-2.png.boxes.json").write_text(
+            json.dumps({"boxes": []}), encoding="utf-8")
+        (_IMAGES / "2026-11-24T12-30-00-000Z-2.png.boxes-draft.json").write_text(
+            json.dumps({"boxes": []}), encoding="utf-8")
+        self.write_image("2026-11-26T08-00-00-000Z-3.png", label=label_a)
+        # 未入力・日付パース不能は除外
+        self.write_image("2026-11-24T15-00-00-000Z-unlabeled.png")
+        self.write_image("no-date-image.png", label=label_a)
+        labeling_app._invalidate_list_cache()
+
+        # キャッシュを温めた後、list_images を塞いでも _cached_list_images 再利用で動く
+        store._cached_list_images()
+        with mock.patch.object(store, "list_images",
+                               side_effect=AssertionError("should not rescan")):
+            resp = self.client.get("/api/labeled?date=2026-11-24&days=2")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["date"], "2026-11-24")
+        self.assertEqual(data["days"], 2)
+        self.assertEqual(data["from"], "2026-11-22")
+        self.assertEqual(data["to"], "2026-11-26")
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(
+            [i["name"] for i in data["images"]],
+            [
+                "2026-11-22T10-00-00-000Z-1.png",
+                "2026-11-24T12-30-00-000Z-2.png",
+                "2026-11-26T08-00-00-000Z-3.png",
+            ])
+        mid = data["images"][1]
+        self.assertTrue(mid["labeled"])
+        self.assertTrue(mid["has_boxes"])
+        self.assertTrue(mid["has_draft"])
+        self.assertEqual(mid["source"], "ocr-confirmed")
+        self.assertEqual(mid["song_title"], "Tell Your World")
+
+        # days 上限（7日）と limit 上限・total の確認
+        resp_cap = self.client.get("/api/labeled?date=2026-11-24&days=99&limit=2")
+        self.assertEqual(resp_cap.status_code, 200)
+        cap = resp_cap.get_json()
+        self.assertEqual(cap["days"], 7)
+        self.assertEqual(cap["limit"], 2)
+        self.assertEqual(cap["total"], 5)
+        self.assertEqual(len(cap["images"]), 2)
+
+        # 不正日付は 400
+        for bad in ("2026-13-99", "2026/11/24", "invalid"):
+            r = self.client.get(f"/api/labeled?date={bad}")
+            self.assertEqual(r.status_code, 400, bad)
+
+    def test_index_search_panel_and_box_order_confirm_ui(self):
+        html = self.client.get("/").get_data(as_text=True)
+        # 入力済み検索・履歴 UI
+        for token in (
+            'id="searchToggle"', 'id="searchPanel"', 'id="searchDate"',
+            'id="searchPrevDay"', 'id="searchNextDay"', 'id="searchRun"',
+            'id="searchResults"', 'id="historyList"',
+            "/api/labeled?date=", "/api/history?limit=50",
+        ):
+            self.assertIn(token, html)
+        # PERFECT/MISS 入れ替え確認 UI
+        for token in (
+            'id="boxOrderDialog"',
+            "PERFECTがMISSより下にあります。入れ替わっていませんか？",
+            "入れ替えて保存", "このまま保存", "戻って直す",
+            "function findInvertedPerfectMissPairs(",
+            "boxOrderWarnIgnoredFor",
+        ):
+            self.assertIn(token, html)
+
 
 class CommunityLabelingTest(unittest.TestCase):
     """コミュニティ公開（署名・権限・キュー・申告・ランキング）のテスト。"""
@@ -695,9 +777,10 @@ class CommunityLabelingTest(unittest.TestCase):
 
     def test_member_permission_matrix(self):
         self.write_image("a.png", prediction=self.prediction())
-        # 許可: キュー・画像・予測・ラベル表示・ランキング・申告一覧
+        # 許可: キュー・画像・予測・ラベル表示・ランキング・申告一覧・入力済み検索・履歴
         for path in ("/api/queue", "/images/a.png", "/api/predictions/a.png",
                      "/api/labels/a.png", "/api/ranking", "/api/not-result",
+                     "/api/labeled?date=2026-11-24", "/api/history",
                      "/api/titles", "/api/me"):
             self.assertEqual(self.get(path).status_code, 200, path)
         # 禁止: オーナー専用
@@ -954,6 +1037,69 @@ class CommunityLabelingTest(unittest.TestCase):
             "label_saves": 0,
             "boxes_saves": 2,
         })
+
+    def test_api_history_owner_member_and_chunk_read(self):
+        import store
+        self.write_image("2026-11-24T10-00-00-000Z-a.png",
+                         prediction=self.prediction())
+        self.write_image("2026-11-24T11-00-00-000Z-b.png",
+                         prediction=self.prediction())
+        label_body = {
+            "song_title": "日本語曲名テスト",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+            "source": "manual",
+        }
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        u1 = dict(user_id="111", username="member1", role="member")
+        u2 = dict(user_id="222", username="member2", role="member")
+        owner = dict(user_id="999", username="owner", role="owner")
+
+        self.assertEqual(
+            self.post("/api/labels/2026-11-24T10-00-00-000Z-a.png",
+                      label_body, **u1).status_code, 200)
+        self.assertEqual(
+            self.post("/api/not-result/2026-11-24T11-00-00-000Z-b.png",
+                      **u1).status_code, 200)
+        self.assertEqual(
+            self.post("/api/boxes/2026-11-24T10-00-00-000Z-a.png",
+                      {"boxes": [box]}, **u2).status_code, 200)
+        self.assertEqual(
+            self.post("/api/boxes/2026-11-24T11-00-00-000Z-b.png",
+                      {"boxes": [box]}, **u1).status_code, 200)
+
+        # owner: 全員の保存履歴（新しい順、not_result_report は除外）
+        owner_hist = self.get("/api/history?limit=10", **owner).get_json()["items"]
+        self.assertEqual(
+            [(h["image"], h["action"], h["kind"], h["username"])
+             for h in owner_hist],
+            [
+                ("2026-11-24T11-00-00-000Z-b.png", "boxes_save", "座標", "member1"),
+                ("2026-11-24T10-00-00-000Z-a.png", "boxes_save", "座標", "member2"),
+                ("2026-11-24T10-00-00-000Z-a.png", "label_save", "通常", "member1"),
+            ])
+
+        # member1: 自分の分だけ
+        m1_hist = self.get("/api/history?limit=10", **u1).get_json()["items"]
+        self.assertEqual(
+            [(h["image"], h["action"], h["kind"]) for h in m1_hist],
+            [
+                ("2026-11-24T11-00-00-000Z-b.png", "boxes_save", "座標"),
+                ("2026-11-24T10-00-00-000Z-a.png", "label_save", "通常"),
+            ])
+
+        # 小さいチャンクサイズでもマルチバイト文字を壊さず末尾から件数上限で取得できる
+        chunked = store.read_recent_audit_history(limit=2, chunk_size=64)
+        self.assertEqual(len(chunked), 2)
+        self.assertEqual(
+            [h["username"] for h in chunked], ["member1", "member2"])
+
+        # internal は 403
+        internal = dict(user_id="111", username="member1", role="internal")
+        self.assertEqual(self.get("/api/history", **internal).status_code, 403)
+        self.assertEqual(
+            self.get("/api/labeled?date=2026-11-24", **internal).status_code,
+            403)
 
     def test_sync_message_without_discord_info_never_posts(self):
         # discord 情報が無い予測では、Discord API を一切叩かず skipped

@@ -112,7 +112,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .field { display: flex; flex-direction: column; gap: 3px; }
   .field.grow { flex: 2; min-width: 180px; }
   .field label { font-size: 12px; font-weight: bold; color: var(--muted); }
-  input[type=text], select {
+  input[type=text], input[type=date], select {
     padding: 7px 8px; font-size: 15px; border: 1px solid var(--border); border-radius: 5px;
     background: var(--surface); color: var(--text);
   }
@@ -205,6 +205,48 @@ INDEX_HTML = r"""<!DOCTYPE html>
     width: 22px; height: 22px; text-align: center; line-height: 22px;
     font-weight: bold;
   }
+  /* 入力済み検索・最近の編集パネル */
+  #searchPanel {
+    display: none; flex-direction: column; gap: 6px;
+    min-height: 0; overflow: hidden;
+  }
+  #list.search-open #searchPanel { display: flex; flex: 1 1 auto; }
+  #list.search-open #listScroll, #list.search-open #rankingBox { display: none; }
+  #searchHead {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  #searchHead h2 { margin: 2px 4px; }
+  #searchControls {
+    display: flex; flex-direction: column; gap: 6px; padding: 0 2px 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  #searchControls input[type=date] { width: 100%; font-size: 13px; padding: 5px 6px; }
+  #searchBtns { display: flex; gap: 4px; flex-wrap: wrap; }
+  #searchBtns button { flex: 1 1 auto; padding: 6px 8px; font-size: 12px; }
+  #searchRun { background: var(--accent); color: #fff; }
+  #searchBody { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .search-sub {
+    font-size: 11px; color: var(--muted); padding: 2px 4px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  /* PERFECT/MISS 入れ替え確認ダイアログ */
+  #boxOrderDialog {
+    position: fixed; inset: 0; background: rgba(10,10,16,.55); z-index: 70;
+    display: none; align-items: center; justify-content: center; padding: 14px;
+  }
+  #boxOrderDialog.open { display: flex; }
+  #boxOrderCard {
+    background: var(--surface); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px 18px; max-width: 360px; width: 100%;
+    box-shadow: 0 10px 30px rgba(0,0,0,.35);
+  }
+  #boxOrderMsg { font-size: 14px; font-weight: bold; line-height: 1.5; }
+  #boxOrderActions {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px;
+  }
+  #boxOrderActions button { flex: 1 1 auto; font-size: 13px; padding: 8px 12px; }
+  #boxOrderSwap { background: var(--accent); color: #fff; }
   #overlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
   /* 座標入力: 画像の表示矩形に重ねるレイヤー。矩形は%配置なので
      表示サイズが変わっても正規化座標のままズレない */
@@ -258,6 +300,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     /* 作業画面を先に出し、キュー・ランキングは下へ回す */
     #main { order: -1; }
     #list { width: auto; flex-shrink: 0; }
+    #list.search-open { order: -2; max-height: 62dvh; }
     #listScroll { max-height: 176px; }
     #rankingBox { max-height: 168px; min-height: 0; }
     #pending { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
@@ -336,6 +379,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <button class="sub" id="themeToggle" type="button">テーマ</button>
   <button class="sub" id="bulkReportBtn" type="button">一括申告</button>
   <button class="sub" id="boxModeBtn" type="button">座標入力</button>
+  <button class="sub" id="searchToggle" type="button">入力済み検索</button>
   <button class="sub" id="orderToggle" type="button">新しい順で進める</button>
   <button class="sub" id="statsToggle" type="button">精度</button>
   <button class="sub" id="statsCopy" type="button">精度をコピー</button>
@@ -351,6 +395,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </header>
 <div class="layout">
   <div id="list">
+    <div id="searchPanel">
+      <div id="searchHead">
+        <h2>入力済み検索</h2>
+        <button class="sub" id="searchClose" type="button">閉じる</button>
+      </div>
+      <div id="searchControls">
+        <input type="date" id="searchDate">
+        <div id="searchBtns">
+          <button class="sub" id="searchPrevDay" type="button">前日</button>
+          <button class="sub" id="searchNextDay" type="button">翌日</button>
+          <button id="searchRun" type="button">検索</button>
+        </div>
+      </div>
+      <div id="searchBody">
+        <div id="searchSummary" class="search-sub"></div>
+        <div id="searchResults"></div>
+        <h2>最近の編集</h2>
+        <div id="historyList"></div>
+      </div>
+    </div>
     <div id="listScroll">
       <h2 id="pendingTitle">未入力</h2>
       <div id="pending"></div>
@@ -447,6 +511,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
   <div id="bulkGrid"></div>
 </div>
+<div id="boxOrderDialog" role="dialog" aria-modal="true" aria-labelledby="boxOrderMsg">
+  <div id="boxOrderCard">
+    <div id="boxOrderMsg">PERFECTがMISSより下にあります。入れ替わっていませんか？</div>
+    <div id="boxOrderActions">
+      <button id="boxOrderSwap" type="button">入れ替えて保存</button>
+      <button class="sub" id="boxOrderKeep" type="button">このまま保存</button>
+      <button class="sub" id="boxOrderCancel" type="button">戻って直す</button>
+    </div>
+  </div>
+</div>
 <script>
 // テーマ: 既定はOS設定、ボタンで切替えて保存する
 try {
@@ -502,6 +576,10 @@ let boxSavedSource = null;  // 保存済みの source
 let boxSavedDraftOrigin = null; // 保存済みの下書き由来（あれば）
 let selectedBox = -1;
 let drawClass = 'PERFECT';
+let boxOrderWarnIgnoredFor = null;
+let boxOrderResolver = null;
+let searchOpen = false;
+let searchLoadedOnce = false;
 function queueUrl() {
   if (boxMode) return '/api/boxes-queue?limit=100';
   return '/api/queue?limit=100' +
@@ -1044,10 +1122,75 @@ function setDrawClass(cls) {
   }
   renderBoxes();
 }
-async function saveBoxes() {
+function findInvertedPerfectMissPairs(boxes) {
+  if (!Array.isArray(boxes) || boxes.length < 2) return [];
+  const meta = boxes.map((b, idx) => ({
+    idx,
+    cls: b.class,
+    cx: (b.x0 + b.x1) / 2,
+    cy: (b.y0 + b.y1) / 2,
+    w: Math.max(0.001, b.x1 - b.x0),
+  }));
+  const perfects = meta.filter(m => m.cls === 'PERFECT');
+  const misses = meta.filter(m => m.cls === 'MISS');
+  if (!perfects.length || !misses.length) return [];
+  const maxDx = (a, b) => Math.min(0.12, Math.max(0.03, Math.max(a.w, b.w) * 0.9));
+  const uniqueNearest = (item, others) => {
+    const cands = others
+      .map(o => ({ o, dx: Math.abs(item.cx - o.cx) }))
+      .filter(c => c.dx <= maxDx(item, c.o))
+      .sort((a, b) => a.dx - b.dx);
+    if (!cands.length) return null;
+    if (cands.length > 1 && cands[1].dx <= cands[0].dx * 1.5 + 0.01) return null;
+    return cands[0].o;
+  };
+  const inverted = [];
+  for (const p of perfects) {
+    const m = uniqueNearest(p, misses);
+    if (!m) continue;
+    const back = uniqueNearest(m, perfects);
+    if (!back || back.idx !== p.idx) continue;
+    if (p.cy > m.cy) inverted.push([p.idx, m.idx]);
+  }
+  return inverted;
+}
+function closeBoxOrderDialog(choice) {
+  document.getElementById('boxOrderDialog').classList.remove('open');
+  const resolve = boxOrderResolver;
+  boxOrderResolver = null;
+  if (resolve) resolve(choice);
+}
+function askBoxOrderConfirm() {
+  document.getElementById('boxOrderDialog').classList.add('open');
+  return new Promise(resolve => { boxOrderResolver = resolve; });
+}
+document.getElementById('boxOrderSwap').onclick = () => closeBoxOrderDialog('swap');
+document.getElementById('boxOrderKeep').onclick = () => closeBoxOrderDialog('keep');
+document.getElementById('boxOrderCancel').onclick = () => closeBoxOrderDialog('cancel');
+async function saveBoxesWithCheck() {
   if (!current) return;
   if (!labelBoxes.length
       && !confirm('矩形が0件だよ。「ラベルなし」として保存していい？')) return;
+  if (boxOrderWarnIgnoredFor !== current) {
+    const inverted = findInvertedPerfectMissPairs(labelBoxes);
+    if (inverted.length > 0) {
+      const choice = await askBoxOrderConfirm();
+      if (choice === 'cancel') return;
+      if (choice === 'keep') {
+        boxOrderWarnIgnoredFor = current;
+      } else if (choice === 'swap') {
+        inverted.forEach(([pIdx, mIdx]) => {
+          labelBoxes[pIdx].class = 'MISS';
+          labelBoxes[mIdx].class = 'PERFECT';
+        });
+        renderBoxes();
+      }
+    }
+  }
+  await withBusy(saveBoxes);
+}
+async function saveBoxes() {
+  if (!current) return;
   const r = await api('/api/boxes/' + encodeURIComponent(current), {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ boxes: labelBoxes, base_version: boxBaseVersion }),
@@ -1077,8 +1220,15 @@ document.getElementById('boxDelete').onclick = () => {
     renderBoxes();
   }
 };
-document.getElementById('saveBoxes').onclick = () => withBusy(saveBoxes);
+document.getElementById('saveBoxes').onclick = () => saveBoxesWithCheck();
 document.addEventListener('keydown', (ev) => {
+  if (document.getElementById('boxOrderDialog').classList.contains('open')) {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeBoxOrderDialog('cancel');
+    }
+    return;
+  }
   if (!boxMode) return;
   if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
   const active = document.activeElement;
@@ -1104,7 +1254,7 @@ document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter') {
     ev.preventDefault();
     if (ev.repeat || busyDepth > 0 || !current) return;
-    withBusy(saveBoxes);
+    saveBoxesWithCheck();
     return;
   }
   if (lower === 'n') {
@@ -1143,6 +1293,7 @@ document.getElementById('boxModeBtn').onclick = () => withBusy(async () => {
 setupBoxLayer();
 
 async function select(name, opts = {}) {
+  if (name !== current) boxOrderWarnIgnoredFor = null;
   current = name;
   // 担当ロック（他の人が作業中なら知らせる。表示自体は止めない）
   try {
@@ -1485,6 +1636,160 @@ document.getElementById('replay').onclick = async () => {
     btn.disabled = false;
     btn.textContent = '現在のコードで再計測（リプレイ）';
   }
+};
+function todayYmd() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+function shiftYmd(ymd, delta) {
+  const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const base = m
+    ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])))
+    : new Date();
+  base.setUTCDate(base.getUTCDate() + delta);
+  const y = base.getUTCFullYear();
+  const mo = String(base.getUTCMonth() + 1).padStart(2, '0');
+  const da = String(base.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${da}`;
+}
+function displayHistoryTime(iso) {
+  const m = String(iso || '').match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  return m ? `${m[1]}/${m[2]} ${m[3]}:${m[4]}` : String(iso || '');
+}
+function makeSearchThumb(name, lines, badges) {
+  const row = document.createElement('div');
+  row.className = 'thumb' + (name === current ? ' selected' : '');
+  row.title = name;
+  const img = document.createElement('img');
+  img.src = BASE + 'thumbs/' + encodeURIComponent(name);
+  img.loading = 'lazy';
+  row.appendChild(img);
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  lines.forEach(text => {
+    const div = document.createElement('div');
+    div.className = 'nm';
+    div.textContent = text;
+    meta.appendChild(div);
+  });
+  if (badges && badges.length) {
+    const wrap = document.createElement('div');
+    badges.forEach(([label, cls]) => {
+      const sp = document.createElement('span');
+      sp.className = 'badge ' + cls;
+      sp.textContent = label;
+      wrap.appendChild(sp);
+      wrap.appendChild(document.createTextNode(' '));
+    });
+    meta.appendChild(wrap);
+  }
+  row.appendChild(meta);
+  row.onclick = () => withBusy(() => select(name));
+  return row;
+}
+async function runLabeledSearch() {
+  const input = document.getElementById('searchDate');
+  const date = input.value || todayYmd();
+  input.value = date;
+  const summary = document.getElementById('searchSummary');
+  const box = document.getElementById('searchResults');
+  summary.textContent = '検索中…';
+  box.textContent = '';
+  try {
+    const r = await api('/api/labeled?date=' + encodeURIComponent(date) + '&days=2');
+    const data = await r.json();
+    if (!r.ok) {
+      summary.textContent = 'エラー: ' + (data.error || r.status);
+      return;
+    }
+    const items = data.images || [];
+    summary.textContent =
+      `${data.from}〜${data.to}（${items.length} / ${data.total} 件）`;
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'nm';
+      empty.textContent = '（該当なし）';
+      box.appendChild(empty);
+      return;
+    }
+    items.forEach(i => {
+      const lines = [displayDate(i.name)];
+      if (i.song_title) lines.push(i.song_title);
+      const badges = [];
+      if (i.has_boxes) badges.push(['座標済', 'conf']);
+      if (i.labeled && i.source === 'ocr-confirmed') badges.push(['予測で確定', 'conf']);
+      box.appendChild(makeSearchThumb(i.name, lines, badges));
+    });
+  } catch (e) {
+    summary.textContent = '検索に失敗しました';
+  }
+}
+async function loadHistory() {
+  const box = document.getElementById('historyList');
+  box.textContent = '読み込み中…';
+  try {
+    const r = await api('/api/history?limit=50');
+    const data = await r.json();
+    const items = data.items || [];
+    box.textContent = '';
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'nm';
+      empty.textContent = '（履歴なし）';
+      box.appendChild(empty);
+      return;
+    }
+    items.forEach(h => {
+      const kind = h.kind || (h.action === 'boxes_save' ? '座標' : '通常');
+      const who = (myRole === 'owner' && h.username) ? ` ${h.username}` : '';
+      const lines = [
+        displayDate(h.image),
+        `${displayHistoryTime(h.at)}${who}`,
+      ];
+      const badges = [[kind, h.action === 'boxes_save' ? 'conf' : 'pred']];
+      box.appendChild(makeSearchThumb(h.image, lines, badges));
+    });
+  } catch (e) {
+    box.textContent = '履歴の取得に失敗しました';
+  }
+}
+function setSearchOpen(open) {
+  searchOpen = !!open;
+  const listEl = document.getElementById('list');
+  listEl.classList.toggle('search-open', searchOpen);
+  document.getElementById('searchToggle').textContent =
+    searchOpen ? '検索を閉じる' : '入力済み検索';
+  if (myRole !== 'owner') {
+    listEl.style.display = searchOpen ? 'flex' : 'none';
+  }
+  if (searchOpen) {
+    const input = document.getElementById('searchDate');
+    if (!input.value) input.value = todayYmd();
+    loadHistory();
+    if (!searchLoadedOnce) {
+      searchLoadedOnce = true;
+      runLabeledSearch();
+    }
+  }
+}
+document.getElementById('searchToggle').onclick = () => setSearchOpen(!searchOpen);
+document.getElementById('searchClose').onclick = () => setSearchOpen(false);
+document.getElementById('searchRun').onclick = () => runLabeledSearch();
+document.getElementById('searchDate').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); runLabeledSearch(); }
+});
+document.getElementById('searchPrevDay').onclick = () => {
+  const input = document.getElementById('searchDate');
+  input.value = shiftYmd(input.value || todayYmd(), -1);
+  runLabeledSearch();
+};
+document.getElementById('searchNextDay').onclick = () => {
+  const input = document.getElementById('searchDate');
+  input.value = shiftYmd(input.value || todayYmd(), 1);
+  runLabeledSearch();
 };
 async function init() {
   syncOrderToggle();
