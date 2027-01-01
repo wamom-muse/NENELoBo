@@ -581,6 +581,47 @@ class LabelingAppTest(unittest.TestCase):
             self.assertIn(field, item)
         self.assertIsNotNone(state._list_cache["items"])
 
+    def test_progress_apis_return_both_labeled_and_boxes_done(self):
+        label = {"song_title": "Calc.",
+                 "players": [dict(COUNTS, difficulty="MASTER")],
+                 "source": "manual"}
+        pred = {"results": [dict(
+            COUNTS, song_title="Calc.", song_difficulty="MASTER")]}
+        # 1: 通常ラベルのみ
+        self.write_image("a_label_only.png", label=label, prediction=pred)
+        # 2: 座標のみ
+        self.write_image("b_boxes_only.png", prediction=pred)
+        (_IMAGES / "b_boxes_only.png.boxes.json").write_text(
+            json.dumps({"boxes": []}), encoding="utf-8")
+        # 3: 通常ラベル + 座標の両方
+        self.write_image("c_both.png", label=label, prediction=pred)
+        (_IMAGES / "c_both.png.boxes.json").write_text(
+            json.dumps({"boxes": []}), encoding="utf-8")
+        # 4: 未入力
+        self.write_image("d_none.png", prediction=pred)
+        labeling_app._invalidate_list_cache()
+
+        for path in ("/api/images", "/api/queue", "/api/boxes-queue"):
+            data = self.client.get(path).get_json()
+            self.assertEqual(data["total"], 4, path)
+            self.assertEqual(data["labeled"], 2, path)
+            self.assertEqual(data["boxes_done"], 2, path)
+
+    def test_index_progress_5050_and_ranking_breakdown_ui(self):
+        html = self.client.get("/").get_data(as_text=True)
+        # 50/50 進捗計算・総合主表示・内訳・折り返し可能なスタイル
+        self.assertIn("function setProgress(labeled, boxesDone, total", html)
+        self.assertIn("((l / t + b / t) / 2 * 100)", html)
+        self.assertIn("総合進捗: ${pct.toFixed(1)}%", html)
+        self.assertIn("通常 ${l}/${t}件・座標 ${b}/${t}件", html)
+        self.assertIn("flex-wrap: wrap", html.split("#progress {", 1)[1].split("}", 1)[0])
+        # ランキング内訳併記と textContent による安全な描画
+        ranking_fn = html.split("async function loadRanking()", 1)[1].split(
+            "async function loadNotResult()", 1)[0]
+        self.assertIn("通常${labelCount}・座標${boxesCount}", ranking_fn)
+        self.assertIn("div.textContent =", ranking_fn)
+        self.assertNotIn("innerHTML", ranking_fn)
+
 
 class CommunityLabelingTest(unittest.TestCase):
     """コミュニティ公開（署名・権限・キュー・申告・ランキング）のテスト。"""
@@ -830,6 +871,89 @@ class CommunityLabelingTest(unittest.TestCase):
         self.assertEqual(
             [q["name"] for q in owner_q["queue"]],
             ["a_mismatch.png", "b_exact.png"])
+        self.assertEqual(owner_q["labeled"], 2)
+        self.assertEqual(owner_q["boxes_done"], 0)
+
+    def test_ranking_includes_boxes_save_auto_confirmed_and_manual(self):
+        box = {"class": "PERFECT", "x0": 0.1, "y0": 0.2,
+               "x1": 0.3, "y1": 0.25}
+        moved = dict(box, x0=0.15)
+        self.write_image("a.png", prediction={
+            **self.prediction(), "label_boxes": [box]})
+        self.write_image("b.png", prediction=self.prediction())
+        self.write_image("c.png", prediction=self.prediction())
+
+        label_body = {
+            "song_title": "Calc.",
+            "players": [dict(COUNTS, difficulty="MASTER")],
+            "source": "manual",
+        }
+        # user_a: a.png を通常保存2回（同一画像再保存は増えない）
+        #         + a.png を下書きそのまま座標保存（auto-confirmed）
+        #         + b.png を座標手動保存2回（manual・同一画像再保存は増えない）
+        #         -> label_images=1, boxes_images=2, images=3, saves=5
+        u_a = dict(user_id="101", username="user_a", role="member")
+        self.assertEqual(
+            self.post("/api/labels/a.png", label_body, **u_a).status_code, 200)
+        self.assertEqual(
+            self.post("/api/labels/a.png", label_body, **u_a).status_code, 200)
+        r_auto = self.post("/api/boxes/a.png", {"boxes": [box]}, **u_a)
+        self.assertEqual(r_auto.status_code, 200)
+        self.assertEqual(r_auto.get_json()["saved"]["source"], "auto-confirmed")
+        r_man1 = self.post("/api/boxes/b.png", {"boxes": [moved]}, **u_a)
+        self.assertEqual(r_man1.status_code, 200)
+        self.assertEqual(r_man1.get_json()["saved"]["source"], "manual")
+        r_man2 = self.post("/api/boxes/b.png", {"boxes": [box]}, **u_a)
+        self.assertEqual(r_man2.status_code, 200)
+
+        # user_b: c.png のみ通常保存1回 + b.png のみ通常保存1回 -> images=2, saves=2
+        u_b = dict(user_id="102", username="user_b", role="member")
+        self.assertEqual(
+            self.post("/api/labels/b.png", label_body, **u_b).status_code, 200)
+        self.assertEqual(
+            self.post("/api/labels/c.png", label_body, **u_b).status_code, 200)
+
+        # user_c: a.png を座標保存のみ2回 -> label_images=0, boxes_images=1, images=1, saves=2
+        u_c = dict(user_id="103", username="user_c", role="member")
+        self.assertEqual(
+            self.post("/api/boxes/a.png", {"boxes": [moved]}, **u_c).status_code, 200)
+        self.assertEqual(
+            self.post("/api/boxes/a.png", {"boxes": [box]}, **u_c).status_code, 200)
+
+        labeling_app._invalidate_list_cache()
+        ranking = self.get("/api/ranking", **u_a).get_json()["ranking"]
+        self.assertEqual([r["username"] for r in ranking],
+                         ["user_a", "user_b", "user_c"])
+        self.assertEqual(ranking[0], {
+            "user_id": "101",
+            "username": "user_a",
+            "images": 3,
+            "saves": 5,
+            "label_images": 1,
+            "boxes_images": 2,
+            "label_saves": 2,
+            "boxes_saves": 3,
+        })
+        self.assertEqual(ranking[1], {
+            "user_id": "102",
+            "username": "user_b",
+            "images": 2,
+            "saves": 2,
+            "label_images": 2,
+            "boxes_images": 0,
+            "label_saves": 2,
+            "boxes_saves": 0,
+        })
+        self.assertEqual(ranking[2], {
+            "user_id": "103",
+            "username": "user_c",
+            "images": 1,
+            "saves": 2,
+            "label_images": 0,
+            "boxes_images": 1,
+            "label_saves": 0,
+            "boxes_saves": 2,
+        })
 
     def test_sync_message_without_discord_info_never_posts(self):
         # discord 情報が無い予測では、Discord API を一切叩かず skipped
