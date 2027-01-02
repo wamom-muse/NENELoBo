@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>直撮りアンカー検出 あそび場 | NENELoBo</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header>
+  <h1>直撮りアンカー検出 あそび場</h1>
+  <p class="lead">
+    プロセカのリザルト画面から <span class="perfect">PERFECT</span> /
+    <span class="miss">MISS</span> の中心点を見つける試作モデルを試せるページだよ。
+    判定数までは読まないけど、直撮りの傾きや反射でどこまで位置を掴めるかが見えるよ。
+  </p>
+  <p class="note">
+    推論した画像は保存されないよ。失敗事例を送るボタンで同意したときだけ、
+    改善用に画像が保存されるよ。対応形式は JPEG / PNG / WebP（HEIC は非対応）。
+  </p>
+  <p id="model-status" class="status">モデルを確認中…</p>
+</header>
+
+<main>
+  <section class="panel" id="input-panel">
+    <h2>1. 画像を用意する</h2>
+    <div id="drop-zone" tabindex="0">
+      <p>ここにリザルト画像をドロップ<br>またはタップして選択</p>
+      <input type="file" id="file-input" accept="image/jpeg,image/png,image/webp" hidden>
+    </div>
+    <div class="row">
+      <button type="button" id="camera-toggle">カメラを使う</button>
+      <button type="button" id="camera-capture" disabled>撮影して検出</button>
+      <label class="check">
+        <input type="checkbox" id="camera-auto" disabled>
+        自動検出（約1.5秒間隔）
+      </label>
+    </div>
+    <video id="camera-video" playsinline muted hidden></video>
+    <p class="note">カメラで画面を映しながら角度を変えると、崩れる境目が分かりやすいよ。</p>
+
+    <details id="simulator">
+      <summary>画角シミュレーター（スクショを直撮りっぽく歪ませる）</summary>
+      <p class="note">
+        学習時の合成範囲は yaw ±16° / pitch ±12° / roll ±8° くらい。
+        それを超えた角度でどこから崩れるか試せるよ。
+      </p>
+      <div class="sliders">
+        <label>yaw（左右の傾き）<span id="yaw-value">0°</span>
+          <input type="range" id="yaw" min="-40" max="40" step="1" value="0">
+        </label>
+        <label>pitch（上下の傾き）<span id="pitch-value">0°</span>
+          <input type="range" id="pitch" min="-30" max="30" step="1" value="0">
+        </label>
+        <label>roll（回転）<span id="roll-value">0°</span>
+          <input type="range" id="roll" min="-20" max="20" step="1" value="0">
+        </label>
+        <label>距離（画面の占有率）<span id="occupancy-value">85%</span>
+          <input type="range" id="occupancy" min="50" max="100" step="1" value="85">
+        </label>
+      </div>
+      <div class="row">
+        <label class="check">
+          <input type="checkbox" id="simulator-enabled">
+          シミュレーターを適用して検出する
+        </label>
+        <button type="button" id="simulator-reset">角度をリセット</button>
+      </div>
+    </details>
+  </section>
+
+  <section class="panel" id="control-panel">
+    <h2>2. モデルを選んで検出</h2>
+    <div class="row wrap">
+      <label>モデル
+        <select id="model-a"></select>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="compare-enabled">
+        2モデル比較
+      </label>
+      <label id="model-b-wrap" hidden>比較モデル
+        <select id="model-b"></select>
+      </label>
+    </div>
+    <div class="row wrap">
+      <label>信頼度しきい値 <span id="threshold-value">0.30</span>
+        <input type="range" id="threshold" min="0.05" max="0.90" step="0.01" value="0.30">
+      </label>
+      <label class="check">
+        <input type="checkbox" id="heatmap-enabled">
+        ヒートマップを重ねる
+      </label>
+      <button type="button" id="infer-button" class="primary" disabled>検出する</button>
+    </div>
+    <p id="infer-status" class="status" role="status"></p>
+  </section>
+
+  <section class="panel" id="result-panel" hidden>
+    <h2>結果</h2>
+    <div id="results"></div>
+    <div class="submit-box">
+      <h3>うまく読めなかったら</h3>
+      <p class="note">
+        この画像と検出結果を、モデルの改善用に送れるよ（任意）。
+        リザルト画面がそのまま保存されるので、名前などが写っていても
+        問題ない場合だけ送ってね。
+      </p>
+      <label class="check">
+        <input type="checkbox" id="submit-consent">
+        画像が改善用に保存されることに同意する
+      </label>
+      <div class="row wrap">
+        <input type="text" id="submit-comment" maxlength="500"
+               placeholder="コメント（任意）例: 反射が強い、左から撮った">
+        <button type="button" id="submit-button" disabled>失敗事例として送る</button>
+      </div>
+      <p id="submit-status" class="status" role="status"></p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>NENELoBo 直撮り対応の試作だよ。中心点が掴めれば、次は切り抜き＋判定数OCRにつながるよ。</p>
+</footer>
+
+<script src="static/app.js"></script>
+</body>
+</html>
