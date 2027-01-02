@@ -1927,11 +1927,18 @@ class ColabNotebookSyntaxTest(unittest.TestCase):
         self.assertTrue(nb_path.is_file())
         self.assertTrue(readme_path.is_file())
 
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        raw_nb_text = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw_nb_text)
         self.assertEqual(nb.get("nbformat"), 4)
         cells = nb.get("cells") or []
         code_cells = [c for c in cells if c.get("cell_type") == "code"]
         self.assertGreaterEqual(len(code_cells), 8)
+
+        # 中心点ヒートマップ＋全体画像レターボックス化の回帰チェック
+        self.assertNotIn("SSDLite", raw_nb_text)
+        self.assertNotIn("ssdlite", raw_nb_text)
+        self.assertIn("中心点", raw_nb_text)
+        self.assertIn("レターボックス", raw_nb_text)
 
         # 全コードセルが Python 構文として正しいこと
         by_id = {}
@@ -1940,18 +1947,32 @@ class ColabNotebookSyntaxTest(unittest.TestCase):
             ast.parse(src, filename=cell.get("id") or "cell")
             by_id[cell.get("id")] = src
 
-        # 合成小データの生成・読み込み・座標変換・幾何拡張セルが実データ無しで完走すること
+        # 合成小データの生成・読み込み・レターボックス・直撮り拡張・見本生成セルが
+        # 実データ・torch 無しでも完走すること（cell-08-dataset 以降は実行しない）
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        preview_dir = Path(tmp.name) / "direct-photo-preview"
         ns = {}
         with contextlib.redirect_stdout(io.StringIO()):
             exec(by_id["cell-01-config"], ns)
             ns["USE_SYNTHETIC_DEMO"] = True
             ns["SYNTHETIC_WORK_DIR"] = Path(tmp.name) / "synth"
+            ns["DIRECT_PHOTO_PREVIEW_DIR"] = preview_dir
             exec(by_id["cell-03-synthetic"], ns)
             exec(by_id["cell-04-load"], ns)
-            exec(by_id["cell-05-coords"], ns)
+            exec(by_id["cell-05-letterbox"], ns)
             exec(by_id["cell-06-augment"], ns)
+            exec(by_id["cell-06b-augment-test"], ns)
+            exec(by_id["cell-07-preview"], ns)
+
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            self.assertTrue((preview_dir / "00_source_dummy.png").is_file())
+            self.assertTrue((preview_dir / "preview_grid_2x2.png").is_file())
+            self.assertTrue((preview_dir / "preview_manifest.json").is_file())
 
         self.assertTrue(ns["IS_SYNTHETIC_RUN"])
         self.assertGreater(len(ns["train_records"]), 0)
