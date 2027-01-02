@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""教師データの棚卸し・split manifest書き出し・座標下書き自動生成 CLI。
+"""教師データの棚卸し・split manifest書き出し・座標下書き自動生成・Colab書き出し CLI。
 
 サブコマンド:
   inventory      教師データの集計（テキスト/JSON、muse-drop配置可）
   manifest       has_boxes / has_draft_boxes と holdout 注記付き split manifest 書き出し
   drafts         result-calc へ trace=1 で再送し、完全一致画像の座標下書きを生成
   import-traces  夜間検証trace JSONL から座標下書きと譜面種別を自動入力
+  export         座標入力済み(.boxes.json)画像を Colab 学習データセットとして書き出し
 
 プライバシー:
-  inventory / drafts / import-traces の集計および muse-drop 配置には、
-  個人情報・曲名・プレイヤー名・ユーザーID・メッセージID・ファイル名を
+  inventory / drafts / import-traces / export の出力には、
+  個人情報・曲名・プレイヤー名・ユーザーID・メッセージID・原ファイル名を
   一切含めない。
 """
 import argparse
@@ -18,6 +19,7 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -46,6 +48,22 @@ DROP_MAX_BYTES = 2_000_000
 DROP_MAX_FILENAME_LEN = 180
 _DROP_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 JST = timezone(timedelta(hours=9))
+EXPORT_FORMAT_VERSION = 1
+_DATASET_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SPLIT_ROLES = {
+    "dev": "train",
+    "validation": "val",
+    "test": "holdout",
+}
+_EXPORT_ORDERS = {
+    "split": ("dev", "validation", "test", "unknown"),
+    "screen_type": ("single", "multi", "versus", "unknown"),
+    "chart_type": ("official", "custom", "unknown"),
+    "boxes_source": ("manual", "auto-confirmed", "unknown"),
+}
+
+to_center_crop_1800x1080_box = label_boxes.to_center_crop_1800x1080_box
+from_center_crop_1800x1080_box = label_boxes.from_center_crop_1800x1080_box
 
 SPLIT_NOTES = {
     "dev": "train相当（学習・モデル検討に使用）",
@@ -1604,6 +1622,541 @@ def _positive_int(value):
     return n
 
 
+def _validate_dataset_version(dataset_version):
+    if (not isinstance(dataset_version, str)
+            or not dataset_version
+            or ".." in dataset_version
+            or "/" in dataset_version
+            or "\\" in dataset_version
+            or not _DATASET_VERSION_RE.fullmatch(dataset_version)):
+        raise ValueError(
+            f"dataset_version の形式が不正です: {dataset_version!r}"
+            "（英数字始まり、英数字と . _ - のみ、128文字以内）")
+    return dataset_version
+
+
+def _scan_image_entries_for_dir(images_dir, prefix):
+    """tuning_dataset._scan_directory と同じ順序で実ファイルパス一覧を返す。"""
+    images_dir = Path(images_dir)
+    if not images_dir.is_dir():
+        return []
+    entries = {e.name: e for e in os.scandir(images_dir)}
+    items = []
+    for name in sorted(entries):
+        entry = entries[name]
+        if Path(name).suffix.lower() not in evaluation.IMAGE_EXTS:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        items.append((
+            prefix,
+            Path(entry.path),
+            tuning_dataset._redacted_relative_path(prefix, name),
+        ))
+    return items
+
+
+def _pair_records_with_disk_paths(records, data_dir):
+    """load_annotated_records の各レコードへディスク上の実ファイルパスを対応付ける。"""
+    data_dir = Path(data_dir)
+    scanned = (
+        _scan_image_entries_for_dir(data_dir / "images", "images")
+        + _scan_image_entries_for_dir(data_dir / "discarded", "discarded")
+    )
+    if len(scanned) == len(records) and all(
+            rel == rec["relative_path"]
+            for (_prefix, _path, rel), rec in zip(scanned, records)):
+        return [
+            (rec, path, prefix)
+            for rec, (prefix, path, _rel) in zip(records, scanned)
+        ]
+
+    # 走査中に増減があった場合は (prefix, sha256) で安全に突き合わせる
+    by_key = {}
+    for prefix, path, _rel in scanned:
+        try:
+            sha = _sha256_file(path)
+        except OSError:
+            continue
+        by_key.setdefault((prefix, sha), []).append(path)
+    paired = []
+    for rec in records:
+        prefix = rec["relative_path"].split("/", 1)[0]
+        queue = by_key.get((prefix, rec["sha256"]))
+        path = queue.pop(0) if queue else None
+        paired.append((rec, path, prefix))
+    return paired
+
+
+def _export_players(record):
+    """ラベルからプライバシー安全な難易度・判定数だけをホワイトリスト抽出する。"""
+    label = record.get("_label")
+    if not isinstance(label, dict):
+        return []
+    raw_players = label.get("players")
+    if not isinstance(raw_players, list):
+        return []
+    exported = []
+    for row in raw_players:
+        if not isinstance(row, dict):
+            continue
+        counts = {}
+        valid = True
+        for key in label_format.COUNT_KEYS:
+            value = row.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                valid = False
+                break
+            counts[key] = value
+        if not valid:
+            continue
+        entry = {
+            "difficulty": label_format.normalize_difficulty(
+                row.get("difficulty")),
+        }
+        entry.update(counts)
+        exported.append(entry)
+    return exported
+
+
+def _load_export_boxes(image_path, width, height):
+    """確定済み <画像名>.boxes.json を読み込み原画像基準正規化矩形と由来を返す。"""
+    boxes_path = image_path.parent / (image_path.name + ".boxes.json")
+    try:
+        data = json.loads(boxes_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"boxes.json を読めません: {e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("boxes"), list):
+        raise ValueError("boxes.json の形式が不正です")
+    validated = label_boxes.normalize_boxes(data["boxes"])
+    if data.get("coordinate_space") == label_boxes.CROP_COORDINATE_SPACE:
+        if not width or not height:
+            raise ValueError("切り抜き座標変換に必要な画像寸法が不明です")
+        validated = label_boxes.normalize_boxes([
+            label_boxes.from_center_crop_box(b, width, height)
+            for b in validated
+        ])
+    raw_source = str(data.get("source") or "").strip().lower()
+    boxes_source = (
+        raw_source if raw_source in label_boxes.BOX_RECORD_SOURCES
+        else "unknown"
+    )
+    return validated, boxes_source
+
+
+def render_export_readme(manifest):
+    """書き出しデータセット直下の README.md を生成する（Drive配置・座標系・前処理）。"""
+    counts = manifest["counts"]
+    by_split = counts["by_split"]
+    ds_ver = manifest["dataset_version"]
+    split_ver = manifest["split_version"]
+    lines = [
+        f"# NENELoBo PERFECT/MISS 検出データセット (`{ds_ver}`)",
+        "",
+        "プロセカのリザルト画像から `PERFECT` / `MISS` ラベル矩形位置を検出する",
+        "小型モデル（フォールバック専用）学習用のエクスポートデータセットです。",
+        "",
+        "## 概要",
+        "",
+        f"- **データセット版 (`dataset_version`)**: `{ds_ver}`",
+        f"- **split 基準版 (`split_version`)**: `{split_ver}`",
+        f"- **生成日時**: `{manifest['generated_at']}`",
+        f"- **書き出し画像数**: {counts['exported_total']} 件（矩形総数: {counts['exported_boxes_total']} 件）",
+        "- **教師データ条件**: 人間が確認した `.boxes.json`（`manual` / `auto-confirmed`）のみ対象。",
+        "  自動下書き（`.boxes-draft.json`）や対象外画像は除外済み。",
+        "- **画像データ**: 原画像をそのままコピー（シンボリックリンク不使用・劣化拡張は学習側で実施）。",
+        "- **プライバシー**: 原画像ファイル名（メッセージID等）・曲名・プレイヤー名・ユーザーIDは除外し、",
+        "  画像は `sha256` ベースのファイル名で保存しています。",
+        "",
+        "## Split 方針と Holdout ルール",
+        "",
+        f"- `dev` (**train**): {by_split['dev']['count']} 件 ({by_split['dev']['ratio'] * 100:.1f}%) — 学習に使用",
+        f"- `validation` (**val**): {by_split['validation']['count']} 件 ({by_split['validation']['ratio'] * 100:.1f}%) — モデル比較・閾値調整に使用",
+        f"- `test` (**holdout**): {by_split['test']['count']} 件 ({by_split['test']['ratio'] * 100:.1f}%) — **最終評価専用**",
+        "",
+        "> **重要 (Holdout ルール)**: `test` split は学習・ハイパーパラメータ調整・閾値調整に一切使わないこと。",
+        "> 既存 `tuning_dataset` の決定的 split（画像ハッシュ＋近重複グループ単位）を再利用しており、",
+        "> 近重複画像が異なる split を跨がないように固定されています。",
+        "> モデルの採用ゲートは **holdout（`test` split）完全一致 +3ポイント以上**（フォールバック専用）です。",
+        "",
+        "## ファイル構成",
+        "",
+        "```text",
+        f"{ds_ver}/",
+        "├── images/            # 原画像コピー (<sha256>.<ext>)",
+        "├── annotations.jsonl  # 1行1画像のアノテーション",
+        "├── manifest.json      # 版数・集計サマリ・split比率・座標系定義",
+        "└── README.md          # 本ファイル",
+        "```",
+        "",
+        "## Google Drive 配置手順（Colab 学習用）",
+        "",
+        f"1. このフォルダ `{ds_ver}/` をそのまま（または zip 圧縮して展開し）、Google Drive の任意フォルダへ配置します。",
+        f"   - 推奨パス例: `MyDrive/nenelobo-datasets/{ds_ver}/`",
+        "2. `colab/train_perfect_miss.ipynb` を Google Colab で開きます。",
+        "3. ランタイムを GPU（T4 等）に変更します。",
+        "4. Drive マウントセルを実行し、設定セルの `DATASET_DIR` を配置したパス",
+        f"   （例: `/content/drive/MyDrive/nenelobo-datasets/{ds_ver}`）に合わせて上から順に実行します。",
+        "",
+        "## 座標系と前処理（5:3 中央切り抜き → 1800×1080）",
+        "",
+        "### 保存座標系 (`original_image_normalized`)",
+        "",
+        "- `annotations.jsonl` の `boxes[]` は **原画像基準の正規化座標 `[0.0, 1.0]`** です。",
+        "- 左上原点で `{\"class\": \"PERFECT\" | \"MISS\", \"x0\", \"y0\", \"x1\", \"y1\", \"source\"}` を持ちます。",
+        "",
+        "### 前処理空間 (`center_crop_5_3_normalized` → `1800×1080`)",
+        "",
+        "推論（`python-result-calc`）の前処理では、原画像 `(W, H)` をアスペクト比 `5:3` で中央切り抜きし、`1800×1080` に正規化します。",
+        "",
+        "- 横長 (`W / H > 5 / 3`): 左右を切り抜き",
+        "  - `w = (5 / 3) / (W / H)`, `cx0 = (1 - w) / 2`, `cx1 = (1 + w) / 2`, `cy0 = 0`, `cy1 = 1`",
+        "- 縦長・正方形寄り (`W / H <= 5 / 3`): 上下を切り抜き",
+        "  - `h = (W / H) / (5 / 3)`, `cx0 = 0`, `cx1 = 1`, `cy0 = (1 - h) / 2`, `cy1 = (1 + h) / 2`",
+        "",
+        "原画像正規化座標 `(x, y)` から 5:3 中央切り抜き正規化座標 `(x', y')` への変換:",
+        "",
+        "```text",
+        "x' = (x - cx0) / (cx1 - cx0)",
+        "y' = (y - cy0) / (cy1 - cy0)",
+        "1800x1080 ピクセル座標 = [x' * 1800, y' * 1080]",
+        "```",
+        "",
+        "- 切り抜き範囲に掛かる矩形は `[0.0, 1.0]` にクリップし、完全に範囲外の矩形は除外します。",
+        "- 変換および逆変換は `labeling-app/boxes.py` の `to_center_crop_box` / `from_center_crop_box` /",
+        "  `to_center_crop_1800x1080_box` / `from_center_crop_1800x1080_box` を参照してください。",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def export_colab_dataset(data_dir, output_dir, *,
+                         dataset_version=tuning_dataset.DATASET_VERSION,
+                         split_version=None,
+                         near_duplicate_threshold=(
+                             tuning_dataset.DEFAULT_NEAR_DUPLICATE_THRESHOLD
+                         ),
+                         assets_dir=None,
+                         generated_at=None,
+                         dry_run=False):
+    """座標入力済み(.boxes.json)画像を Colab 学習用データセットとして書き出す。
+
+    - 教師は人間確認済み .boxes.json のみ（.boxes-draft.json は除外）。
+    - split は既存 manifest の決定的 split（画像ハッシュ・近重複グループ単位）を再利用。
+    - 出力先 <output_dir>/<dataset_version>/ が既存なら上書きせず FileExistsError。
+    - 原画像をそのままコピー（シンボリックリンク不使用・/tmp不使用）。
+    - 個人情報・曲名・ユーザーID・メッセージID・原ファイル名は一切出力しない。
+    """
+    dataset_version = _validate_dataset_version(dataset_version)
+    resolved_split_version = (
+        split_version if split_version is not None
+        else tuning_dataset.DATASET_VERSION
+    )
+    data_dir = Path(data_dir)
+    if not (data_dir / "images").is_dir():
+        raise FileNotFoundError(
+            f"images ディレクトリがありません: {data_dir / 'images'}")
+
+    target_dir = Path(output_dir) / dataset_version
+    if not dry_run and (target_dir.exists() or target_dir.is_symlink()):
+        raise FileExistsError(
+            "出力先が既に存在するため上書きしません。"
+            f"別の --dataset-version を指定してください: {target_dir}")
+
+    records = load_annotated_records(
+        data_dir,
+        assets_dir=assets_dir,
+        dataset_version=resolved_split_version,
+        near_duplicate_threshold=near_duplicate_threshold,
+    )
+    paired = _pair_records_with_disk_paths(records, data_dir)
+
+    # 同一SHAの決定的な優先順（images/優先・評価代表優先・品質A>B>C・ラベルあり優先・パス名昇順）
+    quality_rank = {"A": 0, "B": 1, "C": 2}
+    paired_sorted = sorted(
+        paired,
+        key=lambda item: (
+            item[0]["sha256"],
+            0 if item[2] == "images" else 1,
+            0 if item[0].get("evaluation_representative") else 1,
+            quality_rank.get(item[0].get("label_quality"), 3),
+            0 if item[0].get("label_status") == "labeled" else 1,
+            item[1].name if item[1] is not None else "",
+        ),
+    )
+
+    excluded_by_reason = Counter()
+    exported_entries = []
+    seen_exported_sha = set()
+
+    for rec, src_path, prefix in paired_sorted:
+        exclusion = rec.get("exclusion_reason")
+        if prefix == "discarded" or exclusion == "discarded":
+            excluded_by_reason["discarded"] += 1
+            continue
+        if exclusion:
+            excluded_by_reason[exclusion] += 1
+            continue
+        if not rec.get("has_boxes"):
+            if rec.get("has_draft_boxes"):
+                excluded_by_reason["draft_only"] += 1
+            else:
+                excluded_by_reason["no_boxes"] += 1
+            continue
+        if src_path is None or not src_path.is_file():
+            excluded_by_reason["image_missing"] += 1
+            continue
+        if rec["sha256"] in seen_exported_sha:
+            excluded_by_reason["duplicate_sha256"] += 1
+            continue
+
+        width = rec.get("width")
+        height = rec.get("height")
+        if not width or not height:
+            width, height = _resolve_image_dimensions_from_file(
+                src_path, None)
+
+        try:
+            validated_boxes, boxes_source = _load_export_boxes(
+                src_path, width, height)
+        except ValueError:
+            excluded_by_reason["invalid_boxes"] += 1
+            continue
+
+        seen_exported_sha.add(rec["sha256"])
+        ext = src_path.suffix.lower()
+        export_image_rel = f"images/{rec['sha256']}{ext}"
+        split = rec.get("split") or "unknown"
+        screen_type = label_format.normalize_screen_type(
+            rec.get("screen_type"))
+        label = rec.get("_label")
+        chart_type = label_format.normalize_chart_type(
+            label.get("chart_type") if isinstance(label, dict) else None)
+        players = _export_players(rec)
+
+        annotation = {
+            "image": export_image_rel,
+            "sha256": rec["sha256"],
+            "group_id": rec.get("group_id"),
+            "split": split,
+            "split_role": SPLIT_ROLES.get(split, "unknown"),
+            "width": width,
+            "height": height,
+            "screen_type": screen_type,
+            "chart_type": chart_type,
+            "players": players,
+            "coordinate_space": label_boxes.COORDINATE_SPACE,
+            "boxes_source": boxes_source,
+            "boxes": validated_boxes,
+        }
+        exported_entries.append((src_path, export_image_rel, annotation))
+
+    # annotations.jsonl を sha256 昇順で決定的に並べる
+    exported_entries.sort(key=lambda item: item[2]["sha256"])
+    annotations = [item[2] for item in exported_entries]
+
+    annotations_text = "".join(
+        json.dumps(ann, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for ann in annotations
+    )
+    annotations_bytes = annotations_text.encode("utf-8")
+    annotations_sha256 = hashlib.sha256(annotations_bytes).hexdigest()
+
+    exported_total = len(annotations)
+    split_counter = Counter(a["split"] for a in annotations)
+    by_split = {}
+    for sp in ("dev", "validation", "test"):
+        cnt = split_counter.get(sp, 0)
+        by_split[sp] = {
+            "count": cnt,
+            "ratio": round(cnt / exported_total, 6) if exported_total else 0.0,
+            "role": SPLIT_ROLES[sp],
+        }
+    screen_counts = _ordered_counts(
+        Counter(a["screen_type"] for a in annotations),
+        _EXPORT_ORDERS["screen_type"])
+    chart_counts = _ordered_counts(
+        Counter(a["chart_type"] for a in annotations),
+        _EXPORT_ORDERS["chart_type"])
+    boxes_source_counts = _ordered_counts(
+        Counter(a["boxes_source"] for a in annotations),
+        _EXPORT_ORDERS["boxes_source"])
+    class_counts = Counter(
+        b["class"] for a in annotations for b in a["boxes"])
+    exported_classes = {
+        cls: class_counts.get(cls, 0) for cls in label_boxes.BOX_CLASSES
+    }
+    empty_boxes_images = sum(1 for a in annotations if not a["boxes"])
+    exported_groups = len({
+        a["group_id"] for a in annotations if a.get("group_id")
+    })
+
+    ts = generated_at or _now_jst().isoformat(timespec="seconds")
+    counts = {
+        "scanned_total": len(records),
+        "exported_total": exported_total,
+        "excluded_total": len(records) - exported_total,
+        "exported_groups": exported_groups,
+        "exported_boxes_total": sum(exported_classes.values()),
+        "exported_empty_boxes_images": empty_boxes_images,
+        "exported_classes": exported_classes,
+        "excluded_by_reason": dict(sorted(excluded_by_reason.items())),
+        "by_split": by_split,
+        "by_screen_type": screen_counts,
+        "by_chart_type": chart_counts,
+        "by_boxes_source": boxes_source_counts,
+    }
+
+    manifest = {
+        "format_version": EXPORT_FORMAT_VERSION,
+        "dataset_version": dataset_version,
+        "split_version": resolved_split_version,
+        "generated_at": ts,
+        "near_duplicate_threshold": near_duplicate_threshold,
+        "split_mapping": dict(SPLIT_ROLES),
+        "split_notes": dict(SPLIT_NOTES),
+        "holdout_policy": {
+            "holdout_split": "test",
+            "forbidden_uses": [
+                "training", "threshold_tuning", "model_selection",
+            ],
+            "adoption_gate": (
+                "holdout (test split) 完全一致 +3ポイント以上（フォールバック専用）"
+            ),
+        },
+        "coordinate_space": {
+            "name": label_boxes.COORDINATE_SPACE,
+            "origin": "top-left",
+            "range": [0.0, 1.0],
+            "classes": list(label_boxes.BOX_CLASSES),
+            "format": {
+                "class": "PERFECT | MISS",
+                "x0": "left",
+                "y0": "top",
+                "x1": "right",
+                "y1": "bottom",
+            },
+            "preprocessing": {
+                "target_aspect_ratio": "5:3",
+                "normalized_size": list(label_boxes.NORMALIZED_CROP_SIZE),
+                "crop_mode": "center_crop",
+                "crop_coordinate_space": label_boxes.CROP_COORDINATE_SPACE,
+                "note": (
+                    "原画像を5:3で中央切り抜きし1800x1080へ正規化する。"
+                    "boxes.to_center_crop_box / to_center_crop_1800x1080_box "
+                    "で変換可能。"
+                ),
+            },
+        },
+        "privacy_notes": (
+            "原画像ファイル名（メッセージID等）・曲名・プレイヤー名・"
+            "ユーザーIDは除外済み。画像はsha256ベースのファイル名でコピー。"
+        ),
+        "counts": counts,
+        "files": {
+            "images_dir": "images",
+            "annotations": "annotations.jsonl",
+            "annotations_sha256": annotations_sha256,
+            "readme": "README.md",
+        },
+    }
+
+    summary = {
+        "dry_run": bool(dry_run),
+        "output_dir": str(target_dir),
+        "target_exists": target_dir.exists() or target_dir.is_symlink(),
+        "dataset_version": dataset_version,
+        "split_version": resolved_split_version,
+        "generated_at": ts,
+        "annotations_sha256": annotations_sha256,
+        "counts": counts,
+        "split_notes": dict(SPLIT_NOTES),
+    }
+
+    if dry_run:
+        return summary
+
+    # 出力先を新規作成（上書き禁止を原子的にも担保）
+    target_dir.mkdir(parents=True, exist_ok=False)
+    images_out = target_dir / "images"
+    images_out.mkdir(exist_ok=False)
+
+    for src_path, export_image_rel, _ann in exported_entries:
+        dst_path = target_dir / export_image_rel
+        # 原画像をそのまま通常ファイルとしてコピー（シンボリックリンク不使用）
+        shutil.copyfile(src_path, dst_path)
+
+    _atomic_write_bytes(target_dir / "annotations.jsonl", annotations_bytes)
+    manifest_bytes = (
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+    _atomic_write_bytes(target_dir / "manifest.json", manifest_bytes)
+    readme_bytes = render_export_readme(manifest).encode("utf-8")
+    _atomic_write_bytes(target_dir / "README.md", readme_bytes)
+
+    summary["target_exists"] = True
+    summary["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+    return summary
+
+
+def render_export_summary(summary):
+    header = (
+        "== Colab学習データ書き出しドライラン =="
+        if summary.get("dry_run")
+        else "== Colab学習データ書き出しサマリ =="
+    )
+    counts = summary["counts"]
+    exported = counts["exported_total"]
+    scanned = counts["scanned_total"]
+    lines = [
+        header,
+        f"出力先: {summary['output_dir']}",
+        f"データセット版: {summary['dataset_version']} "
+        f"(split基準版: {summary['split_version']})",
+        f"生成日時: {summary['generated_at']}",
+        f"走査総数: {scanned} / 書き出し対象: {exported} / "
+        f"除外: {counts['excluded_total']}",
+        f"書き出しグループ数: {counts['exported_groups']} / "
+        f"矩形総数: {counts['exported_boxes_total']} "
+        f"(PERFECT={counts['exported_classes']['PERFECT']}, "
+        f"MISS={counts['exported_classes']['MISS']}, "
+        f"ラベル無し確認={counts['exported_empty_boxes_images']})",
+        f"注記: {summary['split_notes']['policy']}",
+    ]
+    if summary.get("dry_run"):
+        lines.append("dry-run: ディレクトリ作成・画像コピー・ファイル書き込みを行いません")
+        if summary.get("target_exists"):
+            lines.append("注意: 出力先ディレクトリが既に存在します（本実行時は上書きエラーになります）")
+
+    lines.append("")
+    lines.append("[split別件数・比率]")
+    for sp in ("dev", "validation", "test"):
+        detail = counts["by_split"][sp]
+        lines.append(
+            f"  {sp} ({detail['role']}): {detail['count']} "
+            f"({_pct(detail['count'], exported)})")
+
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "画面種別別 (screen_type)", counts["by_screen_type"], exported))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "譜面種別別 (chart_type)", counts["by_chart_type"], exported))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "座標由来別 (boxes_source)", counts["by_boxes_source"], exported))
+    lines.append("")
+    lines.extend(_render_breakdown(
+        "除外理由別 (excluded_by_reason)",
+        counts["excluded_by_reason"],
+        counts["excluded_total"],
+    ))
+    return "\n".join(lines)
+
+
 def _cmd_inventory(args):
     data_dir = Path(args.data_dir)
     if not (data_dir / "images").is_dir():
@@ -1727,6 +2280,29 @@ def _cmd_import_traces(args):
     return 0
 
 
+def _cmd_export(args):
+    try:
+        summary = export_colab_dataset(
+            args.data_dir,
+            args.output_dir,
+            dataset_version=args.dataset_version,
+            split_version=args.split_version,
+            near_duplicate_threshold=args.near_duplicate_threshold,
+            assets_dir=args.assets_dir,
+            generated_at=args.generated_at,
+            dry_run=args.dry_run,
+        )
+    except (FileExistsError, FileNotFoundError, OSError, ValueError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(render_export_summary(summary))
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="教師データの棚卸し・split manifest書き出し・座標下書き生成ツール"
@@ -1845,6 +2421,40 @@ def build_parser():
         "--json", action="store_true",
         help="集計サマリを JSON 形式で出力する")
     p_imp.set_defaults(func=_cmd_import_traces)
+
+    # export
+    p_exp = sub.add_parser(
+        "export",
+        help="座標入力済み(.boxes.json)画像を Colab 学習データセットとして書き出す")
+    p_exp.add_argument(
+        "--data-dir", default=_default_data_dir(),
+        help="labeling データディレクトリ（既定: LABELING_DATA_DIR）")
+    p_exp.add_argument(
+        "--assets-dir", default=None,
+        help="マスターデータディレクトリ")
+    p_exp.add_argument(
+        "--output-dir", required=True,
+        help="書き出し先親ディレクトリ（配下に <dataset-version>/ を新規作成）")
+    p_exp.add_argument(
+        "--dataset-version", default=tuning_dataset.DATASET_VERSION,
+        help="書き出すデータセットの版数（出力サブディレクトリ名に使用）")
+    p_exp.add_argument(
+        "--split-version", default=None,
+        help="split割当ハッシュの基準版数（既定: 既存manifestと同じ版数を維持）")
+    p_exp.add_argument(
+        "--near-duplicate-threshold", type=int,
+        default=tuning_dataset.DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+        help="近重複しきい値（既定: 6、-1で無効化）")
+    p_exp.add_argument(
+        "--generated-at", default=None,
+        help="生成日時（ISO文字列。未指定時は現在時刻 JST）")
+    p_exp.add_argument(
+        "--dry-run", action="store_true",
+        help="ディレクトリ作成・画像コピーをせず件数内訳だけ表示する")
+    p_exp.add_argument(
+        "--json", action="store_true",
+        help="集計サマリを JSON 形式で出力する")
+    p_exp.set_defaults(func=_cmd_export)
 
     return parser
 

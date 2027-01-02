@@ -63,6 +63,40 @@ class CropConversionTest(unittest.TestCase):
         self.assertIsNotNone(cropped)
         self.assertEqual(cropped["x0"], 0.0)
 
+    def test_roundtrip_1800x1080_wide_and_portrait(self):
+        box = {"class": "PERFECT", "x0": 0.4, "y0": 0.47,
+               "x1": 0.6, "y1": 0.53, "source": "manual"}
+        for width, height in ((2532, 1170), (1170, 2532), (1800, 1080),
+                              (2360, 1640)):
+            c1800 = boxes.to_center_crop_1800x1080_box(box, width, height)
+            self.assertIsNotNone(c1800, (width, height))
+            self.assertEqual(len(c1800["pixels"]), 4)
+            px0, py0, px1, py1 = c1800["pixels"]
+            self.assertTrue(0.0 <= px0 < px1 <= 1800.0)
+            self.assertTrue(0.0 <= py0 < py1 <= 1080.0)
+            self.assertAlmostEqual(px0, c1800["x0"] * 1800, places=3)
+            self.assertAlmostEqual(py0, c1800["y0"] * 1080, places=3)
+
+            # pixels のみから原画像正規化座標へ往復できること
+            from_pixels = boxes.from_center_crop_1800x1080_box(
+                {"class": c1800["class"], "pixels": c1800["pixels"]},
+                width, height)
+            for k in ("x0", "y0", "x1", "y1"):
+                self.assertAlmostEqual(from_pixels[k], box[k], places=5)
+
+            # pixels 無し（正規化座標のみ）からも往復できること
+            from_norm = boxes.from_center_crop_1800x1080_box(
+                {k: v for k, v in c1800.items() if k != "pixels"},
+                width, height)
+            for k in ("x0", "y0", "x1", "y1"):
+                self.assertAlmostEqual(from_norm[k], box[k], places=5)
+
+        # 範囲外は None
+        outside = {"class": "MISS", "x0": 0.0, "y0": 0.3,
+                   "x1": 0.05, "y1": 0.36}
+        self.assertIsNone(
+            boxes.to_center_crop_1800x1080_box(outside, 2532, 1170))
+
 
 class ExtractDraftTest(unittest.TestCase):
     def test_draft_sidecar_priority_and_crop_space(self):
