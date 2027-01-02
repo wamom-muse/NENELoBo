@@ -34,8 +34,12 @@ import math
 
 COORDINATE_SPACE = "original_image_normalized"
 CROP_COORDINATE_SPACE = "center_crop_5_3_normalized"
+NORMALIZED_CROP_WIDTH = 1800
+NORMALIZED_CROP_HEIGHT = 1080
+NORMALIZED_CROP_SIZE = (NORMALIZED_CROP_WIDTH, NORMALIZED_CROP_HEIGHT)
 BOX_CLASSES = ("PERFECT", "MISS")
 BOX_SOURCES = ("manual", "auto")
+BOX_RECORD_SOURCES = ("manual", "auto-confirmed")
 DRAFT_ORIGINS = ("exact", "mismatch")
 MAX_BOXES = 20  # 5人 × PERFECT/MISS = 10 が上限想定。余裕を持たせる
 MIN_BOX_SIZE = 0.001
@@ -176,6 +180,55 @@ def to_center_crop_box(box, width, height):
             out["y1"] - out["y0"] < MIN_BOX_SIZE:
         return None
     return out
+
+
+def to_center_crop_1800x1080_box(box, width, height,
+                                 crop_size=NORMALIZED_CROP_SIZE):
+    """原画像基準の矩形を 5:3 中央切り抜き→1800×1080 正規化空間へ変換する。
+
+    戻り値は 5:3 切り抜き正規化座標 (x0, y0, x1, y1) に加え、
+    1800×1080 ピクセル座標 pixels=[px0, py0, px1, py1] を持つ。
+    切り抜き範囲外なら None。
+    """
+    cropped = to_center_crop_box(box, width, height)
+    if cropped is None:
+        return None
+    cw, ch = crop_size
+    if not cw or not ch or cw <= 0 or ch <= 0:
+        raise ValueError("crop_size は正の幅・高さで指定してください")
+    out = dict(cropped)
+    out["pixels"] = [
+        round(cropped["x0"] * cw, 4),
+        round(cropped["y0"] * ch, 4),
+        round(cropped["x1"] * cw, 4),
+        round(cropped["y1"] * ch, 4),
+    ]
+    return out
+
+
+def from_center_crop_1800x1080_box(crop_box, width, height,
+                                   crop_size=NORMALIZED_CROP_SIZE):
+    """5:3 中央切り抜き→1800×1080 正規化空間の矩形を原画像基準へ戻す。
+
+    pixels=[px0, py0, px1, py1] が含まれていれば 1800×1080 ピクセル座標から
+    正規化して変換し、無ければ x0, y0, x1, y1 を切り抜き正規化座標として変換する。
+    """
+    if not isinstance(crop_box, dict):
+        raise ValueError("crop_box は辞書で指定してください")
+    cw, ch = crop_size
+    if not cw or not ch or cw <= 0 or ch <= 0:
+        raise ValueError("crop_size は正の幅・高さで指定してください")
+    norm = dict(crop_box)
+    pixels = norm.pop("pixels", None)
+    if isinstance(pixels, (list, tuple)) and len(pixels) == 4:
+        px0, py0, px1, py1 = (_num(v) for v in pixels)
+        if None in (px0, py0, px1, py1):
+            raise ValueError("pixels が数値ではありません")
+        norm["x0"] = _clamp01(px0 / cw)
+        norm["y0"] = _clamp01(py0 / ch)
+        norm["x1"] = _clamp01(px1 / cw)
+        norm["y1"] = _clamp01(py1 / ch)
+    return from_center_crop_box(norm, width, height)
 
 
 def _boxes_from_container(container, width, height):
