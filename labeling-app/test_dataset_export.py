@@ -2,6 +2,7 @@
 
 実行: cd labeling-app && python3 -m unittest test_dataset_export -v
 """
+import ast
 import contextlib
 import hashlib
 import io
@@ -596,6 +597,7 @@ class CliDefaultNoOpTest(unittest.TestCase):
         self.assertIn("manifest", buf.getvalue())
         self.assertIn("drafts", buf.getvalue())
         self.assertIn("import-traces", buf.getvalue())
+        self.assertIn("export", buf.getvalue())
 
 
 def _make_trace_envelope(image_bytes, *, title=SECRET_SONG,
@@ -1440,6 +1442,525 @@ class ImportTracesTest(unittest.TestCase):
         self.assertEqual(s2["index"]["hashed"], 0)
         self.assertEqual(s2["boxes"]["written"], 0)
         self.assertEqual(s2["chart_type"]["updated"], 0)
+
+
+class ExportColabDatasetTest(unittest.TestCase):
+    def _build_export_fixture(self, root):
+        """export テスト用の合成データ（座標あり/なし、下書きのみ、manual/auto-confirmed、
+        画面種別混在、譜面種別混在、近重複、完全重複、discarded、不正boxes）を作る。
+        """
+        data_dir = Path(root) / "labeling"
+        images = data_dir / "images"
+        discarded = data_dir / "discarded"
+        images.mkdir(parents=True)
+        discarded.mkdir(parents=True)
+
+        # 1. single / official / manual / wide 2532x1170 (メッセージID入りファイル名)
+        b_single = make_png_bytes(2532, 1170, seed=101)
+        name_single = f"2026-06-01-{SECRET_MESSAGE_ID}-single.png"
+        (images / name_single).write_bytes(b_single)
+        write_json(
+            images / (name_single + ".json"),
+            make_label(
+                source="manual",
+                quality_extra={"chart_type": "official", "verified": True},
+            ))
+        write_json(images / (name_single + ".ocr.json"), make_prediction())
+        write_json(images / (name_single + ".boxes.json"), {
+            "image": name_single,
+            "coordinate_space": boxes.COORDINATE_SPACE,
+            "boxes": [
+                {"class": "PERFECT", "x0": 0.35, "y0": 0.42,
+                 "x1": 0.45, "y1": 0.48, "source": "manual"},
+                {"class": "MISS", "x0": 0.35, "y0": 0.62,
+                 "x1": 0.45, "y1": 0.68, "source": "manual"},
+            ],
+            "source": "manual",
+            "updated_by": {"id": SECRET_USER_ID, "username": SECRET_USERNAME},
+        })
+
+        # 2. #1 の近重複（別バイトだが知覚ハッシュ距離 2bit、auto-confirmed）
+        b_near = make_png_bytes(2532, 1170, seed=102)
+        name_near = "02_near_dup_single.png"
+        (images / name_near).write_bytes(b_near)
+        write_json(
+            images / (name_near + ".json"),
+            make_label(
+                source="manual",
+                quality_extra={"chart_type": "official"},
+            ))
+        write_json(images / (name_near + ".ocr.json"), make_prediction())
+        write_json(images / (name_near + ".boxes.json"), {
+            "image": name_near,
+            "coordinate_space": boxes.COORDINATE_SPACE,
+            "boxes": [
+                {"class": "PERFECT", "x0": 0.35, "y0": 0.42,
+                 "x1": 0.45, "y1": 0.48, "source": "auto"},
+            ],
+            "source": "auto-confirmed",
+            "updated_by": {"id": SECRET_USER_ID, "username": SECRET_USERNAME},
+        })
+
+        # 3. #1 の完全重複（同一バイト + .boxes.json -> duplicate_sha256 で除外）
+        name_exact_dup = "03_exact_dup.png"
+        (images / name_exact_dup).write_bytes(b_single)
+        write_json(images / (name_exact_dup + ".json"), make_label())
+        write_json(
+            images / (name_exact_dup + ".boxes.json"),
+            make_box_sidecar(name_exact_dup, source="manual"))
+
+        # 4. multi (2 players) / custom / auto-confirmed / 1800x1080
+        b_multi = make_png_bytes(1800, 1080, seed=104)
+        name_multi = "04_multi_custom.png"
+        (images / name_multi).write_bytes(b_multi)
+        write_json(
+            images / (name_multi + ".json"),
+            make_label(
+                source="community",
+                quality_extra={"chart_type": "custom"},
+                players=[
+                    dict(COUNTS, difficulty="MASTER", name=SECRET_PLAYER_NAME),
+                    dict(COUNTS, perfect=90, miss=3, difficulty="EXPERT"),
+                ],
+            ))
+        write_json(images / (name_multi + ".boxes.json"), {
+            "image": name_multi,
+            "coordinate_space": boxes.COORDINATE_SPACE,
+            "boxes": [
+                {"class": "PERFECT", "x0": 0.20, "y0": 0.45,
+                 "x1": 0.30, "y1": 0.50, "source": "auto"},
+                {"class": "MISS", "x0": 0.20, "y0": 0.65,
+                 "x1": 0.30, "y1": 0.70, "source": "auto"},
+            ],
+            "source": "auto-confirmed",
+        })
+
+        # 5. versus / unknown chart_type / manual / portrait 1170x2532
+        b_versus = make_png_bytes(1170, 2532, seed=105)
+        name_versus = "05_versus_portrait.png"
+        (images / name_versus).write_bytes(b_versus)
+        write_json(
+            images / (name_versus + ".json"),
+            make_label(
+                source="manual",
+                quality_extra={"screen_type": "versus"},
+            ))
+        write_json(images / (name_versus + ".boxes.json"), {
+            "image": name_versus,
+            "coordinate_space": boxes.COORDINATE_SPACE,
+            "boxes": [
+                {"class": "PERFECT", "x0": 0.30, "y0": 0.46,
+                 "x1": 0.45, "y1": 0.50, "source": "manual"},
+                {"class": "MISS", "x0": 0.30, "y0": 0.54,
+                 "x1": 0.45, "y1": 0.58, "source": "manual"},
+            ],
+            "source": "manual",
+        })
+
+        # 6. 未ラベルだが人間がラベル無し確認で保存した空 .boxes.json -> 書き出し対象
+        b_empty_boxes = make_png_bytes(160, 90, seed=106)
+        name_empty = "06_unlabeled_empty_boxes.png"
+        (images / name_empty).write_bytes(b_empty_boxes)
+        write_json(images / (name_empty + ".boxes.json"), {
+            "image": name_empty,
+            "coordinate_space": boxes.COORDINATE_SPACE,
+            "boxes": [],
+            "source": "manual",
+        })
+
+        # 7. 下書きのみ (.boxes-draft.json あり / .boxes.json なし) -> draft_only で除外
+        b_draft_only = make_png_bytes(160, 90, seed=107)
+        name_draft_only = "07_draft_only.png"
+        (images / name_draft_only).write_bytes(b_draft_only)
+        write_json(images / (name_draft_only + ".json"), make_label())
+        write_json(
+            images / (name_draft_only + ".boxes-draft.json"),
+            dataset_export.build_draft_payload(
+                name_draft_only,
+                [{"class": "PERFECT", "x0": 0.2, "y0": 0.3,
+                  "x1": 0.3, "y1": 0.35}],
+                draft_origin="exact"))
+
+        # 8. 座標なし (.boxes.json も下書きもなし) -> no_boxes で除外
+        b_no_boxes = make_png_bytes(160, 90, seed=108)
+        name_no_boxes = "08_no_boxes.png"
+        (images / name_no_boxes).write_bytes(b_no_boxes)
+        write_json(images / (name_no_boxes + ".json"), make_label())
+
+        # 9. discarded/ 内の画像（.boxes.json があっても discarded で除外）
+        b_disc = make_png_bytes(160, 90, seed=109)
+        name_disc = "09_discarded.png"
+        (discarded / name_disc).write_bytes(b_disc)
+        write_json(discarded / (name_disc + ".json"), make_label())
+        write_json(
+            discarded / (name_disc + ".boxes.json"),
+            make_box_sidecar(name_disc, source="manual"))
+
+        # 10. 壊れた .boxes.json -> invalid_boxes で除外
+        b_bad = make_png_bytes(160, 90, seed=110)
+        name_bad = "10_invalid_boxes.png"
+        (images / name_bad).write_bytes(b_bad)
+        write_json(images / (name_bad + ".json"), make_label())
+        (images / (name_bad + ".boxes.json")).write_text(
+            "{broken json", encoding="utf-8")
+
+        sha_single = hashlib.sha256(b_single).hexdigest()
+        sha_near = hashlib.sha256(b_near).hexdigest()
+        sha_multi = hashlib.sha256(b_multi).hexdigest()
+        sha_versus = hashlib.sha256(b_versus).hexdigest()
+        sha_empty = hashlib.sha256(b_empty_boxes).hexdigest()
+
+        # PIL が未導入の環境でも近重複クラスタリングを決定的にテストできるよう
+        # 各画像の寸法・知覚ハッシュを返すヘルパーを用意する
+        # #1 と #2 はハミング距離 2bit（<=6）で同一近重複グループ、他は遠く離す
+        phash_map = {
+            sha_single: (2532, 1170, f"{0x0:0128x}"),
+            sha_near: (2532, 1170, f"{0x3:0128x}"),
+            sha_multi: (1800, 1080, f"{((1 << 100) - 1):0128x}"),
+            sha_versus: (1170, 2532, f"{((1 << 200) - 1):0128x}"),
+            sha_empty: (160, 90, f"{((1 << 300) - 1):0128x}"),
+        }
+
+        def fake_image_info(data, suffix):
+            sha = hashlib.sha256(data).hexdigest()
+            w, h, ph = phash_map.get(sha, (160, 90, None))
+            if ph is None:
+                # その他は互いに十分遠い決定的なハッシュを割り当てる
+                ph = (sha * 2)
+            return {
+                "width": w,
+                "height": h,
+                "aspect_ratio": round(w / h, 6),
+                "format": suffix.lstrip(".").lower().replace("jpeg", "jpg"),
+                "perceptual_hash": ph,
+                "image_readable": True,
+            }
+
+        return data_dir, fake_image_info, {
+            "single": (sha_single, b_single),
+            "near": (sha_near, b_near),
+            "multi": (sha_multi, b_multi),
+            "versus": (sha_versus, b_versus),
+            "empty": (sha_empty, b_empty_boxes),
+        }
+
+    def test_export_counts_splits_near_dup_privacy_roundtrip_and_files(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data_dir, fake_info, expected = self._build_export_fixture(root)
+        out_base = root / "exports"
+
+        with mock.patch.object(
+                dataset_export.tuning_dataset, "_image_info",
+                side_effect=fake_info):
+            # 既存 manifest の決定的 split を先に取得して突き合わせ基準にする
+            ref_records = dataset_export.load_annotated_records(data_dir)
+            ref_manifest = dataset_export.build_export_manifest(ref_records)
+            ref_split_by_sha = {
+                r["sha256"]: r["split"] for r in ref_manifest["records"]
+            }
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = dataset_export.main([
+                    "export",
+                    "--data-dir", str(data_dir),
+                    "--output-dir", str(out_base),
+                    "--dataset-version", "colab-v20270102",
+                    "--generated-at", "2027-01-02T16:30:00+09:00",
+                ])
+
+        self.assertEqual(rc, 0)
+        stdout_text = buf.getvalue()
+        target = out_base / "colab-v20270102"
+        self.assertTrue(target.is_dir())
+        self.assertTrue((target / "images").is_dir())
+        self.assertTrue((target / "annotations.jsonl").is_file())
+        self.assertTrue((target / "manifest.json").is_file())
+        self.assertTrue((target / "README.md").is_file())
+
+        # manifest.json の構成と件数・比率・注記を検証
+        manifest = json.loads(
+            (target / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["dataset_version"], "colab-v20270102")
+        self.assertEqual(
+            manifest["split_version"],
+            dataset_export.tuning_dataset.DATASET_VERSION)
+        self.assertEqual(manifest["generated_at"], "2027-01-02T16:30:00+09:00")
+        self.assertEqual(
+            manifest["split_mapping"],
+            {"dev": "train", "validation": "val", "test": "holdout"})
+        self.assertEqual(manifest["holdout_policy"]["holdout_split"], "test")
+        self.assertIn("holdout", manifest["split_notes"]["policy"])
+        self.assertEqual(
+            manifest["coordinate_space"]["name"], boxes.COORDINATE_SPACE)
+        self.assertEqual(
+            manifest["coordinate_space"]["preprocessing"]["normalized_size"],
+            [1800, 1080])
+
+        counts = manifest["counts"]
+        self.assertEqual(counts["scanned_total"], 10)
+        self.assertEqual(counts["exported_total"], 5)
+        self.assertEqual(counts["excluded_total"], 5)
+        # single と near が同一近重複グループなので書き出しグループ数は 4
+        self.assertEqual(counts["exported_groups"], 4)
+        self.assertEqual(counts["exported_empty_boxes_images"], 1)
+        self.assertEqual(
+            counts["exported_classes"], {"PERFECT": 4, "MISS": 3})
+        self.assertEqual(counts["exported_boxes_total"], 7)
+        self.assertEqual(counts["excluded_by_reason"], {
+            "discarded": 1,
+            "draft_only": 1,
+            "duplicate_sha256": 1,
+            "invalid_boxes": 1,
+            "no_boxes": 1,
+        })
+        self.assertEqual(counts["by_screen_type"], {
+            "single": 2, "multi": 1, "versus": 1, "unknown": 1,
+        })
+        self.assertEqual(counts["by_chart_type"], {
+            "official": 2, "custom": 1, "unknown": 2,
+        })
+        self.assertEqual(counts["by_boxes_source"], {
+            "manual": 3, "auto-confirmed": 2,
+        })
+        self.assertEqual(
+            sum(v["count"] for v in counts["by_split"].values()), 5)
+        self.assertAlmostEqual(
+            sum(v["ratio"] for v in counts["by_split"].values()), 1.0,
+            places=5)
+
+        # annotations.jsonl のハッシュ照合と各行の内容確認
+        ann_bytes = (target / "annotations.jsonl").read_bytes()
+        self.assertEqual(
+            manifest["files"]["annotations_sha256"],
+            hashlib.sha256(ann_bytes).hexdigest())
+        rows = [
+            json.loads(line)
+            for line in ann_bytes.decode("utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(rows), 5)
+        by_sha = {r["sha256"]: r for r in rows}
+
+        # 既存 manifest の決定的 split と完全一致すること
+        for sha, row in by_sha.items():
+            self.assertEqual(row["split"], ref_split_by_sha[sha])
+            self.assertEqual(
+                row["split_role"], dataset_export.SPLIT_ROLES[row["split"]])
+            self.assertEqual(row["coordinate_space"], boxes.COORDINATE_SPACE)
+            img_path = target / row["image"]
+            self.assertTrue(img_path.is_file())
+            # シンボリックリンクは使わず原画像をそのままコピーしていること
+            self.assertFalse(img_path.is_symlink())
+            self.assertEqual(
+                hashlib.sha256(img_path.read_bytes()).hexdigest(), sha)
+
+        # 原画像バイトが一切改変されずコピーされていること
+        for key, (sha, raw_bytes) in expected.items():
+            self.assertIn(sha, by_sha, key)
+            copied = (target / by_sha[sha]["image"]).read_bytes()
+            self.assertEqual(copied, raw_bytes, key)
+
+        # 近重複 (#1 single と #2 near) が同一 group_id かつ同一 split であること
+        sha_single = expected["single"][0]
+        sha_near = expected["near"][0]
+        self.assertEqual(
+            by_sha[sha_single]["group_id"], by_sha[sha_near]["group_id"])
+        self.assertEqual(
+            by_sha[sha_single]["split"], by_sha[sha_near]["split"])
+
+        # multi の難易度・判定数と譜面種別・座標由来を確認
+        row_multi = by_sha[expected["multi"][0]]
+        self.assertEqual(row_multi["screen_type"], "multi")
+        self.assertEqual(row_multi["chart_type"], "custom")
+        self.assertEqual(row_multi["boxes_source"], "auto-confirmed")
+        self.assertEqual(len(row_multi["players"]), 2)
+        self.assertEqual(
+            [p["difficulty"] for p in row_multi["players"]],
+            ["MASTER", "EXPERT"])
+        self.assertEqual(row_multi["players"][1]["perfect"], 90)
+        self.assertEqual(row_multi["players"][1]["miss"], 3)
+        # プレイヤー名等の余分キーが落ちてホワイトリスト項目だけ残ること
+        self.assertEqual(
+            set(row_multi["players"][0].keys()),
+            {"difficulty", "perfect", "great", "good", "bad", "miss"})
+
+        # 座標変換往復（書き出した原画像基準 -> 5:3 1800x1080 -> 原画像基準）
+        for key in ("single", "multi", "versus"):
+            row = by_sha[expected[key][0]]
+            for bx in row["boxes"]:
+                c1800 = dataset_export.to_center_crop_1800x1080_box(
+                    bx, row["width"], row["height"])
+                self.assertIsNotNone(c1800, (key, bx))
+                back = dataset_export.from_center_crop_1800x1080_box(
+                    c1800, row["width"], row["height"])
+                for k in ("x0", "y0", "x1", "y1"):
+                    self.assertAlmostEqual(back[k], bx[k], places=5)
+
+        # プライバシー: 個人情報・曲名・ユーザーID・メッセージID・原ファイル名が一切出ない
+        ann_text = ann_bytes.decode("utf-8")
+        manifest_text = (target / "manifest.json").read_text(encoding="utf-8")
+        readme_text = (target / "README.md").read_text(encoding="utf-8")
+        for secret in (
+                SECRET_SONG, SECRET_USER_ID, SECRET_MESSAGE_ID,
+                SECRET_USERNAME, SECRET_PLAYER_NAME,
+                "04_multi_custom.png", "05_versus_portrait.png"):
+            self.assertNotIn(secret, ann_text)
+            self.assertNotIn(secret, manifest_text)
+            self.assertNotIn(secret, readme_text)
+            self.assertNotIn(secret, stdout_text)
+
+        # 標準出力サマリと README の要点チェック
+        self.assertIn("split別件数・比率", stdout_text)
+        self.assertIn("画面種別別", stdout_text)
+        self.assertIn("座標由来別", stdout_text)
+        self.assertIn("draft_only: 1", stdout_text)
+        self.assertIn("Google Drive", readme_text)
+        self.assertIn("1800×1080", readme_text)
+        self.assertIn("holdout", readme_text)
+
+    def test_export_dry_run_and_overwrite_refusal(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data_dir, fake_info, _expected = self._build_export_fixture(root)
+        out_base = root / "exports"
+
+        with mock.patch.object(
+                dataset_export.tuning_dataset, "_image_info",
+                side_effect=fake_info):
+            # 1. --dry-run はディレクトリもファイルも一切作らず集計だけ返す
+            buf_dry = io.StringIO()
+            with contextlib.redirect_stdout(buf_dry):
+                rc_dry = dataset_export.main([
+                    "export",
+                    "--data-dir", str(data_dir),
+                    "--output-dir", str(out_base),
+                    "--dataset-version", "v1",
+                    "--dry-run",
+                ])
+            self.assertEqual(rc_dry, 0)
+            self.assertFalse(out_base.exists())
+            self.assertIn("書き出し対象: 5", buf_dry.getvalue())
+            self.assertIn("dry-run", buf_dry.getvalue())
+
+            # --dry-run --json も動く
+            buf_dry_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_dry_json):
+                rc_dry_j = dataset_export.main([
+                    "export",
+                    "--data-dir", str(data_dir),
+                    "--output-dir", str(out_base),
+                    "--dataset-version", "v1",
+                    "--dry-run",
+                    "--json",
+                ])
+            self.assertEqual(rc_dry_j, 0)
+            dry_payload = json.loads(buf_dry_json.getvalue())
+            self.assertTrue(dry_payload["dry_run"])
+            self.assertEqual(dry_payload["counts"]["exported_total"], 5)
+            self.assertFalse(out_base.exists())
+
+            # 2. 本実行で v1 を書き出す
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_ok = dataset_export.main([
+                    "export",
+                    "--data-dir", str(data_dir),
+                    "--output-dir", str(out_base),
+                    "--dataset-version", "v1",
+                    "--generated-at", "2027-01-02T16:30:00+09:00",
+                ])
+            self.assertEqual(rc_ok, 0)
+            snap_manifest = (out_base / "v1" / "manifest.json").read_bytes()
+
+            # 3. 同じ版数 v1 への再実行は上書き拒否エラー（既存ファイルを壊さない）
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_dup = dataset_export.main([
+                    "export",
+                    "--data-dir", str(data_dir),
+                    "--output-dir", str(out_base),
+                    "--dataset-version", "v1",
+                ])
+            self.assertEqual(rc_dup, 2)
+            self.assertIn("上書きしません", err_buf.getvalue())
+            self.assertEqual(
+                (out_base / "v1" / "manifest.json").read_bytes(),
+                snap_manifest)
+
+            # 4. 不正な dataset-version はエラー
+            err_bad = io.StringIO()
+            with contextlib.redirect_stderr(err_bad):
+                rc_bad = dataset_export.main([
+                    "export",
+                    "--data-dir", str(data_dir),
+                    "--output-dir", str(out_base),
+                    "--dataset-version", "../escape",
+                ])
+            self.assertEqual(rc_bad, 2)
+
+            # 5. 版数を v2 に上げれば書き出せ、split は v1 と一致する
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_v2 = dataset_export.main([
+                    "export",
+                    "--data-dir", str(data_dir),
+                    "--output-dir", str(out_base),
+                    "--dataset-version", "v2",
+                    "--generated-at", "2027-01-02T16:35:00+09:00",
+                ])
+            self.assertEqual(rc_v2, 0)
+            ann_v1 = (out_base / "v1" / "annotations.jsonl").read_bytes()
+            ann_v2 = (out_base / "v2" / "annotations.jsonl").read_bytes()
+            self.assertEqual(ann_v1, ann_v2)
+
+
+class ColabNotebookSyntaxTest(unittest.TestCase):
+    def test_notebook_json_ast_and_synthetic_loading_cells(self):
+        here = Path(__file__).resolve().parent
+        if here.name != "labeling-app":
+            self.skipTest("labeling-app 単体コンテナ内には colab/ が含まれない")
+        repo_root = here.parent
+        nb_path = repo_root / "colab" / "train_perfect_miss.ipynb"
+        readme_path = repo_root / "colab" / "README.md"
+        self.assertTrue(nb_path.is_file())
+        self.assertTrue(readme_path.is_file())
+
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        cells = nb.get("cells") or []
+        code_cells = [c for c in cells if c.get("cell_type") == "code"]
+        self.assertGreaterEqual(len(code_cells), 8)
+
+        # 全コードセルが Python 構文として正しいこと
+        by_id = {}
+        for cell in code_cells:
+            src = "".join(cell.get("source") or [])
+            ast.parse(src, filename=cell.get("id") or "cell")
+            by_id[cell.get("id")] = src
+
+        # 合成小データの生成・読み込み・座標変換・幾何拡張セルが実データ無しで完走すること
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ns = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(by_id["cell-01-config"], ns)
+            ns["USE_SYNTHETIC_DEMO"] = True
+            ns["SYNTHETIC_WORK_DIR"] = Path(tmp.name) / "synth"
+            exec(by_id["cell-03-synthetic"], ns)
+            exec(by_id["cell-04-load"], ns)
+            exec(by_id["cell-05-coords"], ns)
+            exec(by_id["cell-06-augment"], ns)
+
+        self.assertTrue(ns["IS_SYNTHETIC_RUN"])
+        self.assertGreater(len(ns["train_records"]), 0)
+        self.assertGreater(len(ns["val_records"]), 0)
+        self.assertGreater(ns["loaded"]["holdout_count"], 0)
+        # test(holdout) は train_records にも val_records にも入らない
+        self.assertTrue(all(r["split"] == "dev" for r in ns["train_records"]))
+        self.assertTrue(
+            all(r["split"] == "validation" for r in ns["val_records"]))
 
 
 if __name__ == "__main__":
