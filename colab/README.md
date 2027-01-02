@@ -68,10 +68,11 @@
      8. **見本生成セル**（ダミー合成画面から直撮り 3 段階見本を `./direct-photo-preview/` へ、暖色/寒色/色被り等の照明色見本を `./lighting-preview/` へ中心点マーカー付きで保存）
      9. **ガウスヒートマップ生成・ピーク抽出（maxpool NMS＋閾値＋サブピクセル補正）往復テストと PyTorch `Dataset` / `DataLoader` 構築**
      10. **モデル構築**（`torchvision` MobileNetV3-Large エンコーダ＋FPN アップサンプルデコーダ、stride 4・2ch ヒートマップ出力、CenterNet Modified Focal Loss）
-     11. `dev` での学習と `validation` での中心点評価（距離誤差・許容誤差内検出率・F1 で best チェックポイント保存）。学習中は一定ステップごとに進捗（avg_loss・経過・ETA）と epoch ごとの所要時間を表示します
+     11. `dev` での学習と `validation` での中心点評価（距離誤差・許容誤差内検出率・F1 で best チェックポイント保存）。学習中は一定ステップごとに進捗（avg_loss・経過・ETA）と epoch ごとの所要時間を表示します。best とは別に、対象エポック（既定 1,2,3,4,5,7,10,15,20,25,30＋最終エポック、設定セルの `EPOCH_SNAPSHOT_EPOCHS` で変更可）のスナップショットを `epochs/epoch-XX.pt` へ保存し、学習履歴を `history.json` へ毎エポック書き出します（保存失敗時は警告を表示して学習継続）
    - 学習速度について: 拡張は CPU 律速のため、既定で `BATCH_SIZE = 16`・`NUM_WORKERS = 2`（DataLoader 並列読み込み）とし、拡張前に元画像の長辺を `AUG_INPUT_MAX_SIDE = 960` まで縮小します（最終入力 640px レターボックス、正規化中心点は不変。ノイズ・JPEG 等の画素単位劣化は縮小後に掛かるため実効的にはやや強めになります）。初回実測（2027-01-02、T4・batch 8・workers 0・フル解像度拡張）では epoch 1 が 7 分超かかりました。遅い場合はまず epoch 表示の train/val 内訳とステップ進捗の ETA を確認してください。
      12. **合成直撮り評価セル**（学習とは別 seed の透視投影評価セットで中心点距離誤差・許容誤差内検出率を計測）
      13. ONNX 書き出し・出力整合確認・`model_meta.json`（seed / データ版 / manifest ハッシュ / ヒートマップ＆拡張設定 / val 指標 / 合成直撮り補助指標）保存
+     14. エポック別スナップショットの ONNX 一括書き出し（`epochs/epoch-XX.pt` → `epochs/onnx/epoch-XX.onnx`＋`manifest.json`。既存 ONNX の上書き／スキップは設定セルの `EPOCH_ONNX_OVERWRITE`、既定は上書き。スナップショットが無ければ表示してスキップ）
 
 6. **見本生成セルの確認**
    - ノートブック内の見本生成セルは実データ画像を一切使わず、コードで描いたダミーのリザルト風合成画面へ **軽度（mild）/ 中度（medium）/ 重度（heavy）** の 3 段階パラメータ範囲で直撮り風拡張を適用し、`PERFECT`（シアン）/ `MISS`（マゼンタ）の **中心点マーカー（十字＋円）** を描画して実行カレント配下の `direct-photo-preview/`（`/tmp` は未使用）へ保存します。
@@ -82,6 +83,10 @@
    - Drive の出力先（既定: `MyDrive/nenelobo-models/perfect-miss/<dataset-version>/`）に以下が保存されます。
      - `perfect_miss_center_heatmap_mobilenetv3_640.onnx`
      - `model_meta.json`
+     - `history.json`（エポックごとの train_loss・val 指標・学習率）
+     - `epochs/epoch-XX.pt`（エポック別スナップショット。容量目安は推定で約20MB/ファイル、既定11ファイルで約220MB）
+     - `epochs/onnx/epoch-XX.onnx` と `epochs/onnx/manifest.json`（エポック別 ONNX。容量は `.pt` と同程度の見込み）
+   - エポック別スナップショットは cosine 学習率スケジュールの途中経過同士の比較です（後半ほど学習率が下がって仕上がる条件）。「そのエポック数で学習を終えたモデル」とは条件が異なる点に注意してください。
    - 学習済み重み（`.onnx` / `.pt`）は**リポジトリにコミットせず**、ローカル／本番の `python-result-calc` が参照するモデル配置ボリューム（外部マウントディレクトリ）へ持ち帰ってオフライン評価にかけてください。
 
 ## モデル構成とライセンス注意
