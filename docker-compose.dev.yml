@@ -85,6 +85,17 @@ services:
       restart_policy:
         condition: on-failure
 
+  anchor-playground:
+    build: anchor-playground/.
+    volumes:
+      - ./anchor-models:/app/models:ro
+      - ./anchor-submissions:/app/submissions
+    ports:
+      - "127.0.0.1:53753:53753"
+    networks:
+      - botnet-dev
+    restart: always
+
   dashboard:
     build: dashboard/.
     volumes:
