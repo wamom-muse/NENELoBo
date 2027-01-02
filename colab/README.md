@@ -68,7 +68,8 @@
      8. **見本生成セル**（ダミー合成画面から直撮り 3 段階見本を `./direct-photo-preview/` へ、暖色/寒色/色被り等の照明色見本を `./lighting-preview/` へ中心点マーカー付きで保存）
      9. **ガウスヒートマップ生成・ピーク抽出（maxpool NMS＋閾値＋サブピクセル補正）往復テストと PyTorch `Dataset` / `DataLoader` 構築**
      10. **モデル構築**（`torchvision` MobileNetV3-Large エンコーダ＋FPN アップサンプルデコーダ、stride 4・2ch ヒートマップ出力、CenterNet Modified Focal Loss）
-     11. `dev` での学習と `validation` での中心点評価（距離誤差・許容誤差内検出率・F1 で best チェックポイント保存）
+     11. `dev` での学習と `validation` での中心点評価（距離誤差・許容誤差内検出率・F1 で best チェックポイント保存）。学習中は一定ステップごとに進捗（avg_loss・経過・ETA）と epoch ごとの所要時間を表示します
+   - 学習速度について: 拡張は CPU 律速のため、既定で `BATCH_SIZE = 16`・`NUM_WORKERS = 2`（DataLoader 並列読み込み）とし、拡張前に元画像の長辺を `AUG_INPUT_MAX_SIDE = 960` まで縮小します（最終入力 640px レターボックス、正規化中心点は不変。ノイズ・JPEG 等の画素単位劣化は縮小後に掛かるため実効的にはやや強めになります）。初回実測（2027-01-02、T4・batch 8・workers 0・フル解像度拡張）では epoch 1 が 7 分超かかりました。遅い場合はまず epoch 表示の train/val 内訳とステップ進捗の ETA を確認してください。
      12. **合成直撮り評価セル**（学習とは別 seed の透視投影評価セットで中心点距離誤差・許容誤差内検出率を計測）
      13. ONNX 書き出し・出力整合確認・`model_meta.json`（seed / データ版 / manifest ハッシュ / ヒートマップ＆拡張設定 / val 指標 / 合成直撮り補助指標）保存
 
