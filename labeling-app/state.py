@@ -59,10 +59,18 @@ LIST_CACHE_TTL = float(os.environ.get("LABELING_LIST_CACHE_TTL", "30"))
 
 # ファイル内容キャッシュ（mtime+size が変わるまで再読込しない）
 _hash_cache_file = {"key": None, "name_hash": {}}
-_ranking_cache = {"key": None, "result": None, "checked_at": 0.0}
-# 貢献ランキングは監査ログ全読み集計。そんなに見ない表示なので
-# 1日1回だけ集計し、保存では破棄しない（2026-12-31 本人決定）
-RANKING_CACHE_TTL = float(os.environ.get("LABELING_RANKING_CACHE_TTL", "86400"))
+# 貢献ランキングは監査ログの増分集計。初回だけ全読みし、以降は
+# 前回読んだ位置から追記分だけを読むので、保存直後や残量表示の
+# 更新タイミングで再取得しても全件集計にはならない。
+_ranking_cache = {
+    "key": None,
+    "result": None,
+    "checked_at": 0.0,
+    "offset": 0,
+    "per_user": {},
+    "file_id": None,
+}
+_ranking_lock = threading.Lock()
 _titles_cache = {"key": None, "result": None}
 
 _thumb_lock = threading.Lock()
