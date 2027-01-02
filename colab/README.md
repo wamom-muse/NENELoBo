@@ -66,10 +66,12 @@
      6. **全体画像レターボックス正規化と中心点変換（順変換 ⇔ 逆変換）の往復 `assert` テスト**
      7. **3D 透視投影による直撮り合成（中心点追従）＋電灯の色味・照明色拡張（中心点不変）＋既存画質系劣化の定義と各種 `assert` テスト**
      8. **見本生成セル**（ダミー合成画面から直撮り 3 段階見本を `./direct-photo-preview/` へ、暖色/寒色/色被り等の照明色見本を `./lighting-preview/` へ中心点マーカー付きで保存）
-     9. **ガウスヒートマップ生成・ピーク抽出（maxpool NMS＋閾値＋サブピクセル補正）往復テストと PyTorch `Dataset` / `DataLoader` 構築**
+     9. **ガウスヒートマップ生成・ピーク抽出（maxpool NMS＋閾値＋サブピクセル補正）往復テスト、画像 RAM キャッシュ一致テスト、および PyTorch `Dataset` / `DataLoader` 構築**
      10. **モデル構築**（`torchvision` MobileNetV3-Large エンコーダ＋FPN アップサンプルデコーダ、stride 4・2ch ヒートマップ出力、CenterNet Modified Focal Loss）
      11. `dev` での学習と `validation` での中心点評価（距離誤差・許容誤差内検出率・F1 で best チェックポイント保存）。学習中は一定ステップごとに進捗（avg_loss・経過・ETA）と epoch ごとの所要時間を表示します。best とは別に、対象エポック（既定 1,2,3,4,5,7,10,15,20,25,30＋最終エポック、設定セルの `EPOCH_SNAPSHOT_EPOCHS` で変更可）のスナップショットを `epochs/epoch-XX.pt` へ保存し、学習履歴を `history.json` へ毎エポック書き出します（保存失敗時は警告を表示して学習継続）
-   - 学習速度について: 拡張は CPU 律速のため、既定で `BATCH_SIZE = 16`・`NUM_WORKERS = 2`（DataLoader 並列読み込み）とし、拡張前に元画像の長辺を `AUG_INPUT_MAX_SIDE = 960` まで縮小します（最終入力 640px レターボックス、正規化中心点は不変。ノイズ・JPEG 等の画素単位劣化は縮小後に掛かるため実効的にはやや強めになります）。初回実測（2027-01-02、T4・batch 8・workers 0・フル解像度拡張）では epoch 1 が 7 分超かかりました。遅い場合はまず epoch 表示の train/val 内訳とステップ進捗の ETA を確認してください。
+   - 学習速度について:
+     - 拡張は CPU 律速のため、既定で `BATCH_SIZE = 16`・`NUM_WORKERS = 2`（Colab T4 が 2 vCPU 級である前提で維持）・`PREFETCH_FACTOR = 4`（`num_workers > 0` 時のみ指定）とし、拡張前に元画像の長辺を `AUG_INPUT_MAX_SIDE = 960` まで縮小します（最終入力 640px レターボックス、正規化中心点は不変。ノイズ・JPEG 等の画素単位劣化は縮小後に掛かるため実効的にはやや強めになります）。`persistent_workers` は `set_epoch()` が worker 側コピーへ伝播せず毎 epoch 同じ拡張 seed になる問題があるため `False` のままとしています。
+     - さらに **画像 RAM キャッシュ**（`CACHE_IMAGES_IN_RAM = True`・`IMAGE_CACHE_MAX_GB = 6.0`）を既定で有効にし、学習開始前に `train` / `val` 全画像の EXIF 補正＋RGB 変換＋長辺 `AUG_INPUT_MAX_SIDE` 縮小を済ませた読み取り専用配列を RAM に保持します（Colab Linux の `fork` worker 間でコピーオンライト共有。推定使用量が上限を超える場合は警告を出して毎回読み込み経路へフォールバック）。実測（Colab T4、train 1713 / val 628、batch 16、workers 2、max_side 960）では毎エポックの PNG 再デコード＋再縮小が train 経路の約半分・val 経路の大半を占めて約 390 秒/epoch かかっていたため、学習開始前の一括読み込みで各エポックの I/O・デコード負荷を大きく削減します。遅い場合はキャッシュ構築ログ（ON/OFF・実測メモリ）と epoch 表示の train/val 内訳・ステップ進捗の ETA を確認してください。
      12. **合成直撮り評価セル**（学習とは別 seed の透視投影評価セットで中心点距離誤差・許容誤差内検出率を計測）
      13. ONNX 書き出し・出力整合確認・`model_meta.json`（seed / データ版 / manifest ハッシュ / ヒートマップ＆拡張設定 / val 指標 / 合成直撮り補助指標）保存
      14. エポック別スナップショットの ONNX 一括書き出し（`epochs/epoch-XX.pt` → `epochs/onnx/epoch-XX.onnx`＋`manifest.json`。既存 ONNX の上書き／スキップは設定セルの `EPOCH_ONNX_OVERWRITE`、既定は上書き。スナップショットが無ければ表示してスキップ）
