@@ -41,6 +41,8 @@ jobs:
               - 'labeling-app/**'
             dashboard:
               - 'dashboard/**'
+            anchor-playground:
+              - 'anchor-playground/**'
             song-pronu:
               - 'song-pronu/**'
 
