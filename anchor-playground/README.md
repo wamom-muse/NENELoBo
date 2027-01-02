@@ -84,8 +84,49 @@ localhost だけという構成（127.0.0.1 バインド＋botnet 内）での�
 - dashboard 中継は `/playground/` 配下の GET / POST のみ転送し、
   Cookie / Authorization は転送しない。
 
+## 推論ベンチマーク（bench_onnx.py）
+
+実モデルを python-result-calc へ組み込むか判断するための計測用。
+スレッド数（intra-op、0 = ONNX Runtime 既定）× 同時実行数ごとに、
+推論単体と前処理＋ピーク抽出込み（end-to-end）のレイテンシ
+（p50 / p95）とスループット、セッション生成時間、RSS 増分を測る。
+前処理・ピーク抽出は本体と同じ `inference.py` を使う。
+
+playground コンテナのイメージには同梱済みなので、使い捨て実行できる。
+
+```bash
+docker run --rm \
+  -v /mnt/hdd1/services/nenelobo-anchor-models:/app/models:ro \
+  ghcr.io/wamom-question/nenelobo/anchor-playground:latest \
+  python bench_onnx.py \
+    --model /app/models/perfect_miss_center_heatmap_mobilenetv3_640.onnx \
+    --threads 1,2,4,0 --concurrency 1,2 --iterations 50
+```
+
+単体実行（onnxruntime / numpy / Pillow が入った環境）でも同じ。
+
+```bash
+python bench_onnx.py --model epoch-30.onnx --output-json bench.json
+python bench_onnx.py --model epoch-30.onnx --image result.png  # 実画像で前処理込み
+```
+
+`--image` 省略時は決定的な合成入力で測る（推論時間は入力内容にほぼ
+依存しない）。end-to-end はレターボックス＋テンソル化＋推論＋
+ピーク抽出＋逆変換の合計で、画像デコードは含まない。
+
+結果の読み方:
+
+- python-result-calc は同時 2 件で CPU がほぼ飽和しているため、
+  組み込む場合はスレッド数を既定のままにせず、`--threads 1` / `2` の
+  p50・p95 と同時実行 2 での劣化率を見て決めること。
+- 現行パイプラインは中央値約 2.1 秒・p90 約 6 秒。フォールバック
+  専用なら常時加算にはならないが、全件に足す場合はこの表の
+  end-to-end p50 がそのまま上乗せになる。
+- RSS 増分は同一プロセスで設定を切り替える都合上、最初の設定の
+  値が最も実態に近い（2 つ目以降はアロケータ再利用で小さく出る）。
+
 ## 既知の制限
 
-- 実モデルでの推論速度・精度は未検証（モデル配置後に実測すること）。
+- 実モデルでの推論速度・精度は未検証（モデル配置後に bench_onnx.py で実測すること）。
 - カメラは HTTPS 接続とブラウザの許可が必要。実スマホでの動作は未検証。
 - 提出画像の自動削除は未実装。容量上限に達したら手動で掃除すること。
