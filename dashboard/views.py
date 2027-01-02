@@ -6,7 +6,9 @@ app.py から挙動不変で切り出したもの。エンドポイント名は
 """
 import base64
 import binascii
+import ipaddress
 import json
+import re
 import secrets
 import time
 import urllib.error
@@ -225,6 +227,97 @@ def register_views(app, cfg, store, song_data, auth, entry_service,
             response.headers["Cache-Control"] = upstream_cache
         else:
             response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    # ---- 直撮りアンカー検出あそび場（/playground/ 中継） ----
+    # 認証なしで公開する試作。転送先は botnet 内の anchor-playground
+    # のみで、配下の既知ルートだけを通す。Cookie / Authorization 等の
+    # 認証系ヘッダーは転送しない（公開アプリにセッションを渡さない）。
+    _playground_allowed = re.compile(
+        r"^(|api/models|api/infer|api/submit|healthz|static/[\w.-]+)$")
+
+    def _playground_client_ip():
+        # Tunnel 経由では Cloudflare が付ける CF-Connecting-IP が実 IP。
+        # 無ければ X-Forwarded-For 先頭、最後に接続元を使う。
+        # 形式が IP として妥当なものだけを通す。
+        candidates = [
+            request.headers.get("CF-Connecting-IP", ""),
+            request.headers.get("X-Forwarded-For", "").split(",")[0],
+            request.remote_addr or "",
+        ]
+        for raw in candidates:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                return str(ipaddress.ip_address(raw))
+            except ValueError:
+                continue
+        return ""
+
+    @app.route("/playground")
+    def playground_redirect():
+        return redirect("/playground/", code=302)
+
+    @app.route("/playground/", defaults={"path": ""},
+               methods=["GET", "POST"])
+    @app.route("/playground/<path:path>", methods=["GET", "POST"])
+    def playground_proxy(path):
+        """anchor-playground への認証なし中継（既知ルートのみ）。"""
+        if not _playground_allowed.match(path):
+            return {"error": "not_found"}, 404
+        if request.method == "POST" and path not in (
+                "api/infer", "api/submit"):
+            return {"error": "method_not_allowed"}, 405
+        if not cfg.get("playground_app_url"):
+            return {"error": "playground_unavailable"}, 503
+        max_body = cfg.get("playground_max_body_bytes", 13 * 1024 * 1024)
+        if request.content_length is not None \
+                and request.content_length > max_body:
+            return {"error": "payload_too_large"}, 413
+        target_path = "/" + urllib.parse.quote(path, safe="/")
+        query = request.query_string.decode("utf-8", "replace")
+        url = cfg["playground_app_url"].rstrip("/") + target_path \
+            + (("?" + query) if query else "")
+        headers = {"X-Forwarded-Prefix": "/playground"}
+        client_ip = _playground_client_ip()
+        if client_ip:
+            headers["X-Playground-Client-IP"] = client_ip
+        if request.content_type:
+            headers["Content-Type"] = request.content_type
+        if request.headers.get("Accept"):
+            headers["Accept"] = request.headers["Accept"]
+        body = request.get_data() if request.method == "POST" else None
+        if body is not None and len(body) > max_body:
+            return {"error": "payload_too_large"}, 413
+        req = urllib.request.Request(
+            url, data=body, headers=headers, method=request.method)
+        # 推論待ち行列＋2モデル比較でも収まる余裕
+        timeout = 60 if path in ("api/infer", "api/submit") else 15
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+                status = resp.status
+                content_type = resp.headers.get("Content-Type")
+                upstream_cache = resp.headers.get("Cache-Control")
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            status = e.code
+            content_type = e.headers.get("Content-Type") if e.headers else None
+            upstream_cache = None
+        except Exception as e:
+            app.logger.warning("anchor-playground 中継に失敗: %s", e)
+            return {"error": "playground_unavailable"}, 502
+        response = app.response_class(data, status=status)
+        if content_type:
+            response.headers["Content-Type"] = content_type
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if upstream_cache and request.method == "GET" \
+                and path.startswith("static/"):
+            response.headers["Cache-Control"] = upstream_cache
+        else:
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     # ---- 夜間検証レポート（/nightly/ 静的サイト） ----

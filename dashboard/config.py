@@ -68,6 +68,13 @@ def build_config(config=None):
         "api_key_reveal_ttl_seconds": 120,
         "labeling_app_url": os.environ.get(
             "LABELING_APP_URL", "http://labeling-app:53750"),
+        # 直撮りアンカー検出あそび場（/playground/ 中継）の転送先。
+        # 認証なし公開だが、転送先は botnet 内の別コンテナのみ。
+        "playground_app_url": os.environ.get(
+            "ANCHOR_PLAYGROUND_URL", "http://anchor-playground:53753"),
+        # 中継で受け付ける本文上限（playground 側の画像上限12MB＋余裕）
+        "playground_max_body_bytes": int(
+            os.environ.get("PLAYGROUND_MAX_BODY_BYTES", str(13 * 1024 * 1024))),
         # コミュニティ・ラベリング公開（/labeling/ 中継）の設定。
         # ギルド/ロールは Top of the SEKAI の鯖民ロールが既定。
         # オーナーはロール確認を迂回して管理者になる。IDは

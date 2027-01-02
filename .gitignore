@@ -2,6 +2,9 @@
 ._*
 data/*
 assets/*
+anchor-models/*
+anchor-submissions/*
+.venv-playground/
 .gitignore
 .DS_Store
 docker-compose.yml

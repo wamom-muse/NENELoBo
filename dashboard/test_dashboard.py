@@ -1564,6 +1564,118 @@ class LabelingProxyTest(unittest.TestCase):
         self.assertEqual(app.config["DASH"]["labeling_owner_id"], self.OWNER)
 
 
+class PlaygroundProxyTest(unittest.TestCase):
+    """直撮りアンカー検出あそび場（/playground/ 中継）のテスト。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        for name in ("images", "discarded", "card-states", "assets"):
+            (root / name).mkdir(parents=True)
+        (root / "assets" / "musics.json").write_text("[]", encoding="utf-8")
+        (root / "assets" / "musicDifficulties.json").write_text(
+            "[]", encoding="utf-8")
+        self.app = create_app({
+            "images_dir": root / "images",
+            "discarded_dir": root / "discarded",
+            "card_state_dir": root / "card-states",
+            "assets_dir": root / "assets",
+            "db_path": root / "dashboard" / "db.sqlite3",
+            "api_keys_path": root / "api-keys.json",
+            "playground_app_url": "http://anchor-playground:53753",
+            "playground_max_body_bytes": 1024,
+            "dev_login": True,
+            "internal_secret": "test-internal-secret",
+            "cipher": TokenCipher(Fernet.generate_key().decode()),
+            "sekai_post": lambda *a: None,
+            "fetch_message_author": lambda *a: None,
+            "bot_tokens": ["dummy"],
+        })
+        self.app.config["TESTING"] = True
+        self.client = self.app.test_client()
+        self.calls = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake_urlopen(self, req, timeout=None):
+        self.calls.append(req)
+
+        class FakeResponse:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        return FakeResponse()
+
+    def test_public_proxy_without_login(self):
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen):
+            resp = self.client.get("/playground/api/models")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("X-Robots-Tag"),
+                         "noindex, nofollow")
+        self.assertEqual(len(self.calls), 1)
+        req = self.calls[0]
+        self.assertEqual(
+            req.full_url, "http://anchor-playground:53753/api/models")
+        self.assertEqual(req.get_header("X-forwarded-prefix"), "/playground")
+
+    def test_auth_headers_not_forwarded(self):
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen):
+            resp = self.client.post(
+                "/playground/api/infer", data=b"body",
+                content_type="multipart/form-data; boundary=x",
+                headers={
+                    "Cookie": "session=secret",
+                    "Authorization": "Bearer secret",
+                    "CF-Connecting-IP": "203.0.113.9",
+                })
+        self.assertEqual(resp.status_code, 200)
+        req = self.calls[0]
+        self.assertIsNone(req.get_header("Cookie"))
+        self.assertIsNone(req.get_header("Authorization"))
+        self.assertEqual(
+            req.get_header("X-playground-client-ip"), "203.0.113.9")
+        self.assertEqual(req.data, b"body")
+
+    def test_only_known_routes_and_methods(self):
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen):
+            self.assertEqual(
+                self.client.get("/playground/api/secret").status_code, 404)
+            self.assertEqual(
+                self.client.get("/playground/../labeling/").status_code, 404)
+            self.assertEqual(
+                self.client.post("/playground/api/models").status_code, 405)
+            self.assertEqual(
+                self.client.delete("/playground/api/infer").status_code, 405)
+        self.assertEqual(self.calls, [])
+
+    def test_body_size_limit(self):
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen):
+            resp = self.client.post(
+                "/playground/api/infer", data=b"x" * 2048,
+                content_type="multipart/form-data; boundary=x")
+        self.assertEqual(resp.status_code, 413)
+        self.assertEqual(self.calls, [])
+
+    def test_redirect_and_static(self):
+        self.assertEqual(self.client.get("/playground").status_code, 302)
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen):
+            resp = self.client.get("/playground/static/app.js")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            self.calls[0].full_url,
+            "http://anchor-playground:53753/static/app.js")
+
+
 class NightlySiteTest(unittest.TestCase):
     """夜間検証レポート静的サイト（/nightly/）配信のテスト。"""
 

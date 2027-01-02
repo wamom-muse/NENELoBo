@@ -186,6 +186,26 @@ services:
       - botnet
     restart: always
 
+  anchor-playground:
+    image: ghcr.io/wamom-question/nenelobo/anchor-playground:latest
+    volumes:
+      # モデル（ONNX一式）はイメージに含めず読み取り専用で置く。
+      # 配置手順は anchor-playground/README.md 参照。
+      - /mnt/hdd1/services/nenelobo-anchor-models:/app/models:ro
+      # 失敗事例の任意提出の保存先（同意した場合のみ書かれる）
+      - /mnt/hdd1/services/nenelobo-anchor-submissions:/app/submissions
+    ports:
+      # 直接公開しない。dashboard 配下 /playground/ から中継する
+      - "127.0.0.1:53753:53753"
+    # 公開アプリなので .env（シークレット）は渡さない
+    environment:
+      # dashboard 中継が付ける実IPヘッダーをレート制限に使う。
+      # 到達経路が dashboard と localhost のみという前提でのみ有効。
+      - TRUST_CLIENT_IP_HEADER=1
+    networks:
+      - botnet
+    restart: always
+
   dashboard:
     image: ghcr.io/wamom-question/nenelobo/dashboard:latest
     volumes:

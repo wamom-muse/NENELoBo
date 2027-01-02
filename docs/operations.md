@@ -54,6 +54,13 @@ GHCR にはコミット sha タグのイメージも残っている。戻した�
   として載る（前回発表時刻からの期間、ユーザー×画像のユニーク件数、
   オーナー除外。前回発表時刻は level データディレクトリの
   `labeling-ranking-state.json` に保持）。
+- anchor-playground（:53753）は直撮りアンカー検出の公開試作。
+  compose では 127.0.0.1 バインドで、公開経路は dashboard 配下の
+  `/playground/` 中継のみ（認証なし、検索避け）。モデルは
+  `/mnt/hdd1/services/nenelobo-anchor-models` に読み取り専用マウントし、
+  失敗事例の任意提出は `/mnt/hdd1/services/nenelobo-anchor-submissions`
+  に保存される。シークレット（.env）は渡さない。モデル配置手順と
+  制限は `anchor-playground/README.md` 参照。
 - dashboard（:53751）は Discord ログイン必須の公開用サービス。
   compose では既定で localhost バインドのみにしてあり、公開は Cloudflare
   Tunnel 経由だけにする。cloudflared がコンテナで動く環境では Tunnel
