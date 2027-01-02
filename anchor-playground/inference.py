@@ -391,14 +391,25 @@ def _file_fingerprint(path):
         return (str(path), None, None)
 
 
-def _default_session_factory(path, intra_op_threads=2):
+def create_session(path, intra_op_threads=2):
+    """CPU 推論セッションを作る。
+
+    intra_op_threads が 0 / None の場合は ONNX Runtime 既定
+    （コア数に応じた自動設定）に任せる。ベンチマーク
+    （bench_onnx.py）と本体でセッション生成条件を揃えるための共通口。
+    """
     import onnxruntime as ort
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = max(1, int(intra_op_threads))
+    if intra_op_threads:
+        options.intra_op_num_threads = max(1, int(intra_op_threads))
     options.inter_op_num_threads = 1
     return ort.InferenceSession(
         str(path), sess_options=options, providers=["CPUExecutionProvider"])
+
+
+def _default_session_factory(path, intra_op_threads=2):
+    return create_session(path, intra_op_threads=intra_op_threads)
 
 
 class ModelRegistry:
