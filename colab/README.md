@@ -31,13 +31,13 @@
    python3 dataset_export.py export \
      --data-dir /app/data/labeling \
      --output-dir ./exported-datasets \
-     --dataset-version colab-v1 \
+     --dataset-version anchor-20270102-v1 \
      --dry-run
 
    python3 dataset_export.py export \
      --data-dir /app/data/labeling \
      --output-dir ./exported-datasets \
-     --dataset-version colab-v1
+     --dataset-version anchor-20270102-v1
    ```
    - 対象は人間が確認済みの `.boxes.json`（`manual` / `auto-confirmed`）のみ。自動下書き（`.boxes-draft.json`）は除外されます。
    - 既存の矩形書き出し形式のまま利用できます（ノートブック側で矩形中心へ変換するため、UI・書き出し形式の変更は不要です）。
@@ -45,8 +45,9 @@
    - 既存出力先の上書きはエラーになるため、更新時は `--dataset-version` を上げて分けてください。
 
 2. **Google Drive 配置**
-   - 書き出された `<dataset-version>/` フォルダ（`images/`, `annotations.jsonl`, `manifest.json`, `README.md`）を Google Drive に配置します。
-   - 推奨パス例: `MyDrive/nenelobo-datasets/<dataset-version>/`
+   - 書き出された `<dataset-version>/` フォルダ（`images/`, `annotations.jsonl`, `manifest.json`, `README.md`）を zip にまとめて Google Drive に配置します。
+   - 配置パス: `MyDrive/nenelobo-datasets/<dataset-version>/<dataset-version>.zip`（現行版は `anchor-20270102-v1`、2929枚）
+   - ノートブックの展開セルがこの zip を Colab ローカル（`/content/datasets/`）へ展開し、`annotations.jsonl` の存在と行数を確認します。マウント越しに数千ファイルを直接読むと遅いため、展開せずに学習しないでください。
 
 3. **Colab で開く**
    - [train_perfect_miss.ipynb](./train_perfect_miss.ipynb) を Google Colab で開きます（GitHub 経由または Drive アップロード）。
@@ -59,16 +60,17 @@
    - セルを上から順に実行します。
      1. 環境確認・シード固定・設定（`DATASET_DIR` / `OUTPUT_DIR` および冒頭集約のヒートマップ・拡張・評価パラメータ）
      2. Google Drive マウント
-     3. （実データ未配置時のみ）合成小データの生成
-     4. `manifest.json` / `annotations.jsonl` 読み込み・ハッシュ記録・split リーク検査
-     5. **全体画像レターボックス正規化と中心点変換（順変換 ⇔ 逆変換）の往復 `assert` テスト**
-     6. **3D 透視投影による直撮り合成（中心点追従）＋電灯の色味・照明色拡張（中心点不変）＋既存画質系劣化の定義と各種 `assert` テスト**
-     7. **見本生成セル**（ダミー合成画面から直撮り 3 段階見本を `./direct-photo-preview/` へ、暖色/寒色/色被り等の照明色見本を `./lighting-preview/` へ中心点マーカー付きで保存）
-     8. **ガウスヒートマップ生成・ピーク抽出（maxpool NMS＋閾値＋サブピクセル補正）往復テストと PyTorch `Dataset` / `DataLoader` 構築**
-     9. **モデル構築**（`torchvision` MobileNetV3-Large エンコーダ＋FPN アップサンプルデコーダ、stride 4・2ch ヒートマップ出力、CenterNet Modified Focal Loss）
-     10. `dev` での学習と `validation` での中心点評価（距離誤差・許容誤差内検出率・F1 で best チェックポイント保存）
-     11. **合成直撮り評価セル**（学習とは別 seed の透視投影評価セットで中心点距離誤差・許容誤差内検出率を計測）
-     12. ONNX 書き出し・出力整合確認・`model_meta.json`（seed / データ版 / manifest ハッシュ / ヒートマップ＆拡張設定 / val 指標 / 合成直撮り補助指標）保存
+     3. データセット zip のローカル展開（展開済みならスキップ、`annotations.jsonl` の行数確認つき。見つからなければエラーで停止し、合成データへは自動で切り替わりません）
+     4. 合成小データの生成（設定セルで `USE_SYNTHETIC_DEMO = True` を明示したときだけ。動作確認専用で本学習ではありません）
+     5. `manifest.json` / `annotations.jsonl` 読み込み・ハッシュ記録・split リーク検査
+     6. **全体画像レターボックス正規化と中心点変換（順変換 ⇔ 逆変換）の往復 `assert` テスト**
+     7. **3D 透視投影による直撮り合成（中心点追従）＋電灯の色味・照明色拡張（中心点不変）＋既存画質系劣化の定義と各種 `assert` テスト**
+     8. **見本生成セル**（ダミー合成画面から直撮り 3 段階見本を `./direct-photo-preview/` へ、暖色/寒色/色被り等の照明色見本を `./lighting-preview/` へ中心点マーカー付きで保存）
+     9. **ガウスヒートマップ生成・ピーク抽出（maxpool NMS＋閾値＋サブピクセル補正）往復テストと PyTorch `Dataset` / `DataLoader` 構築**
+     10. **モデル構築**（`torchvision` MobileNetV3-Large エンコーダ＋FPN アップサンプルデコーダ、stride 4・2ch ヒートマップ出力、CenterNet Modified Focal Loss）
+     11. `dev` での学習と `validation` での中心点評価（距離誤差・許容誤差内検出率・F1 で best チェックポイント保存）
+     12. **合成直撮り評価セル**（学習とは別 seed の透視投影評価セットで中心点距離誤差・許容誤差内検出率を計測）
+     13. ONNX 書き出し・出力整合確認・`model_meta.json`（seed / データ版 / manifest ハッシュ / ヒートマップ＆拡張設定 / val 指標 / 合成直撮り補助指標）保存
 
 6. **見本生成セルの確認**
    - ノートブック内の見本生成セルは実データ画像を一切使わず、コードで描いたダミーのリザルト風合成画面へ **軽度（mild）/ 中度（medium）/ 重度（heavy）** の 3 段階パラメータ範囲で直撮り風拡張を適用し、`PERFECT`（シアン）/ `MISS`（マゼンタ）の **中心点マーカー（十字＋円）** を描画して実行カレント配下の `direct-photo-preview/`（`/tmp` は未使用）へ保存します。
